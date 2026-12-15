@@ -1,8 +1,8 @@
 # User Handbook - Command Line
 
-There are two main applications, an SDL-based app (`eden-cli`) and a Qt based app (`eden`); both accept the same command line arguments.
+There are two main applications, an SDL-based app (`eden-cli`) and a Qt based app (`lichii`); both accept the same command line arguments.
 
-- `./eden <path>`: Running with a single argument and nothing else, will make the emulator look for the given file and load it, this behavior is similar to `eden-cli`; allows dragging and dropping games into the application.
+- `./lichii <path>`: Running with a single argument and nothing else, will make the emulator look for the given file and load it, this behavior is similar to `eden-cli`; allows dragging and dropping games into the application.
 - `--debug/-d <port>`: Run the GDB stub on the given port (1 to 65535) for this launch, without changing the saved settings.
 - `--config/-c`: Specify alternate configuration file.
 - `--fullscreen/-f`: Use fullscreen.
@@ -22,10 +22,10 @@ Only the Qt frontend supports the following arguments:
 - `-qlaunch`: Launch QLaunch.
 - `-hlaunch`: Launch homebrew launcher `nx-hbloader`.
     - Requires a copy of Atmosphere to be extracted onto `sdmc`.
-    - This is a shorthand for `<eden folder>/sdmc/atmosphere/hbl.nsp`.
+    - This is a shorthand for `<Lichii data folder>/sdmc/atmosphere/hbl.nsp` (see [Configuration directories](./Basics.md#configuration-directories)).
 - `-setup`: Launch setup applet.
 
-`eden` (provided with `--room`), and `eden-room` supports the following options as well:
+`lichii` (provided with `--room`), and `eden-room` supports the following options as well:
 
 - `-n/--room-name`: The name of the room.
 - `-d/--room-description`: The room description.
