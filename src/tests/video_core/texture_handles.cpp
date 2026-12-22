@@ -1110,3 +1110,60 @@ TEST_CASE("CbufBinding bounds-checks constant buffer handle reads",
     CHECK(VideoCommon::EvaluateTextureHandleCached(info, 0, cbuf_binding, read_u32, storage_base,
                                                    2) == 0U);
 }
+
+TEST_CASE("TexturePass tracks CompositeExtractU32x2 elements from GetCbufU32x2",
+          "[video_core][texture_handles]") {
+    HandleProgram fixture;
+    // Minecraft Switch 2: ULDC.64 UR4, c[29][0x0] loads sampler at 0x500 and TIC at 0x504,
+    // then ULOP3 ORs word 1 with word 0.
+    fixture.env.cbuf_values = {
+        {{17, 0x500}, 0x00500000U},
+        {{17, 0x504}, 0x0000004fU},
+    };
+    fixture.env.expected_handle = 0x0050004fU;
+    const Value pair{fixture.Emit(Opcode::GetCbufU32x2, {Value{17U}, Value{0x500U}})};
+    const Value word0{fixture.Emit(Opcode::CompositeExtractU32x2, {pair, Value{0U}})};
+    const Value word1{fixture.Emit(Opcode::CompositeExtractU32x2, {pair, Value{1U}})};
+    const Value combined{fixture.Emit(Opcode::BitwiseOr32, {word1, word0})};
+    const IR::Inst& sample{fixture.Sample(combined)};
+    fixture.Run();
+    const auto& desc{fixture.Descriptor(sample)};
+    CHECK(desc.has_secondary);
+    CHECK(desc.cbuf_index == 17U);
+    CHECK(desc.cbuf_offset == 0x500U);
+    CHECK(desc.secondary_cbuf_index == 17U);
+    CHECK(desc.secondary_cbuf_offset == 0x504U);
+    CHECK(fixture.env.format_reads == 1U);
+}
+
+TEST_CASE("CbufBinding inline data and bindless cbuf storage base decode correctly",
+          "[video_core][texture_handles]") {
+    std::array<u32, 4> root_words{0x055a7010U, 0x00020000U, 0x00000077U, 0U};
+    HandleTestMemory memory;
+    // Decoded GPU VA is (0x00020000_055a7010 & 0x1fffffffffff) << 4 = 0x55a70100.
+    memory.words[0x55a70110ULL] = 0x0030002aU;
+
+    Shader::Info info;
+    info.storage_buffers_descriptors.push_back({
+        .cbuf_index = 17,
+        .cbuf_offset = 0,
+        .count = 1,
+        .is_written = false,
+        .indirect_offset = ~0U,
+        .write_extent = {},
+        .is_bindless_cbuf = true,
+    });
+    const auto cbuf_binding = [&root_words](u32 index) -> VideoCommon::CbufBinding {
+        if (index == 17U) {
+            return VideoCommon::CbufBinding{0, static_cast<u32>(sizeof(root_words)),
+                                            reinterpret_cast<const u8*>(root_words.data())};
+        }
+        return VideoCommon::CbufBinding{};
+    };
+    const GPUVAddr base =
+        VideoCommon::StorageBufferBase(info, 0, memory, cbuf_binding, 16);
+    CHECK(base == 0x55a70100ULL);
+    CHECK(VideoCommon::ReadCbufValue<u32>(cbuf_binding, 17, 8, [](GPUVAddr) -> u32 {
+              throw std::logic_error("Unexpected guest memory read");
+          }) == 0x00000077U);
+}

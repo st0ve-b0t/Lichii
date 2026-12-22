@@ -44,6 +44,7 @@
 #include "core/file_sys/registered_cache.h"
 #include "frontend_common/content_manager.h"
 #include "lichii/game/carousel.h"
+#include "lichii/game/console_badge.h"
 #include "lichii/game/game_grid.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/game_tree.h"
@@ -77,6 +78,16 @@ public:
         setSortRole(GameListItem::SortRole);
         setSortCaseSensitivity(Qt::CaseInsensitive);
         sort(0);
+    }
+
+    /// Names the game's console to screen readers, which can't see the console badge.
+    QVariant data(const QModelIndex& index, int role) const override {
+        if (role == Qt::AccessibleDescriptionRole && index.column() == 0) {
+            const auto console = Lichii::PlatformOf(index);
+            return console == Lichii::LibraryPlatform::All ? QVariant{}
+                                                           : ConsoleBadge::Name(console);
+        }
+        return QSortFilterProxyModel::data(index, role);
     }
 
     void SetFilter(const QString& text, Lichii::LibraryPlatform platform) {
@@ -548,7 +559,16 @@ void GameList::ResetViewMode() {
     }
 }
 
+void GameList::UpdateConsoleBadges() {
+    const bool shown = platform == Lichii::LibraryPlatform::All &&
+                       UISettings::values.show_console_badges.GetValue();
+    tree_view->SetConsoleBadges(shown);
+    grid_view->SetConsoleBadges(shown);
+    carousel_view->SetConsoleBadges(shown);
+}
+
 void GameList::ApplyFilter() {
+    UpdateConsoleBadges();
     library_model->SetFilter(filter_text, platform);
     UpdateLibrary();
 }

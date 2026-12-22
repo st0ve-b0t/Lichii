@@ -127,6 +127,8 @@ public slots:
     /// does not replace that choice.
     void OnCustomArtworkChanged(u64 program_id);
     void UpdateIconSizes();
+    /// Shows the console badges in the All library while the setting is on.
+    void UpdateConsoleBadges();
     void OnPopulate();
 
 signals:

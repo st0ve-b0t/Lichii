@@ -48,6 +48,11 @@ void GameGrid::SetFolderRow(bool shown) {
     m_gameCard->SetFolderRow(shown);
 }
 
+void GameGrid::SetConsoleBadges(bool shown) {
+    m_gameCard->SetConsoleBadges(shown);
+    viewport()->update();
+}
+
 QModelIndex GameGrid::indexAt(const QPoint& point) const {
     const QModelIndex index =
         QListView::indexAt(point - QPoint(GameCard::HitShift, GameCard::HitShift));

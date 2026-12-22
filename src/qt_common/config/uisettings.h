@@ -251,6 +251,7 @@ struct Values {
     // The new design's banner height in pixels; 0 sizes it with the window.
     Setting<u16, true> banner_height{linkage, 0, 0, 1024, "banner_height", Category::UiGameList};
     Setting<bool> show_library_banner{linkage, true, "show_library_banner", Category::UiGameList};
+    Setting<bool> show_console_badges{linkage, true, "show_console_badges", Category::UiGameList};
 
     std::atomic_bool is_game_list_reload_pending{false};
     bool reset_game_list_cache_pending = false;

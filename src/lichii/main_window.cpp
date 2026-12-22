@@ -2383,6 +2383,18 @@ void MainWindow::ConnectMenuEvents() {
         });
     }
 
+    ui->menuGame_Icon_Size->addSeparator();
+    ui->menuGame_Icon_Size->addAction(ui->action_Show_Console_Badges);
+    connect(ui->menuGame_Icon_Size, &QMenu::aboutToShow, this, [this] {
+        ui->action_Show_Console_Badges->setChecked(
+            UISettings::values.show_console_badges.GetValue());
+    });
+    connect(ui->action_Show_Console_Badges, &QAction::triggered, this, [this](bool checked) {
+        UISettings::values.show_console_badges = checked;
+        game_list->UpdateConsoleBadges();
+        config->SaveAllValues();
+    });
+
     CheckIconSize();
 
     ui->action_Show_Game_Name->setChecked(UISettings::values.show_game_name.GetValue());
@@ -5495,7 +5507,7 @@ auto CaptureGameListPresentation() {
                       ui.show_play_time.GetValue(), ui.folder_icon_size.GetValue(),
                       ui.row_1_text_id.GetValue(), ui.row_2_text_id.GetValue(),
                       ui.steamgriddb_api_key.GetValue(), ui.steamgriddb_auto_art.GetValue(),
-                      ui.show_library_banner.GetValue()};
+                      ui.show_library_banner.GetValue(), ui.show_console_badges.GetValue()};
 }
 } // namespace
 

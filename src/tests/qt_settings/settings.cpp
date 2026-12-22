@@ -213,6 +213,38 @@ private slots:
         }
     }
 
+    void ShowConsoleBadgesPersistence() {
+        QTemporaryDir temp_dir;
+        QVERIFY(temp_dir.isValid());
+        const std::filesystem::path root{temp_dir.path().toStdU16String()};
+        const auto orig_eden = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
+        const auto orig_config = Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir);
+        auto& setting = UISettings::values.show_console_badges;
+        const bool orig_badges = setting.GetValue();
+        SCOPE_EXIT {
+            Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, orig_eden);
+            Common::FS::SetEdenPath(Common::FS::EdenPath::ConfigDir, orig_config);
+            setting.SetValue(orig_badges);
+        };
+        QVERIFY(std::filesystem::create_directories(root / "eden"));
+        QVERIFY(std::filesystem::create_directories(root / "config"));
+        Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, root / "eden");
+        Common::FS::SetEdenPath(Common::FS::EdenPath::ConfigDir, root / "config");
+        Common::FS::ProfileMigration::MarkFresh(FrontendCommon::ProfileImportStateDirectory());
+
+        QVERIFY(setting.GetDefault());
+        setting.SetValue(false);
+        {
+            QtConfig config{"qt-config", Config::ConfigType::GlobalConfig};
+            QVERIFY(setting.GetValue());
+            setting.SetValue(false);
+            config.SaveAllValues();
+        }
+        setting.SetValue(true);
+        QtConfig reloaded{"qt-config", Config::ConfigType::GlobalConfig};
+        QVERIFY(!setting.GetValue());
+    }
+
     void WindowsChineseFallbackFont() {
 #ifndef _WIN32
         QSKIP("Windows Chinese fallback test");

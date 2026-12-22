@@ -634,7 +634,8 @@ public:
     void UnbindGraphicsStorageBuffers(size_t stage);
 
     bool BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, u32 cbuf_index, u32 cbuf_offset,
-                                   bool is_written, u32 indirect_offset = ~0U);
+                                   bool is_written, u32 indirect_offset = ~0U,
+                                   bool is_bindless_cbuf = false);
 
     [[nodiscard]] GPUVAddr GraphicsStorageBufferGpuAddr(size_t stage,
                                                         size_t ssbo_index) const noexcept {
@@ -667,7 +668,8 @@ public:
     /// write_extent: how far the program's stores reach past the pointer (native programs).
     void BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index, u32 cbuf_offset,
                                   bool is_written, u32 indirect_offset = ~0U,
-                                  const Shader::StorageWriteExtent& write_extent = {});
+                                  const Shader::StorageWriteExtent& write_extent = {},
+                                  bool is_bindless_cbuf = false);
 
     void UnbindComputeTextureBuffers();
 

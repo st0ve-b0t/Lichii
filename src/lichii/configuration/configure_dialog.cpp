@@ -1568,6 +1568,9 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("show_library_banner|%1|%2")
                      .arg(tr("Show game banner"),
                           tr("Banner and background artwork above the library")),
+                 QStringLiteral("show_console_badges|%1|%2")
+                     .arg(tr("Show console badges"),
+                          tr("Marks Switch 1 and Switch 2 games in the All library")),
                  QStringLiteral("steamgriddb_auto_art|%1|%2")
                      .arg(tr("Download artwork automatically"),
                           tr("Banners and missing icons from SteamGridDB")),

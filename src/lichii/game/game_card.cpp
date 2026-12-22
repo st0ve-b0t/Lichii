@@ -7,6 +7,7 @@
 #include <QPixmapCache>
 
 #include "lichii/game/artwork_image.h"
+#include "lichii/game/console_badge.h"
 #include "lichii/game/folder_badge.h"
 #include "lichii/game/game_card.h"
 #include "lichii/spotlight/nextendo_live.h"
@@ -90,6 +91,10 @@ void GameCard::SetFolderRow(bool shown) {
     folder_row = shown;
 }
 
+void GameCard::SetConsoleBadges(bool shown) {
+    console_badges = shown;
+}
+
 bool GameCard::BadgeBelow() const {
     return folder_row && icon_size < BadgeOnArt;
 }
@@ -97,6 +102,10 @@ bool GameCard::BadgeBelow() const {
 int GameCard::ContentHeight() const {
     const int height = icon_size == 0 ? 48 : tile_size;
     return height + (show_name && icon_size > 0 ? 22 : 0) + (BadgeBelow() ? BadgeRow : 0) + 16;
+}
+
+bool GameCard::TitleOnTile(const QModelIndex& index) const {
+    return !show_name && !index.data(GameListItemPath::HasIconRole).toBool();
 }
 
 QSize GameCard::sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const {
@@ -127,6 +136,25 @@ QRect GameCard::OnlineBadgeRect(const QRect& tile, u64 program_id, bool favorite
     return {QPoint(tile.right() - 12 - (favorite ? 22 : 0) - size.width(), tile.top() + 12), size};
 }
 
+QRect GameCard::ConsoleBadgeRect(const QRect& cell, const QModelIndex& index) const {
+    const auto console = Lichii::PlatformOf(index);
+    if (!console_badges || console == Lichii::LibraryPlatform::All) {
+        return {};
+    }
+    const QRect tile = CardRect(cell);
+    const QSize size = ConsoleBadge::Size(console, icon_size < BadgeOnArt);
+    if (icon_size == 0) {
+        return {{tile.x() + 8, tile.center().y() + 1 - size.height() / 2}, size};
+    }
+    // On the smallest artwork the badge hangs over the corner, to cover less of the picture.
+    const bool tiny = icon_size < 60;
+    const int inset = tiny ? -2 : icon_size < BadgeOnArt ? 2 : 10;
+    const bool lifted = !tiny && TitleOnTile(index);
+    return {
+        {tile.x() + inset, tile.y() + tile.height() - inset - size.height() - (lifted ? 26 : 0)},
+        size};
+}
+
 QRect GameCard::FolderBadgeRect(const QRect& cell, const QModelIndex& index, bool hover) const {
     const QString name = FolderBadge::Name(index);
     if (name.isEmpty()) {
@@ -139,11 +167,10 @@ QRect GameCard::FolderBadgeRect(const QRect& cell, const QModelIndex& index, boo
         return {tile.center().x() + 1 - width / 2, top, width, FolderBadge::Height};
     }
     const QRect play = hover ? PlayRect(cell) : QRect{};
-    const int left = tile.x() + 10;
+    const QRect console = ConsoleBadgeRect(cell, index);
+    const int left = console.isEmpty() ? tile.x() + 10 : console.right() + 7;
     const int right = play.isEmpty() ? tile.right() - 10 : play.left() - 6;
-    // Above the title that artwork-less tiles show at their bottom when names are off.
-    const bool lifted = !show_name && !index.data(GameListItemPath::HasIconRole).toBool();
-    return {left, tile.bottom() - 9 - FolderBadge::Height - (lifted ? 26 : 0),
+    return {left, tile.bottom() - 9 - FolderBadge::Height - (TitleOnTile(index) ? 26 : 0),
             FolderBadge::Width(name, right - left + 1), FolderBadge::Height};
 }
 
@@ -152,6 +179,9 @@ QString GameCard::ToolTip(const QPoint& point, const QRect& cell, const QModelIn
     const bool favorite = program_id != 0 && UISettings::values.favorited_ids.contains(program_id);
     if (OnlineBadgeRect(CardRect(cell), program_id, favorite).contains(point)) {
         return Spotlight::OnlineBadgeToolTip(program_id);
+    }
+    if (ConsoleBadgeRect(cell, index).contains(point)) {
+        return ConsoleBadge::Name(Lichii::PlatformOf(index));
     }
     if (FolderBadgeRect(cell, index, true).contains(point)) {
         return FolderBadge::ToolTip(index);
@@ -235,12 +265,17 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
     }
     const QRect online = OnlineBadgeRect(tile, program_id, favorite);
     PaintOnlineBadge(*painter, online, program_id);
+    const QRect console = ConsoleBadgeRect(option.rect, index);
+    ConsoleBadge::Paint(*painter, console, Lichii::PlatformOf(index));
     FolderBadge::Paint(*painter, FolderBadgeRect(option.rect, index, hover),
                        FolderBadge::Name(index));
     painter->setFont(Font(12));
     if (show_name || icon_size == 0) {
-        const QRect name = icon_size > 0 ? QRect(tile.x(), tile.bottom() + 4, tile.width(), 20)
-                                         : tile.adjusted(4, 0, -4, 0);
+        QRect name = icon_size > 0 ? QRect(tile.x(), tile.bottom() + 4, tile.width(), 20)
+                                   : tile.adjusted(4, 0, -4, 0);
+        if (icon_size == 0 && !console.isEmpty()) {
+            name.setLeft(console.right() + 5);
+        }
         painter->setPen(Color::TextSecondary());
         painter->drawText(name, Qt::AlignCenter,
                           painter->fontMetrics().elidedText(title, Qt::ElideRight, name.width()));

@@ -23,6 +23,7 @@ public:
     void UpdateIconSize();
     /// Keeps a row under small tiles for the library folder badge. Call UpdateIconSize after.
     void SetFolderRow(bool shown);
+    void SetConsoleBadges(bool shown);
 
     QModelIndex indexAt(const QPoint& point) const override;
     void scrollTo(const QModelIndex& index, ScrollHint hint = EnsureVisible) override;

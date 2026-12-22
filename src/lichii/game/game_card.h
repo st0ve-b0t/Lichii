@@ -28,6 +28,9 @@ public:
     bool HitTest(const QPoint& point, const QRect& cell) const;
     /// The Nextendo player pill in the tile's top-right corner; empty when it shows none.
     QRect OnlineBadgeRect(const QRect& tile, u64 program_id, bool favorite) const;
+    /// The console badge in the artwork's bottom-left corner, or beside the name without artwork.
+    /// Empty while the badges are off, or when the game's console is unknown.
+    QRect ConsoleBadgeRect(const QRect& cell, const QModelIndex& index) const;
     /// The library folder badge: on the artwork of large tiles, in a row below smaller ones. Empty
     /// when the game shows no folder or the badge does not fit.
     QRect FolderBadgeRect(const QRect& cell, const QModelIndex& index, bool hover) const;
@@ -35,6 +38,7 @@ public:
     /// Whether any game shows its library folder, so tiles too small for the badge on their
     /// artwork keep a row for it.
     void SetFolderRow(bool shown);
+    void SetConsoleBadges(bool shown);
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
     QSize UpdateSize(QSize available, bool carousel);
 
@@ -47,10 +51,13 @@ private:
 
     bool BadgeBelow() const;
     int ContentHeight() const;
+    /// Whether an artwork-less tile shows its title at the bottom, so badges go above it.
+    bool TitleOnTile(const QModelIndex& index) const;
 
     QSize cell_size;
     int tile_size = 0;
     int icon_size = 0;
     bool show_name = false;
     bool folder_row = false;
+    bool console_badges = false;
 };

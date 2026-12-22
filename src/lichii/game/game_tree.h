@@ -15,6 +15,7 @@ public:
 
     void SetModel(QAbstractItemModel* model);
     void UpdateIconSize();
+    void SetConsoleBadges(bool shown);
 
     void SaveInterfaceLayout();
     void LoadInterfaceLayout();

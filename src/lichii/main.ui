@@ -673,6 +673,14 @@
     <string>Show Game &amp;Name</string>
    </property>
   </action>
+  <action name="action_Show_Console_Badges">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Show Console &amp;Badges</string>
+   </property>
+  </action>
   <action name="action_Show_Performance_Overlay">
    <property name="checkable">
     <bool>true</bool>

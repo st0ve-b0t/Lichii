@@ -81,6 +81,30 @@ void Maxwell3D::DrawManager::ProcessMethodCall(Maxwell3D& maxwell3d, u32 method,
         DrawArrayInstanced(maxwell3d, maxwell3d.regs.vertex_array_instance_subsequent.topology.Value(), maxwell3d.regs.vertex_array_instance_subsequent.start.Value(), maxwell3d.regs.vertex_array_instance_subsequent.count.Value(), true);
         break;
     }
+    case MAXWELL3D_REG_INDEX(inline_draw.index_count): {
+        const u32 instances = (maxwell3d.regs.inline_draw.mode & 0x200) != 0
+                                  ? maxwell3d.regs.inline_draw.instance_count
+                                  : 1U;
+        if (argument != 0 && instances != 0) {
+            maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+            DrawIndex(maxwell3d, maxwell3d.regs.draw.topology,
+                      maxwell3d.regs.inline_draw.index_first, argument,
+                      maxwell3d.regs.global_base_vertex_index,
+                      maxwell3d.regs.global_base_instance_index, instances);
+        }
+        break;
+    }
+    case MAXWELL3D_REG_INDEX(inline_draw.vertex_count): {
+        const u32 instances = (maxwell3d.regs.inline_draw.mode & 0x200) != 0
+                                  ? maxwell3d.regs.inline_draw.instance_count
+                                  : 1U;
+        if (argument != 0 && instances != 0) {
+            DrawArray(maxwell3d, maxwell3d.regs.draw.topology,
+                      maxwell3d.regs.inline_draw.vertex_first, argument,
+                      maxwell3d.regs.global_base_instance_index, instances);
+        }
+        break;
+    }
     case MAXWELL3D_REG_INDEX(draw_texture.src_y0): {
         DrawTexture(maxwell3d);
         break;

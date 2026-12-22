@@ -718,6 +718,7 @@ endif()
 # shader_translation_tests.
 add_executable(shader_translation_tests
     video_core/constant_buffer_binding_bound.cpp
+    video_core/maxwell_half_rounding.cpp
     video_core/sparse_gather_operands.cpp
     video_core/texture_gradient_1d.cpp
     video_core/texture_bound_buffer_bank.cpp

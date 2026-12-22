@@ -510,7 +510,7 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         buffer_cache.BindComputeStorageBuffer(ssbo_index, desc.cbuf_index, desc.cbuf_offset,
                                               desc.is_written, desc.indirect_offset,
 
-                                              desc.write_extent);
+                                              desc.write_extent, desc.is_bindless_cbuf);
         ++ssbo_index;
     }
 
@@ -785,7 +785,7 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
         ASSERT(desc.count == 1);
         buffer_cache.BindComputeStorageBuffer(ssbo_index, desc.cbuf_index, desc.cbuf_offset,
                                               desc.is_written, desc.indirect_offset,
-                                              desc.write_extent);
+                                              desc.write_extent, desc.is_bindless_cbuf);
         ++ssbo_index;
     }
 
@@ -834,6 +834,9 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
             return 0;
         }
         GPUVAddr base = read_u64(descriptor_addr);
+        if (desc.is_bindless_cbuf) {
+            base = (base & 0x00001fffffffffffULL) << 4;
+        }
         if (base != 0 && desc.indirect_offset != ~0U) {
             base = read_u64(base + desc.indirect_offset);
         }

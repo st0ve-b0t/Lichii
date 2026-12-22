@@ -86,7 +86,10 @@ public:
     /// The channel's MME data RAM, shared with its 3D engine.
     void SetNativeDataRam(std::array<u32, 0xc00>* data_ram) { native_data_ram = data_ram; }
     void SetNativeMacroMode(MacroEngine* shared_macro, std::span<u32> positions, NativeMacroContext* context = nullptr) {
-        if (native_context != context) native_compute_uploaded = false;
+        if (native_context != context) {
+            native_compute_uploaded = false;
+            native_compute_positions_bound = false;
+        }
         native_context = context;
         native_mode = shared_macro != nullptr;
         upload_state.SetNativePartialTransfers(native_mode);
@@ -400,6 +403,7 @@ private:
     bool native_mode{};
     NativeMacroContext* native_context{};
     bool native_compute_uploaded{};
+    bool native_compute_positions_bound{};
     MacroEngine* native_macro{};
     std::array<u32, 0x1000> native_registers{};
     /// Native methods that only store their value (no macro, QMD, upload, semaphore or code

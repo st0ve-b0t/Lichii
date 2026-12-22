@@ -75,6 +75,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 04003DC020784000 | Shine Post: Be Your Idol! |
 | 040091C0232EE000 | Persona 3 Reload |
 | 040023502410A000 | Cronos: The New Dawn |
+| 0400FD8022DAA000 | Super Mario Galaxy 2 |
 
 Add ids here when a report identifies a new game.
 

@@ -1513,6 +1513,23 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         return lhs;
         break;
     }
+    case IR::Opcode::CompositeExtractU32x2: {
+        const IR::Value element{inst->Arg(1)};
+        if (!element.IsImmediate() || element.U32() >= 2U || inst->Arg(0).IsImmediate() ||
+            inst->Arg(0).InstRecursive()->GetOpcode() != IR::Opcode::GetCbufU32x2) {
+            return std::nullopt;
+        }
+        std::optional base{TrackCached(inst->Arg(0), env, host_info, block)};
+        if (!base || base->has_secondary || base->shift_left != 0) {
+            return std::nullopt;
+        }
+        const u32 shifted_offset{base->offset + element.U32() * 4U};
+        if (shifted_offset >= 0x10000U) {
+            return std::nullopt;
+        }
+        base->offset = shifted_offset;
+        return base;
+    }
     case IR::Opcode::GetCbufU32x2:
     case IR::Opcode::GetCbufU32:
         break;

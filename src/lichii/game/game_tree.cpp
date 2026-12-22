@@ -10,6 +10,7 @@
 #include <QToolTip>
 
 #include "lichii/game/artwork_image.h"
+#include "lichii/game/console_badge.h"
 #include "lichii/game/folder_badge.h"
 #include "lichii/game/game_tree.h"
 #include "lichii/spotlight/menu.h"
@@ -30,6 +31,10 @@ public:
         }
         icon_size = size;
         return true;
+    }
+
+    void SetConsoleBadges(bool shown) {
+        console_badges = shown;
     }
 
     void paint(QPainter* painter, const QStyleOptionViewItem& option,
@@ -62,6 +67,12 @@ public:
                 }
                 rect.setLeft(square.right() + 13);
             }
+        }
+
+        const QRect console = ConsoleRect(option, index);
+        if (!console.isEmpty()) {
+            ConsoleBadge::Paint(*painter, console, Lichii::PlatformOf(index));
+            rect.setRight(console.left() - 10);
         }
 
         const u64 id = index.data(GameListItemPath::ProgramIdRole).toULongLong();
@@ -116,6 +127,11 @@ public:
             QToolTip::showText(event->globalPos(), FolderBadge::ToolTip(index), view);
             return true;
         }
+        if (event->type() == QEvent::ToolTip && ConsoleRect(option, index).contains(event->pos())) {
+            QToolTip::showText(event->globalPos(), ConsoleBadge::Name(Lichii::PlatformOf(index)),
+                               view);
+            return true;
+        }
         return QStyledItemDelegate::helpEvent(event, view, option, index);
     }
 
@@ -134,6 +150,19 @@ public:
     }
 
 private:
+    /// The console badge at the right end of the name cell. Every badge starts at the same x, so
+    /// the symbols line up in a column.
+    QRect ConsoleRect(const QStyleOptionViewItem& option, const QModelIndex& index) const {
+        if (!console_badges || index.column() != GameListModel::COLUMN_NAME ||
+            Lichii::PlatformOf(index) == Lichii::LibraryPlatform::All) {
+            return {};
+        }
+        const QSize widest = ConsoleBadge::Size(Lichii::LibraryPlatform::Switch2, false);
+        return {{option.rect.right() - 7 - widest.width(),
+                 option.rect.center().y() - widest.height() / 2},
+                ConsoleBadge::Size(Lichii::PlatformOf(index), false)};
+    }
+
     /// The library folder badge at the right of the name cell, before the Nextendo badge. It takes
     /// only the room the title leaves, so it never shortens the title.
     QRect FolderRect(const QStyleOptionViewItem& option, const QModelIndex& index) const {
@@ -143,6 +172,9 @@ private:
             return {};
         }
         auto rect = option.rect.adjusted(6, 0, -8, 0);
+        if (const QRect console = ConsoleRect(option, index); !console.isEmpty()) {
+            rect.setRight(console.left() - 10);
+        }
         if (icon_size > 0) {
             rect.setLeft(rect.x() + icon_size + 13);
         }
@@ -163,6 +195,7 @@ private:
     }
 
     int icon_size = 0;
+    bool console_badges = false;
 };
 
 class LibraryTreeHeader final : public QHeaderView {
@@ -276,6 +309,11 @@ void GameTree::UpdateIconSize() {
         doItemsLayout();
         viewport()->update();
     }
+}
+
+void GameTree::SetConsoleBadges(bool shown) {
+    static_cast<LibraryRowDelegate*>(itemDelegate())->SetConsoleBadges(shown);
+    viewport()->update();
 }
 
 void GameTree::resizeEvent(QResizeEvent* event) {
