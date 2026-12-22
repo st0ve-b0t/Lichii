@@ -103,6 +103,8 @@ struct Values {
     Setting<bool> system_title_bar{linkage, false, "system_title_bar", Category::UiGeneral};
     // Spotlight::SetBackgroundTone: the new design's background brightness, 0 by default.
     Setting<int> background_tone{linkage, 0, "backgroundTone", Category::Ui};
+    Setting<bool> big_picture_mode{linkage, false, "bigPictureMode", Category::Ui};
+    Setting<bool> big_picture_boot_animation{linkage, true, "bigPictureBootAnimation", Category::Ui};
 
     SwitchableSetting<ConfirmStop> confirm_before_stopping{linkage,
                                                            ConfirmStop::Ask_Always,
@@ -289,7 +291,7 @@ void SaveWindowState();
 void RestoreWindowState(std::unique_ptr<QtConfig>& qtConfig);
 
 // sync with uisettings.cpp
-extern const std::array<Shortcut, 37> default_hotkeys;
+extern const std::array<Shortcut, 38> default_hotkeys;
 
 } // namespace UISettings
 

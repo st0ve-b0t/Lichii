@@ -107,7 +107,9 @@ void BugReportDialog::showEvent(QShowEvent* event) {
 }
 
 void BugReportDialog::FitHeight() {
-    resize(width(), heightForWidth(width()));
+    if (!IsPhoneDialog()) {
+        resize(width(), heightForWidth(width()));
+    }
 }
 
 void BugReportDialog::StopCapture() {

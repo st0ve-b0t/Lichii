@@ -36,6 +36,7 @@
 #include "qt_common/qt_common.h"
 #include "qt_common/util/game.h"
 #include "lichii/compatibility_report.h"
+#include "lichii/game/common.h"
 #include "lichii/hotkeys.h"
 #include "lichii/user_data_migration.h"
 
@@ -158,6 +159,7 @@ class MainWindow;
 }
 
 namespace Spotlight {
+class BigPictureNav;
 class Launcher;
 class RunningTitleBar;
 } // namespace Spotlight
@@ -457,6 +459,12 @@ private slots:
 #endif
     void OnGameListRefresh();
     void InitializeHotkeys();
+    void ToggleBigPictureMode();
+    void SetBigPictureMode(bool enabled, bool play_boot = true);
+    void OnBigPictureGuidePressed();
+    void RestoreDesktopFromBigPicture();
+    bool IsBigPictureGameplay() const;
+    void UpdateBigPictureGameplayGuard();
     void ToggleFullscreen();
     bool UsingExclusiveFullscreen();
     void ShowFullscreen();
@@ -629,7 +637,22 @@ private:
     GRenderWindow* render_window = nullptr;
     GameList* game_list = nullptr;
     Spotlight::Launcher* launcher = nullptr;
+    Spotlight::BigPictureNav* big_picture_nav = nullptr;
     Spotlight::RunningTitleBar* running_title_bar = nullptr;
+    QAction* big_picture_action = nullptr;
+    bool big_picture_active = false;
+    QElapsedTimer guide_dismissed;
+    bool reopen_guide = false;
+    struct DesktopWindowSnapshot {
+        QByteArray geometry;
+        bool maximized = false;
+        bool fullscreen = false;
+        Lichii::LibraryPlatform platform = Lichii::LibraryPlatform::All;
+        QString search_text;
+        bool valid = false;
+    } desktop_before_big_picture;
+    bool restore_desktop_after_emulation = false;
+    u64 big_picture_boot_generation = 0;
     LoadingScreen* loading_screen = nullptr;
     QTimer shutdown_timer;
     QTimer emu_terminate_timer;

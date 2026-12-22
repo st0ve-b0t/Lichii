@@ -13,7 +13,6 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDirIterator>
-#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -33,6 +32,7 @@
 #include "lichii/configuration/iidb_key_dialog.h"
 #include "ui_configure_ui.h"
 
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_compat.h"
 
@@ -207,10 +207,10 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
 
     // Set screenshot path to user specification.
     connect(ui->screenshot_path_button, &QToolButton::pressed, this, [this] {
-        auto dir =
-            QFileDialog::getExistingDirectory(this, tr("Select Screenshots Path..."),
-                                              QString::fromStdString(Common::FS::GetEdenPathString(
-                                                  Common::FS::EdenPath::ScreenshotsDir)));
+        auto dir = QtCommon::FilePicker::GetExistingDirectory(
+            this, tr("Select Screenshots Path..."),
+            QString::fromStdString(
+                Common::FS::GetEdenPathString(Common::FS::EdenPath::ScreenshotsDir)));
         if (!dir.isEmpty()) {
             if (dir.back() != QChar::fromLatin1('/')) {
                 dir.append(QChar::fromLatin1('/'));

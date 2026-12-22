@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <filesystem>
 #include <system_error>
 #include <QCheckBox>
@@ -24,12 +25,18 @@
 #include <QTextDocument>
 #include <QToolTip>
 #include <QVBoxLayout>
+#include <SDL3/SDL.h>
 #include "common/fs/path_util.h"
 #include "common/fs/profile_migration.h"
 #include "common/scope_exit.h"
 #include <QTextLayout>
 #include "common/settings.h"
+#include "core/core.h"
 #include "frontend_common/profile_import.h"
+#include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/hid_core.h"
+#include "input_common/main.h"
+#include "lichii/util/controller_navigation.h"
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/quick_settings.h"
@@ -53,6 +60,128 @@ class SettingsTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void GamepadNavigation() {
+        using namespace Common::FS;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const std::filesystem::path root{temp.path().toStdU16String()};
+        const auto nand = GetEdenPath(EdenPath::NANDDir);
+        const auto sdmc = GetEdenPath(EdenPath::SDMCDir);
+        std::filesystem::create_directories(nand);
+        std::filesystem::create_directories(sdmc);
+        SetEdenPath(EdenPath::NANDDir, root);
+        SetEdenPath(EdenPath::SDMCDir, root);
+        SCOPE_EXIT {
+            SetEdenPath(EdenPath::NANDDir, nand);
+            SetEdenPath(EdenPath::SDMCDir, sdmc);
+        };
+        const bool old = Settings::values.controller_navigation.GetValue();
+        Settings::values.controller_navigation = false;
+        InputCommon::InputSubsystem input;
+        input.Initialize();
+        SCOPE_EXIT {
+            input.Shutdown();
+            Settings::values.controller_navigation = old;
+        };
+        Core::System system;
+        QTimer pump;
+        connect(&pump, &QTimer::timeout, &pump, [&] { input.PumpEvents(); });
+        pump.start(16);
+        ControllerNavigation nav(system.HIDCore());
+        QList<ControllerNavAction> actions;
+        connect(&nav, &ControllerNavigation::TriggerAction, &nav,
+                [&](ControllerNavAction action) { actions.append(action); });
+        nav.SetBigPictureEnabled(true, input);
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.vendor_id = 0x054c;
+        desc.product_id = 0x0ce6;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        const auto id = SDL_AttachVirtualJoystick(&desc);
+        QVERIFY(id);
+        auto* joystick = SDL_OpenJoystick(id);
+        SCOPE_EXIT {
+            SDL_CloseJoystick(joystick);
+            SDL_DetachVirtualJoystick(id);
+        };
+        QVERIFY(joystick);
+        input.PumpEvents();
+        const auto tap = [&](SDL_GamepadButton button) {
+            QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, true));
+            input.PumpEvents();
+            QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, false));
+            input.PumpEvents();
+        };
+        tap(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+        QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY, -26000));
+        input.PumpEvents();
+        QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY, 0));
+        input.PumpEvents();
+        tap(SDL_GAMEPAD_BUTTON_START);
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        tap(SDL_GAMEPAD_BUTTON_GUIDE);
+        using A = ControllerNavAction;
+        const QList<A> expected{A::Right, A::Up, A::Settings, A::Confirm, A::Back, A::Guide};
+        QTRY_COMPARE(actions, expected);
+        auto* p1 = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+        p1->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Fullkey);
+        const auto device = input.GetGamepadDevice(id);
+        const auto mapping = input.GetButtonMappingForDevice(device);
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::A));
+        actions.clear();
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::Y));
+        actions.clear();
+        tap(SDL_GAMEPAD_BUTTON_WEST);
+        tap(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        QTRY_COMPARE(actions, (QList<A>{A::Search, A::Down, A::Back, A::Confirm}));
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::A));
+        using Core::HID::ControllerInputMode;
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::Overlay);
+        actions.clear();
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, true));
+        input.PumpEvents();
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::BigPictureGameplay);
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, false));
+        input.PumpEvents();
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        actions.clear();
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, true));
+        input.PumpEvents();
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        QVERIFY(p1->GetNpadButtons().a.Value());
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, false));
+        input.PumpEvents();
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::Normal);
+        nav.SetBigPictureEnabled(false, input);
+        tap(SDL_GAMEPAD_BUTTON_START);
+        QCoreApplication::processEvents();
+        QCOMPARE(actions, QList<A>{A::Confirm});
+    }
+
+    void BigPictureDefaults() {
+        QVERIFY(!UISettings::values.big_picture_mode.GetDefault());
+        const auto& hotkeys = UISettings::default_hotkeys;
+        const auto menu = std::ranges::find(hotkeys, "In-game Menu", &UISettings::Shortcut::name);
+        QVERIFY(menu != hotkeys.end());
+        QCOMPARE(menu->shortcut.keyseq, std::string("Ctrl+G"));
+        QVERIFY(menu->shortcut.controller_keyseq.empty());
+        const auto toggle =
+            std::ranges::find(hotkeys, "Toggle Big Picture Mode", &UISettings::Shortcut::name);
+        QVERIFY(toggle != hotkeys.end());
+        QVERIFY(toggle->shortcut.keyseq.empty());
+        QVERIFY(toggle->shortcut.controller_keyseq.empty());
+    }
+
     void PresetsAndInheritance() {
         Settings::SetConfiguringGlobal(false);
         QWidget source;
