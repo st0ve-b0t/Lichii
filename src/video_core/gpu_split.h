@@ -187,6 +187,8 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(ListWriter::Count)> list_waits{};
     std::array<std::atomic<u64>, static_cast<size_t>(ListWriter::Count)> list_wait_ns{};
     std::array<std::atomic<u64>, static_cast<size_t>(ListWriter::Count)> list_writers{};
+    std::atomic<u64> early_passes{}; ///< Acquires NoteEarlyPass told of
+    std::atomic<u64> early_waits{};  ///< Acquires that waited for one of those to land
     std::array<std::atomic<u64>, static_cast<size_t>(AcquireDrain::Count)> acquire_drains{};
     std::array<std::atomic<u64>, static_cast<size_t>(AcquireDrain::Count)> acquire_drain_ns{};
 };
@@ -199,6 +201,10 @@ inline u32 g_test_valve_ms{1};
 /// EDEN_NX2_TEST_FENCED_POLL=1: an equal or mask acquire on a word a queued fence releases waits
 /// as a suspended channel's poll of it does, without the drain.
 inline bool g_test_fenced_poll{};
+/// EDEN_NX2_ACQUIRE_FENCED=1: an equal or mask acquire met by the last release sent to its word
+/// passes before the fence that writes it ran. Until it did, memory holds an older value: no other
+/// acquire of the word may pass on that (GpuSplit::EarlyPassPending).
+inline bool g_acquire_fenced{};
 /// EDEN_NX2_TEST_FENCED_PASS=1: an equal or mask acquire passes on the last release sent to its
 /// word when a fence writes it, as a greater-or-equal one does, or waits for its value.
 inline bool g_test_fenced_pass{};
@@ -1513,6 +1519,12 @@ public:
     void NoteUnnotedReleases() {
         unnoted_releases_landed = EntryTag(last_entry_start) + 1;
     }
+    /// An equal or mask acquire just passed on the fenced release last sent to the word at
+    /// `device_address`, which has not landed.
+    void NoteEarlyPass(u64 device_address);
+    /// Whether the word at `device_address` may still hold what it did before a release that
+    /// NoteEarlyPass told of.
+    [[nodiscard]] bool EarlyPassPending(u64 device_address);
     /// Whether every release NoteUnnotedReleases told of landed.
     [[nodiscard]] bool UnnotedReleasesLanded() const {
         return fenced_landed.load(std::memory_order_acquire) >= unnoted_releases_landed;
@@ -1869,6 +1881,9 @@ private:
     size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
     Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
     size_t mirror_semaphore_writes_limit = 4096;
+    /// By word address, the entry whose fenced writes must have landed (SemaphoreWrite::entry)
+    /// before memory holds what an acquire passed on (NoteEarlyPass).
+    Common::unordered_map<u64, u64> early_passes;
     static constexpr size_t NumTrackedSyncpoints = 192;
     std::array<SemaphoreWrite, NumTrackedSyncpoints> syncpoint_writes{};
     /// After the last entry that may write guest memory anywhere, the caches included

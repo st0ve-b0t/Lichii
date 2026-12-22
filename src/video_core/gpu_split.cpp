@@ -222,12 +222,13 @@ void GpuSplit::MaybeStart(Core::System& system_) {
     g_test_fenced_poll = test_switch("EDEN_NX2_TEST_FENCED_POLL");
     g_test_list_placed = test_switch("EDEN_NX2_TEST_LIST_PLACED");
     g_test_fenced_pass = test_switch("EDEN_NX2_TEST_FENCED_PASS");
+    g_acquire_fenced = test_switch("EDEN_NX2_ACQUIRE_FENCED");
     g_test_met_pass = test_switch("EDEN_NX2_TEST_MET_PASS");
     LOG_INFO(HW_GPU,
              "GPU render thread: test switches: valve {} ms, fenced poll {}, list placed {}, "
-             "fenced pass {}, met pass {}",
+             "fenced pass {}, met pass {}, acquire fenced {}",
              g_test_valve_ms, g_test_fenced_poll, g_test_list_placed, g_test_fenced_pass,
-             g_test_met_pass);
+             g_test_met_pass, g_acquire_fenced);
     ring = std::make_unique<u64[]>(RingWords);
     ++starts; // Before the back starts: its holds name entries with it (EntryTag)
     // EDEN_NX2_RENDER_FOLLOWER: record warm direct draws on GPURender. Off by default; the
@@ -545,6 +546,7 @@ void GpuSplit::Stop() {
     semaphore_writes.reserve(1024);
     semaphore_writes_limit = 1024;
     mirror_semaphore_writes.clear();
+    early_passes.clear();
     mirror_semaphore_writes_limit = 1024;
     syncpoint_writes.fill({});
     last_any_write = 0;
@@ -818,6 +820,45 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedMirrorSemaphoreWri
     }
     return QueuedSemaphoreWrite{it->second.payload, it->second.known, it->second.at_least,
                                 it->second.fenced, it->second.position};
+}
+
+void GpuSplit::NoteEarlyPass(u64 device_address) {
+    const u64 word = device_address & ~u64{3};
+    std::optional<u64> entry;
+    for (const auto* const writes : {&semaphore_writes, &mirror_semaphore_writes}) {
+        const auto it = writes->find(word);
+        if (it != writes->end() && it->second.fenced && !InMemory(it->second)) {
+            entry = std::max(entry.value_or(0), it->second.entry);
+        }
+    }
+    if (!entry) {
+        return; // It landed meanwhile.
+    }
+    if (early_passes.size() >= 4096) {
+        const u64 landed = fenced_landed.load(std::memory_order_acquire);
+        boost::unordered::erase_if(early_passes,
+                                   [landed](const auto& pass) { return landed > pass.second; });
+    }
+    auto [it, inserted] = early_passes.try_emplace(word, *entry);
+    if (!inserted) {
+        it->second = std::max(it->second, *entry);
+    }
+    Count(g_acquire_stats.early_passes);
+}
+
+bool GpuSplit::EarlyPassPending(u64 device_address) {
+    if (early_passes.empty()) {
+        return false;
+    }
+    const auto it = early_passes.find(device_address & ~u64{3});
+    if (it == early_passes.end()) {
+        return false;
+    }
+    if (fenced_landed.load(std::memory_order_acquire) > it->second) {
+        early_passes.erase(it);
+        return false;
+    }
+    return true;
 }
 
 void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
@@ -2615,9 +2656,11 @@ void GpuSplit::ReportWaitCauses() {
     }
     LOG_INFO(HW_GPU,
              "Wait causes in 10 s: list waits by writer: {}; by program: {}; writers sent that "
-             "may write anywhere: {}; acquire drains by reason: {}",
+             "may write anywhere: {}; acquire drains by reason: {}; passed before landing: {}, "
+             "waited for one to land: {}",
              waits.empty() ? "none" : waits, programs.empty() ? "none" : programs,
-             writers.empty() ? "none" : writers, drains.empty() ? "none" : drains);
+             writers.empty() ? "none" : writers, drains.empty() ? "none" : drains,
+             take(stats.early_passes), take(stats.early_waits));
 }
 
 void GpuSplit::ReportAcquire() {

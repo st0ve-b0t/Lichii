@@ -84,6 +84,9 @@ public:
         u32 operation;
         std::chrono::steady_clock::time_point since;
         std::chrono::steady_clock::time_point last_fences; ///< When it last released fences
+        /// Not registered with Nx2SemaphoreWaiters yet: the word's memory is older than a value an
+        /// acquire of it already passed on (GpuSplit::EarlyPassPending)
+        bool awaits_landing{};
         /// When an unmet poll last drained (CanResumeAcquire)
         std::chrono::steady_clock::time_point last_drain;
         bool reported; ///< The 2 s warning was logged

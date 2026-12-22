@@ -2809,6 +2809,32 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
 
+    // EDEN_NX2_ACQUIRE_FENCED: an acquire the unlanded release meets passes on it. Memory still
+    // holds the 10 from before it: an acquire of that waits for the release to land, and finds 11.
+    {
+        SCOPE_EXIT {
+            VideoCommon::g_acquire_fenced = false;
+        };
+        VideoCommon::g_acquire_fenced = true;
+        const u64 early_waits = stats.early_waits.load();
+        by_queued = stats.by_queued.load();
+        fenced(11, true, false);
+        CHECK(acquire(Equal, 11));
+        CHECK(stats.by_queued.load() == by_queued + 1);
+        by_queued += 1;
+        drains(0);
+        CHECK(f.memory.Read<u32>(word) == 10);
+        CHECK_FALSE(acquire(Equal, 10));
+        CHECK(stats.early_waits.load() == early_waits + 1);
+        CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+        fences.RunFence();
+        CHECK(f.memory.Read<u32>(word) == 11);
+        CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+        f.memory.Write<u32>(word, 10);
+        CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
+        drained = stats.drained.load();
+    }
+
     // A queued release of unknown value, or of a lower bound: memory may change under it.
     const u64 unknown = unsettled(AcquireUnsettled::Unknown);
     fenced(9, false, false);
