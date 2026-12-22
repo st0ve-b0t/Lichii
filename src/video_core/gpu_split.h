@@ -193,6 +193,15 @@ struct AcquireStats {
 inline AcquireStats g_acquire_stats;
 /// Whether g_acquire_stats counts, as of the split's last start.
 inline bool g_acquire_counting{};
+/// Test switches, off by default, read as the split starts:
+/// EDEN_NX2_TEST_VALVE_MS=<n>: a waiting acquire drains once per n ms, not once per 1 ms.
+inline u32 g_test_valve_ms{1};
+/// EDEN_NX2_TEST_FENCED_POLL=1: an equal or mask acquire on a word a queued fence releases waits
+/// as a suspended channel's poll of it does, without the drain.
+inline bool g_test_fenced_poll{};
+/// EDEN_NX2_TEST_LIST_PLACED=1: command lists wait for writers the front can place over their pages
+/// only. Unsafe where one it can't place writes them: what those waits cost at most.
+inline bool g_test_list_placed{};
 /// EDEN_NX2_ACQUIRE_VERIFY=1: acquires decided without a drain drain anyway and compare.
 inline bool g_acquire_verify{};
 

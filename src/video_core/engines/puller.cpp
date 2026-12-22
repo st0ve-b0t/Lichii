@@ -201,7 +201,8 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
             // without draining, using the 1 ms safety valve as WaitsToReach does.
             return AcquireCheck::NotMet;
         }
-        if (resumed_poll && why == VideoCommon::AcquireUnsettled::Fenced) {
+        if ((resumed_poll || VideoCommon::g_test_fenced_poll) &&
+            why == VideoCommon::AcquireUnsettled::Fenced) {
             if (!fenced_ran) {
                 split.Publish();
             }
@@ -404,7 +405,8 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
             return true;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now - pending_acquire->last_drain < std::chrono::milliseconds{1}) {
+        if (now - pending_acquire->last_drain <
+            std::chrono::milliseconds{VideoCommon::g_test_valve_ms}) {
             VideoCommon::Count(stats.polls);
             VerifyWithoutDrain(dma_pusher, *pending_acquire, check);
             return false;

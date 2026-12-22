@@ -207,6 +207,20 @@ void GpuSplit::MaybeStart(Core::System& system_) {
     g_acquire_counting = g_acquire_verify || Nx2Profile::Enabled() ||
                          std::getenv("EDEN_NX2_ACQUIRE_STATS") != nullptr ||
                          std::getenv("EDEN_NX2_GUEST_THREAD_STATS") != nullptr;
+    const auto test_switch = [](const char* name) {
+        const char* const value = std::getenv(name);
+        return value != nullptr && value[0] == '1';
+    };
+    const char* const valve = std::getenv("EDEN_NX2_TEST_VALVE_MS");
+    g_test_valve_ms =
+        valve != nullptr
+            ? std::clamp<u32>(static_cast<u32>(std::strtoul(valve, nullptr, 10)), 1, 100)
+            : 1;
+    g_test_fenced_poll = test_switch("EDEN_NX2_TEST_FENCED_POLL");
+    g_test_list_placed = test_switch("EDEN_NX2_TEST_LIST_PLACED");
+    LOG_INFO(HW_GPU,
+             "GPU render thread: test switches: valve {} ms, fenced poll {}, list placed {}",
+             g_test_valve_ms, g_test_fenced_poll, g_test_list_placed);
     ring = std::make_unique<u64[]>(RingWords);
     ++starts; // Before the back starts: its holds name entries with it (EntryTag)
     // EDEN_NX2_RENDER_FOLLOWER: record warm direct draws on GPURender. Off by default; the
@@ -1284,17 +1298,18 @@ bool GpuSplit::WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVA
         return false;
     }
     ListWriterName name{};
-    const u64 placed = synced_writer_position >= last_sync_position
+    const u64 unplaced = g_test_list_placed ? 0 : synced_writer_position;
+    const u64 placed = unplaced >= last_sync_position
                            ? 0
                            : PlacedWritersTarget(memory, address, size, last_sync_position, &name);
-    const u64 target = std::max(synced_writer_position, placed);
+    const u64 target = std::max(unplaced, placed);
     if (target <= consumed_cache) {
         return false;
     }
     if (!g_acquire_counting) {
         return WaitFor(std::min(target, write_position), DrainSite::ListWriters);
     }
-    if (synced_writer_position >= placed) {
+    if (unplaced >= placed) {
         name = synced_writer;
     }
     const auto wait_start = std::chrono::steady_clock::now();
