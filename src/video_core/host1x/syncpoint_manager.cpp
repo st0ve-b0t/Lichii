@@ -8,6 +8,7 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "video_core/host1x/syncpoint_manager.h"
+#include "video_core/nx2_timeline.h"
 
 namespace Tegra {
 
@@ -90,6 +91,8 @@ void SyncpointManager::IncrementGuest(u32 syncpoint_id) {
     }
     Increment(syncpoints_guest[syncpoint_id], wait_guest_cv, wait_guest_waiters,
               guest_action_storage[syncpoint_id], syncpoint_id);
+    VideoCommon::Nx2Timeline::Add(VideoCommon::Nx2Timeline::Event::Syncpoint, syncpoint_id,
+                                  syncpoints_guest[syncpoint_id].load(std::memory_order_relaxed));
 }
 
 void SyncpointManager::SetGuestMirror(GuestMirror mirror) {

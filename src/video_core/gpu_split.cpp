@@ -36,11 +36,12 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_async_readback.h"
-#include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_back_idle_trace.h"
+#include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_timeline.h"
 #include "video_core/textures/workers.h"
 
 namespace VideoCommon {
@@ -90,12 +91,14 @@ BackIdleTrace::FrontState WaitState(DrainSite site) {
 // A wait of the front for its back, counted by site while g_acquire_stats counts.
 class CountedWait {
 public:
-    explicit CountedWait(DrainSite site_) : site{static_cast<size_t>(site_)} {
+    explicit CountedWait(DrainSite site_, u64 position = 0) : site{static_cast<size_t>(site_)} {
+        Nx2Timeline::Add(Nx2Timeline::Event::WaitBegin, site, position);
         if (g_acquire_counting) {
             start = std::chrono::steady_clock::now();
         }
     }
     ~CountedWait() {
+        Nx2Timeline::Add(Nx2Timeline::Event::WaitEnd, site);
         if (!start) {
             return;
         }
@@ -218,9 +221,13 @@ void GpuSplit::MaybeStart(Core::System& system_) {
             : 1;
     g_test_fenced_poll = test_switch("EDEN_NX2_TEST_FENCED_POLL");
     g_test_list_placed = test_switch("EDEN_NX2_TEST_LIST_PLACED");
+    g_test_fenced_pass = test_switch("EDEN_NX2_TEST_FENCED_PASS");
+    g_test_met_pass = test_switch("EDEN_NX2_TEST_MET_PASS");
     LOG_INFO(HW_GPU,
-             "GPU render thread: test switches: valve {} ms, fenced poll {}, list placed {}",
-             g_test_valve_ms, g_test_fenced_poll, g_test_list_placed);
+             "GPU render thread: test switches: valve {} ms, fenced poll {}, list placed {}, "
+             "fenced pass {}, met pass {}",
+             g_test_valve_ms, g_test_fenced_poll, g_test_list_placed, g_test_fenced_pass,
+             g_test_met_pass);
     ring = std::make_unique<u64[]>(RingWords);
     ++starts; // Before the back starts: its holds name entries with it (EntryTag)
     // EDEN_NX2_RENDER_FOLLOWER: record warm direct draws on GPURender. Off by default; the
@@ -929,7 +936,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
         return std::nullopt;
     }
     if (queued) {
-        if (queued->fenced) {
+        if (queued->fenced && !g_test_fenced_pass) {
             if (fenced_ran != nullptr) {
                 *fenced_ran = Ran(queued->position);
             }

@@ -10,7 +10,6 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
-#include "video_core/nx2_profile.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/engines/fermi_2d.h"
@@ -24,6 +23,8 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_profile.h"
+#include "video_core/nx2_timeline.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace Tegra::Engines {
@@ -120,6 +121,7 @@ void NoteRelease(DmaPusher& dma_pusher, GPUVAddr address, u32 payload, bool four
     if (!device) {
         return;
     }
+    VideoCommon::Nx2Timeline::Add(VideoCommon::Nx2Timeline::Event::Sent, *device, payload);
     split.NoteSemaphoreWrite(*device, payload, true, false, landing);
     if (four_words) {
         // The payload as 64 bits (a timestamp follows).
@@ -272,6 +274,9 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
             return AcquireCheck::MetByQueued;
         }
         if (diverted && queued->fenced) {
+            if (VideoCommon::g_test_met_pass && acquire.Matches(read_current())) {
+                return AcquireCheck::Met;
+            }
             if (!acquire.Matches(read_current())) {
                 if (queued->known && !queued->at_least) {
                     if (!split.Ran(queued->position)) {
@@ -484,6 +489,10 @@ bool Puller::ResumeAcquire(DmaPusher& dma_pusher) {
     // counting those made the count odd ("suspended") at random, so submit-time snapshots were
     // thrown away for about half of all entries (CommandList::snapshot_suspensions).
     if (pending_acquire) {
+        VideoCommon::Nx2Timeline::Add(
+            VideoCommon::Nx2Timeline::Event::AcquireEnd,
+            dma_pusher.memory_manager.GpuToCpuAddress(pending_acquire->address).value_or(0),
+            pending_acquire->value);
         pending_acquire.reset();
         dma_pusher.suspensions.fetch_add(1, std::memory_order_release);
         Nx2SemaphoreWaiters::Get().Remove(this);
@@ -664,6 +673,12 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             VideoCommon::Nx2FastDraw::NoteSync();
             return;
         }
+        const u64 timeline_device =
+            VideoCommon::Nx2Timeline::Enabled()
+                ? dma_pusher.memory_manager.GpuToCpuAddress(acquire.address).value_or(0)
+                : 0;
+        VideoCommon::Nx2Timeline::Add(VideoCommon::Nx2Timeline::Event::AcquireBegin,
+                                      timeline_device, acquire.value);
         const bool not_met = without_drain == AcquireCheck::NotMet;
         const bool skip_not_met_drain =
             not_met && VideoCommon::GpuSplit::Get().SoftReleasesEnabled();
@@ -674,6 +689,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             VideoCommon::Count(stats.drained);
             DrainBackFor(not_met ? VideoCommon::AcquireDrain::Other : drain_reason);
             if (acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
+                VideoCommon::Nx2Timeline::Add(VideoCommon::Nx2Timeline::Event::AcquireEnd,
+                                              timeline_device, acquire.value);
                 VideoCommon::Nx2FastDraw::NoteSync();
                 return;
             }
@@ -707,6 +724,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             dma_pusher.suspensions.fetch_add(1, std::memory_order_release);
             VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireWaits, 1);
         } else {
+            VideoCommon::Nx2Timeline::Add(VideoCommon::Nx2Timeline::Event::AcquireEnd,
+                                          timeline_device, acquire.value);
             waiters.Remove(this);
         }
     } else {

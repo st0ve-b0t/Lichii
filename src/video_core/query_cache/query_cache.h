@@ -24,6 +24,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_timeline.h"
 #include "video_core/query_cache/bank_base.h"
 #include "video_core/query_cache/frame_trace.h"
 #include "video_core/query_cache/query_base.h"
@@ -436,6 +437,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             shadow.NoteDirectRelease(op_cpu_addr, op_addr);
         }
         Tegra::Nx2SemaphoreWaiters::Get().OnWrite(op_cpu_addr, static_cast<u32>(query_base->value));
+        Nx2Timeline::Add(Nx2Timeline::Event::Landed, op_cpu_addr,
+                         static_cast<u32>(query_base->value));
         if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
             const bool wide = True(query_base->flags & QueryFlagBits::HasTimestamp);
             LOG_INFO(HW_GPU,
@@ -502,6 +505,7 @@ void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 p
         shadow.NoteDirectRelease(cpu_addr, addr);
     }
     Tegra::Nx2SemaphoreWaiters::Get().OnWrite(cpu_addr, payload);
+    Nx2Timeline::Add(Nx2Timeline::Event::Landed, cpu_addr, payload);
     if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
         LOG_INFO(HW_GPU,
                  "DKB_QUERY write n={} path=immediate gpu={:#x} device={:#x} type={} bytes={} "

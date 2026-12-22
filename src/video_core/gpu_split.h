@@ -199,6 +199,12 @@ inline u32 g_test_valve_ms{1};
 /// EDEN_NX2_TEST_FENCED_POLL=1: an equal or mask acquire on a word a queued fence releases waits
 /// as a suspended channel's poll of it does, without the drain.
 inline bool g_test_fenced_poll{};
+/// EDEN_NX2_TEST_FENCED_PASS=1: an equal or mask acquire passes on the last release sent to its
+/// word when a fence writes it, as a greater-or-equal one does, or waits for its value.
+inline bool g_test_fenced_pass{};
+/// EDEN_NX2_TEST_MET_PASS=1: a greater-or-equal acquire on a mirrored word that meets it now passes
+/// with a fenced release still queued.
+inline bool g_test_met_pass{};
 /// EDEN_NX2_TEST_LIST_PLACED=1: command lists wait for writers the front can place over their pages
 /// only. Unsafe where one it can't place writes them: what those waits cost at most.
 inline bool g_test_list_placed{};
