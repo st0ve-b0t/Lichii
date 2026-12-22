@@ -256,6 +256,7 @@ add_library(video_core STATIC
     vulkan_common/device_buffer_pool.h
     vulkan_common/graphics_pipeline_library_policy.h
     vulkan_common/integrated_vram_cap.h
+    vulkan_common/push_descriptor_policy.h
     vulkan_common/ffx_files.h
     vulkan_common/ffx_runtime.cpp
     vulkan_common/ffx_runtime.h

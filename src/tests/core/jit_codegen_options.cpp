@@ -44,28 +44,15 @@ extern char** environ;
 
 // Prefer the project's arch macro (covers MSVC _M_X64). Exclude ARM64EC, which also defines _M_X64.
 #if defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)
+#include "jit_codegen_test_env.h"
+
 namespace {
 
 using namespace Dynarmic;
 using Vector = A64::Vector;
 
-constexpr u32 Svc0 = 0xD4000001;
-
-void EnableCodegenOptions(A64::UserConfig& config) {
-    config.spill_to_free_gpr = true;
-    config.scratch_copy_to_free_reg = true;
-    config.elide_redundant_zext = true;
-    config.fold_address_offsets = true;
-    config.omit_block_frame = true;
-    config.fast_dispatch_table_bits = 16;
-    config.fast_dispatch_set_associative = true;
-    config.rsb_size = 32;
-    config.compact_block_exits = true;
-    config.far_code = true;
-    config.reuse_host_flags = true;
-    config.halt_check_on_back_edges = true;
-    config.host_call_return = true;
-}
+using JitTest::EnableCodegenOptions;
+using JitTest::Svc0;
 
 struct State {
     std::array<u64, 31> regs;
@@ -85,38 +72,8 @@ State Capture(A64::Jit& jit, std::map<u64, u8> memory) {
                  jit.GetFpsr() & ~u32{0x9F}, std::move(memory)};
 }
 
-/// Memory is a map with a pattern for unwritten bytes; code outside the block is SVC #0, which
-/// stops the run (there is no cycle counter to do it).
-class RandomBlockEnv final : public A64::UserCallbacks {
+class RandomBlockEnv final : public JitTest::BlockEnv {
 public:
-    A64::Jit* jit = nullptr;
-    std::vector<u32> code;
-    u64 code_start = 0;
-    std::map<u64, u8> memory;
-
-    std::optional<std::uint32_t> MemoryReadCode(u64 vaddr) override {
-        return vaddr - code_start < code.size() * 4 ? code[(vaddr - code_start) / 4] : Svc0;
-    }
-    u64 MemoryRead(u64 vaddr, size_t size) override {
-        u64 value = 0;
-        for (size_t i = 0; i < size; ++i) {
-            const auto it = memory.find(vaddr + i);
-            value |= u64(it != memory.end() ? it->second : u8(vaddr + i)) << (8 * i);
-        }
-        return value;
-    }
-    Vector MemoryRead128(u64 vaddr) override {
-        return {MemoryRead(vaddr, 8), MemoryRead(vaddr + 8, 8)};
-    }
-    void MemoryWrite(u64 vaddr, u64 value, size_t size) override {
-        for (size_t i = 0; i < size; ++i) {
-            memory[vaddr + i] = u8(value >> (8 * i));
-        }
-    }
-    void MemoryWrite128(u64 vaddr, Vector value) override {
-        MemoryWrite(vaddr, value[0], 8);
-        MemoryWrite(vaddr + 8, value[1], 8);
-    }
     bool MemoryWriteExclusive8(u64 vaddr, u8 value, u8) override { return Write(vaddr, value, 1); }
     bool MemoryWriteExclusive16(u64 vaddr, u16 value, u16) override { return Write(vaddr, value, 2); }
     bool MemoryWriteExclusive32(u64 vaddr, u32 value, u32) override { return Write(vaddr, value, 4); }
@@ -125,11 +82,6 @@ public:
         MemoryWrite128(vaddr, value);
         return true;
     }
-    void CallSVC(std::uint32_t) override { jit->HaltExecution(); }
-    void ExceptionRaised(u64, A64::Exception) override {}
-    void AddTicks(u64) override {}
-    u64 GetTicksRemaining() override { return 0; }
-    u64 GetCNTPCT() override { return 0; }
 
 private:
     bool Write(u64 vaddr, u64 value, size_t size) {
@@ -193,6 +145,91 @@ bool ShouldTest(u32 instruction, u64 pc, bool is_last) {
             return false;
         }
     });
+}
+
+TEST_CASE("Integer selects after floating-point compares respect unordered inputs",
+          "[jit_codegen_options][fp_integer_select]") {
+    // Adjacent ARM conditions are inverses. Select the even condition, then invert for odd.
+    const auto passes = [](u32 nzcv, u32 cond) {
+        const bool n = nzcv & 8;
+        const bool z = nzcv & 4;
+        const bool c = nzcv & 2;
+        const bool v = nzcv & 1;
+        const bool tests[] = {z, c, n, v, c && !z, n == v, !z && (n == v)};
+        return tests[cond / 2] != bool(cond & 1);
+    };
+    for (const bool reuse : {false, true}) {
+        for (const bool overwrite : {false, true}) {
+            RandomBlockEnv env;
+            ExclusiveMonitor monitor{1};
+            A64::UserConfig cfg{};
+            cfg.callbacks = &env;
+            cfg.global_monitor = &monitor;
+            cfg.enable_cycle_counting = false;
+            EnableCodegenOptions(cfg);
+            cfg.reuse_host_flags = reuse;
+            cfg.omit_block_frame = false;
+            A64::Jit jit{cfg};
+            env.jit = &jit;
+            for (u32 wide : {0U, 1U}) {
+                for (u32 signaling : {0U, 1U}) {
+                    for (u32 cond = 0; cond < 14; ++cond) {
+                        const u64 one = wide ? 0x3ff0000000000000ULL : 0x3f800000ULL;
+                        const u64 sign = wide ? 1ULL << 63 : 1ULL << 31;
+                        const u64 inf = wide ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+                        const u64 qnan = inf | (wide ? 1ULL << 51 : 1ULL << 22);
+                        // FCMP(E) followed by CSET or CSEL. A second FCMP
+                        // overwrites NZCV, or a CSET reads it again.
+                        const u32 select = wide ? 0x9a830042U : 0x1a830042U;
+                        const u32 set = wide ? 0x9a9f07e2U : 0x1a9f07e2U;
+                        struct Pair {
+                            u64 a, b;
+                            u32 flags;
+                        };
+                        const Pair inputs[] = {
+                            {one, one, 6},      {0, sign, 6},         {one, 0, 2},
+                            {0, one, 8},        {one | sign, one, 8}, {inf, one, 2},
+                            {inf | sign, 0, 8}, {inf, inf, 6},        {one, qnan, 3},
+                            {qnan, one, 3},     {inf | 1, one, 3},    {one, inf | 1, 3},
+                            {qnan, inf | 1, 3}};
+                        for (const bool cset : {false, true}) {
+                            env.code_start += 0x100;
+                            env.code = {0x1e212000U | (wide << 22) | (signaling << 4),
+                                        cset ? set | ((cond ^ 1U) << 12) : select | (cond << 12),
+                                        overwrite ? 0x1e242080U : 0x9a9f17e5U, Svc0};
+                            for (const auto [a, b, nzcv] : inputs) {
+                                CAPTURE(reuse, overwrite, wide, signaling, cond, cset, a, b);
+                                constexpr u64 yes = 0xdeadbeef01234567ULL;
+                                constexpr u64 no = 0xcafebabe89abcdefULL;
+                                jit.SetPC(env.code_start);
+                                jit.SetPstate(0xf0000000);
+                                jit.SetFpsr(0);
+                                jit.SetRegister(2, yes);
+                                jit.SetRegister(3, no);
+                                jit.SetVector(0, Vector{a, ~u64{0}});
+                                jit.SetVector(1, Vector{b, ~u64{0}});
+                                jit.SetVector(4, Vector{0, 0});
+                                jit.Run();
+                                const bool pass = passes(nzcv, cond);
+                                const u64 expected = cset ? u64(pass) : (pass ? yes : no);
+                                REQUIRE(jit.GetRegister(2) == (wide ? expected : u32(expected)));
+                                REQUIRE(jit.GetRegister(3) == no);
+                                if (!overwrite) {
+                                    REQUIRE(jit.GetRegister(5) == u64(nzcv == 6));
+                                }
+                                REQUIRE((jit.GetPstate() >> 28) == (overwrite ? 6U : nzcv));
+                                const bool invalid =
+                                    (signaling && nzcv == 3) || a == (inf | 1) || b == (inf | 1);
+                                CHECK((jit.GetFpsr() & 1) == u32(invalid));
+                                CHECK(jit.GetVector(0)[1] == ~u64{0});
+                                CHECK(jit.GetVector(1)[1] == ~u64{0});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A branch back into the block would loop forever without a cycle counter.
@@ -280,6 +317,152 @@ TEST_CASE("JIT codegen options: random blocks", "[jit_codegen_options]") {
             INFO("0x" << std::hex << inst);
         }
         REQUIRE(states[0] == states[1]);
+    }
+}
+
+TEST_CASE("Floating-point selects preserve scalar bits and observable NZCV",
+          "[jit_codegen_options][fp_select]") {
+    // Adjacent ARM conditions are inverses. Select the even condition, then invert for odd.
+    const auto passes = [](u32 nzcv, u32 cond) {
+        const bool n = nzcv & 8;
+        const bool z = nzcv & 4;
+        const bool c = nzcv & 2;
+        const bool v = nzcv & 1;
+        const bool tests[] = {z, c, n, v, c && !z, n == v, !z && (n == v)};
+        return tests[cond / 2] != bool(cond & 1);
+    };
+    for (const bool reuse : {false, true}) {
+        for (const bool overwrite : {false, true}) {
+            RandomBlockEnv env;
+            ExclusiveMonitor monitor{1};
+            A64::UserConfig cfg{};
+            cfg.callbacks = &env;
+            cfg.global_monitor = &monitor;
+            cfg.enable_cycle_counting = false;
+            EnableCodegenOptions(cfg);
+            cfg.reuse_host_flags = reuse;
+            cfg.omit_block_frame = false;
+            A64::Jit jit{cfg};
+            env.jit = &jit;
+            for (u32 wide : {0U, 1U}) {
+                for (u32 signaling : {0U, 1U}) {
+                    for (u32 cond = 0; cond < 14; ++cond) {
+                        const u64 one = wide ? 0x3ff0000000000000ULL : 0x3f800000ULL;
+                        const u64 sign = wide ? 1ULL << 63 : 1ULL << 31;
+                        const u64 inf = wide ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+                        const u64 qnan = inf | (wide ? 1ULL << 51 : 1ULL << 22);
+                        env.code_start += 0x100;
+                        // FCMP(E) V0,V1 and FCSEL V2,V2,V3 (S or D). A second
+                        // compare overwrites NZCV, or CSET reads the original flags.
+                        env.code = {0x1e212000U | (wide << 22) | (signaling << 4),
+                                    0x1e230c42U | (wide << 22) | (cond << 12),
+                                    overwrite ? 0x1e242080U : 0x9a9f17e2U, Svc0};
+                        struct Pair {
+                            u64 a, b;
+                            u32 flags;
+                        };
+                        const Pair inputs[] = {
+                            {one, one, 6},      {0, sign, 6},         {one, 0, 2},
+                            {0, one, 8},        {one | sign, one, 8}, {inf, one, 2},
+                            {inf | sign, 0, 8}, {inf, inf, 6},        {one, qnan, 3},
+                            {qnan, one, 3},     {inf | 1, one, 3},    {one, inf | 1, 3},
+                            {qnan, inf | 1, 3}};
+                        for (const auto [a, b, nzcv] : inputs) {
+                            CAPTURE(reuse, overwrite, wide, signaling, cond, a, b, nzcv);
+                            jit.SetPC(env.code_start);
+                            jit.SetPstate(0xf0000000);
+                            jit.SetFpsr(0);
+                            jit.SetRegister(2, 3);
+                            jit.SetVector(0, Vector{a, ~u64{0}});
+                            jit.SetVector(1, Vector{b, ~u64{0}});
+                            const u64 payload = qnan | 0x1234;
+                            jit.SetVector(2, Vector{payload, ~u64{0}});
+                            jit.SetVector(3, Vector{sign, ~u64{0}});
+                            jit.SetVector(4, Vector{0, 0});
+                            jit.Run();
+                            const u64 expected = passes(nzcv, cond) ? payload : sign;
+                            REQUIRE(jit.GetVector(2)[0] == expected);
+                            REQUIRE(jit.GetVector(2)[1] == 0);
+                            REQUIRE(jit.GetVector(3)[0] == sign);
+                            if (!overwrite) {
+                                REQUIRE(jit.GetRegister(2) == u64(nzcv == 6));
+                            }
+                            REQUIRE((jit.GetPstate() >> 28) == (overwrite ? 6U : nzcv));
+                            REQUIRE(jit.GetVector(0)[0] == a);
+                            REQUIRE(jit.GetVector(1)[0] == b);
+                            const bool invalid =
+                                (signaling && nzcv == 3) || a == (inf | 1) || b == (inf | 1);
+                            CHECK((jit.GetFpsr() & 1) == u32(invalid));
+                            CHECK(jit.GetVector(0)[1] == ~u64{0});
+                            CHECK(jit.GetVector(1)[1] == ~u64{0});
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+#if defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)
+TEST_CASE("Vector floating-point comparisons respect flush-to-zero and NaNs",
+          "[jit_codegen_options][vector_compare]") {
+    RandomBlockEnv env;
+    ExclusiveMonitor monitor{1};
+    A64::UserConfig cfg{};
+    cfg.callbacks = &env;
+    cfg.global_monitor = &monitor;
+    cfg.enable_cycle_counting = false;
+    A64::Jit jit{cfg};
+    env.jit = &jit;
+
+    // FCMEQ, FCMGT and FCMGE Vd, V1, V2 in 2S, 4S and 2D forms.
+    constexpr u32 ops[] = {0x0e20e400U, 0x2ea0e400U, 0x2e20e400U};
+    for (const u32 shape : {0U, 0x40000000U, 0x40400000U}) {
+        const bool wide = shape == 0x40400000U;
+        const u64 sign = wide ? 1ULL << 63 : 1ULL << 31;
+        const u64 one = wide ? 0x3ff0000000000000ULL : 0x3f800000ULL;
+        const u64 snan = wide ? 0x7ff0000000000001ULL : 0x7f800001ULL;
+        const u64 qnan = snan | (wide ? 1ULL << 51 : 1ULL << 22);
+        const auto lanes = [=](u64 a, u64 b) -> Vector {
+            if (wide) {
+                return {a, b};
+            }
+            return {a | (b << 32), shape == 0 ? 0 : b | (a << 32)};
+        };
+        for (u32 op = 0; op < 3; ++op) {
+            for (const u32 dest : {0U, 1U, 2U}) {
+                env.code_start += 0x100;
+                env.code = {ops[op] | shape | 0x20020U | dest, Svc0};
+                for (const bool flush : {false, true}) {
+                    CAPTURE(shape, op, dest, flush);
+                    const auto check = [&](Vector a, Vector b, bool first, bool second, bool invalid) {
+                        jit.SetPC(env.code_start);
+                        jit.SetFpcr(u32(flush) << 24);
+                        jit.SetFpsr(0x10);
+                        jit.SetVector(0, Vector{~u64{0}, ~u64{0}});
+                        jit.SetVector(1, a);
+                        jit.SetVector(2, b);
+                        jit.Run();
+                        const u64 mask = wide ? ~u64{0} : 0xffffffffULL;
+                        CHECK(jit.GetVector(dest) == lanes(first ? mask : 0, second ? mask : 0));
+                        CHECK((jit.GetFpsr() & 0x11) == (0x10U | u32(invalid)));
+                        if (dest != 1) {
+                            CHECK(jit.GetVector(1) == a);
+                        }
+                        if (dest != 2) {
+                            CHECK(jit.GetVector(2) == b);
+                        }
+                    };
+                    // Positive and negative subnormals compared with signed zeros.
+                    check(lanes(1, sign | 1), lanes(sign, 0), op == 0 ? flush : op == 2 || !flush,
+                          op != 1 && flush, false);
+                    check(lanes(one, sign), lanes(sign | one, 0), op != 0, op != 1, false);
+                    check(lanes(qnan, one), lanes(one, qnan), false, false, op != 0);
+                    check(lanes(one, snan), lanes(one, one), op != 1, false, true);
+                }
+            }
+        }
     }
 }
 #endif
