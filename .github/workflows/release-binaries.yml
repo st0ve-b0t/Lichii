@@ -622,7 +622,15 @@ jobs:
           else
             c++ -v 2>&1 | grep -E '^gcc version|Selected GCC' || true
           fi
-          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${flags[@]}"
+          # The time zone data's server (git.eden-emu.dev) often refuses a download for minutes.
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${flags[@]}"; then
+              exit 0
+            fi
+            echo "Configure attempt $attempt failed; trying again in 90 s"
+            sleep 90
+          done
+          exit 1
 
       # A profile older than the source only warns: functions changed since training lose their
       # profile data and are optimized as in the ThinLTO build. clang-cl 22 reads LLVM's indexed
