@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,6 +19,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
@@ -73,6 +75,36 @@ enum class AcquireUnsettled : u32 {
     Writes,    ///< The back has yet to run another write sent there, or one after the note
     Unnoted,   ///< A release the front did not note may land yet
     Fenced,    ///< The last release noted there lands once its fence ran, and has not yet
+    Count,
+};
+
+/// What sent the writer a command list waits for (GpuSplit::WaitForSyncedListWrites), counted with
+/// the acquires. Up to Placed: GpuSplit::NoteWriter, which every list after the next sync waits
+/// for, as the front can't tell where it writes. From Placed on: a range over the list's pages.
+enum class ListWriter : u32 {
+    Method,         ///< An engine method that may write memory, or one past the registers
+    QmdUnmapped,    ///< An inline QMD at an unmapped address
+    QmdUnvalued,    ///< A QMD signal the front's view did not value as it was sent
+    ShaderCold,     ///< A dispatch whose shader the back has not published yet (Nx2ComputeWrites)
+    ShaderUnplaced, ///< ...whose shader writes through more than plain storage buffers
+    NullPointer,    ///< ...with a pointer set or unreadable that was null when it was translated
+    Descriptor,     ///< ...with a storage buffer descriptor the front can't read
+    Evicted,        ///< A placed range dropped to make room for newer ones
+    Placed,         ///< A storage buffer a dispatch writes
+    PlacedUpload,   ///< An inline upload or inline QMD
+    PlacedCopy,     ///< A copy engine launch or its semaphore
+    Count,
+};
+
+/// Why an acquire drained the split, to time the drains by it.
+enum class AcquireDrain : u32 {
+    Settings,  ///< AcquireStats::drain_settings
+    Word,      ///< AcquireStats::drain_word
+    Unsettled, ///< An equal or mask acquire other than Fenced
+    Fenced,    ///< AcquireUnsettled::Fenced
+    Queued,    ///< AcquireStats::drain_queued
+    Valve,     ///< AcquireStats::valve_drains
+    Other,
     Count,
 };
 
@@ -150,6 +182,13 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_waits{};
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_before_ns{};
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_after_ns{};
+    /// The list writer waits and their time by the writer they wait for, and the acquire drains
+    /// by why they drain
+    std::array<std::atomic<u64>, static_cast<size_t>(ListWriter::Count)> list_waits{};
+    std::array<std::atomic<u64>, static_cast<size_t>(ListWriter::Count)> list_wait_ns{};
+    std::array<std::atomic<u64>, static_cast<size_t>(ListWriter::Count)> list_writers{};
+    std::array<std::atomic<u64>, static_cast<size_t>(AcquireDrain::Count)> acquire_drains{};
+    std::array<std::atomic<u64>, static_cast<size_t>(AcquireDrain::Count)> acquire_drain_ns{};
 };
 inline AcquireStats g_acquire_stats;
 /// Whether g_acquire_stats counts, as of the split's last start.
@@ -162,6 +201,23 @@ inline void Count(std::atomic<u64>& counter, u64 amount = 1) {
         counter.fetch_add(amount, std::memory_order_relaxed);
     }
 }
+
+inline constexpr std::array<const char*, static_cast<size_t>(ListWriter::Count)> list_writer_names{
+    "method",          "unmapped QMD",  "unvalued QMD", "cold shader",
+    "unplaced shader", "null pointer",  "descriptor",   "evicted range",
+    "placed buffer",   "placed upload", "placed copy",
+};
+
+inline constexpr std::array<const char*, static_cast<size_t>(AcquireDrain::Count)>
+    acquire_drain_names{
+        "settings",
+        "GPU-written word",
+        "other writes queued",
+        "fence yet to run",
+        "queued release unknown or short",
+        "1 ms valve",
+        "other",
+    };
 
 inline constexpr std::array<const char*, static_cast<size_t>(DrainSite::Count)> drain_site_names{
     "other",           "fetch drain",   "acquire",    "semaphore flush", "fence release",
@@ -1312,6 +1368,7 @@ public:
     }
     /// Logs g_acquire_stats every 10 s (front, while they count).
     void ReportAcquire();
+    void ReportWaitCauses();
     /// Waits until the back executed everything sent so far.
     void Drain(DrainSite site = DrainSite::Other);
     /// The ring position after the entries sent so far, for WaitUntil and Ran. The state writes
@@ -1339,12 +1396,17 @@ public:
     }
 
     /// Compute or copy work was just sent: what can write GPU-written command lists.
-    void NoteWriter() {
+    /// `why` and `code` (a dispatch's program address) only name it in the list waits' counts.
+    void NoteWriter(ListWriter why = ListWriter::Method, u64 code = 0) {
         last_writer_position = write_position;
+        last_writer = {why, code};
+        Count(g_acquire_stats.list_writers[static_cast<size_t>(why)]);
     }
     /// Placed compute SSBO or copy destination range: avoids stalling unrelated command lists.
-    void NotePlacedWriter(DAddr device_begin, u64 size);
-    void NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
+    void NotePlacedWriter(DAddr device_begin, u64 size, ListWriter why = ListWriter::Placed,
+                          u64 code = 0);
+    void NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
+                          ListWriter why, u64 code = 0);
     /// Waits until the back executed the compute and copy work sent so far (not what came after).
     /// Returns whether any of it was still queued.
     bool WaitForWriters();
@@ -1360,6 +1422,7 @@ public:
     void NoteSync(u64 queued_release = 0) {
         last_sync_position = write_position;
         synced_writer_position = last_writer_position;
+        synced_writer = last_writer;
         queued_sync_release = queued_release;
     }
     /// Waits until the back executed the work sent before the last NoteSync. Returns whether any
@@ -1763,6 +1826,18 @@ private:
     u64 last_writer_position{};
     u64 last_sync_position{};
     u64 synced_writer_position{};
+    struct ListWriterName {
+        ListWriter why{};
+        u64 code{};
+    };
+    ListWriterName last_writer{};   ///< What sent last_writer_position
+    ListWriterName synced_writer{}; ///< What sent synced_writer_position
+    /// The list waits by writer and program, front only (ReportAcquire).
+    struct WriterWaits {
+        u64 count{};
+        u64 ns{};
+    };
+    std::map<std::pair<ListWriter, u64>, WriterWaits> writer_waits;
     u64 queued_sync_release{}; ///< NoteSync: the queued release that met the last acquire
     u64 last_entry_start{}; ///< Where the last entry sent starts
     struct SemaphoreWrite {
@@ -1816,9 +1891,10 @@ private:
         DAddr begin{};
         DAddr end{};
         u64 position{};
+        ListWriterName name{};
     };
     u64 PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
-                            u64 max_position);
+                            u64 max_position, ListWriterName* name = nullptr);
     u64 placed_head{};
     u64 placed_tail{};
     std::array<PlacedWriter, MaxPlacedWriters> placed_writers{};

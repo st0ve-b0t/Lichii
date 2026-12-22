@@ -74,6 +74,25 @@ void DrainBack() {
     VideoCommon::GpuSplit::Get().Drain(VideoCommon::DrainSite::Acquire);
 }
 
+// Why CheckWithoutDrain last asked for a drain (front only).
+VideoCommon::AcquireDrain drain_reason{};
+
+// DrainBack for an acquire, timed by why it drains.
+void DrainBackFor(VideoCommon::AcquireDrain why) {
+    if (!VideoCommon::g_acquire_counting) {
+        DrainBack();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    DrainBack();
+    auto& stats = VideoCommon::g_acquire_stats;
+    VideoCommon::Count(stats.acquire_drains[static_cast<size_t>(why)]);
+    VideoCommon::Count(stats.acquire_drain_ns[static_cast<size_t>(why)],
+                       static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count()));
+}
+
 // The fence manager records into the scheduler and downloads the CPU's writes over GPU data:
 // the back's state, which a drained back still uses from its idle hook (it submits).
 void ReleaseFences(DmaPusher& dma_pusher) {
@@ -140,12 +159,14 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
     auto& stats = VideoCommon::g_acquire_stats;
     if (!split.Active() || !split.FrontMacros() || !ReleasesLandAtOnce()) {
         VideoCommon::Count(stats.drain_settings);
+        drain_reason = VideoCommon::AcquireDrain::Settings;
         return AcquireCheck::Drain;
     }
     if (dma_pusher.memory_manager.OverlapsSyncpointShim(acquire.address, sizeof(u32))) {
         const auto syncpoint_id = dma_pusher.memory_manager.SyncpointShimId(acquire.address);
         if (!syncpoint_id || !split.SyncpointIncrementLanded(*syncpoint_id)) {
             VideoCommon::Count(stats.drain_word);
+            drain_reason = VideoCommon::AcquireDrain::Word;
             return AcquireCheck::Drain;
         }
         return acquire.Matches(dma_pusher.memory_manager.Read<u32>(acquire.address))
@@ -156,6 +177,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
     // A word the buffer cache may hold newer than memory is read through the back.
     if (!device || Nx2MayBeGpuWritten(*device, sizeof(u32))) {
         VideoCommon::Count(stats.drain_word);
+        drain_reason = VideoCommon::AcquireDrain::Word;
         return AcquireCheck::Drain;
     }
     if (!acquire.WaitsToReach()) {
@@ -216,6 +238,9 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         }
         VideoCommon::Count(stats.drain_operation);
         VideoCommon::Count(stats.unsettled[static_cast<size_t>(why)]);
+        drain_reason = why == VideoCommon::AcquireUnsettled::Fenced
+                           ? VideoCommon::AcquireDrain::Fenced
+                           : VideoCommon::AcquireDrain::Unsettled;
         return AcquireCheck::Drain;
     }
     auto queued = split.QueuedSemaphoreWriteAt(*device);
@@ -258,6 +283,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
                 }
             }
             VideoCommon::Count(stats.drain_queued);
+            drain_reason = VideoCommon::AcquireDrain::Queued;
             return AcquireCheck::Drain;
         }
         // Else a fenced release the back ran whose fence has yet to run decides nothing: memory
@@ -275,6 +301,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
                 }
             }
             VideoCommon::Count(stats.drain_queued);
+            drain_reason = VideoCommon::AcquireDrain::Queued;
             if (VideoCommon::g_acquire_counting && !queued->known) {
                 VideoCommon::Count(stats.queued_unknown);
                 if (acquire.Matches(read_current())) {
@@ -392,7 +419,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
     VideoCommon::Count(stats.drained);
     // The release may still be queued for the split GPU thread's back half (and the caches
     // ReadSemaphoreWord asks are its state).
-    DrainBack();
+    DrainBackFor(valve ? VideoCommon::AcquireDrain::Valve : drain_reason);
     const u32 current = ReadSemaphoreWord(dma_pusher, pending_acquire->address);
     if (Nx2SemaphoreWaiters::Get().Latched(this)) {
         if (static std::atomic<u32> rescued{};
@@ -643,7 +670,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         }
         if (!skip_not_met_drain) {
             VideoCommon::Count(stats.drained);
-            DrainBack();
+            DrainBackFor(not_met ? VideoCommon::AcquireDrain::Other : drain_reason);
             if (acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
                 VideoCommon::Nx2FastDraw::NoteSync();
                 return;
