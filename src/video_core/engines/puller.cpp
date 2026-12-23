@@ -607,9 +607,8 @@ void Puller::ProcessFenceActionMethod(DmaPusher& dma_pusher) {
         if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
             split.NoteShimWrite();
             split.NoteSyncpointIncrement(syncpoint_id,
-                                         split.OrdersWrites()
-                                             ? VideoCommon::GpuSplit::Landing::Fenced
-                                             : VideoCommon::GpuSplit::Landing::AtRun);
+                                         split.OrderedLanding(
+                                             VideoCommon::GpuSplit::Landing::AtRun));
         }
         break;
     }
@@ -650,10 +649,11 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         VideoCommon::GpuSplit::Get().EndOrderIfLanded();
         OnBack([rasterizer = dma_pusher.rasterizer, sequence_address, mirror, properties, payload] {
             auto flags = properties;
-            if (False(flags & VideoCommon::QueryPropertiesFlags::IsAFence) &&
-                VideoCommon::GpuSplit::Get().OrderOnBack(VideoCommon::OrderedWrite::Release)) {
-                flags |= VideoCommon::QueryPropertiesFlags::IsAFence;
-            }
+            const VideoCore::OrderedFenceScope order{
+                True(flags & VideoCommon::QueryPropertiesFlags::IsAFence)
+                    ? 0
+                    : VideoCommon::GpuSplit::Get().OrderReportOnBack(
+                          VideoCommon::OrderedWrite::Release, flags)};
             rasterizer->Query(sequence_address, VideoCommon::QueryType::Payload, flags, payload, 0);
             if (mirror != 0) {
                 rasterizer->Query(mirror, VideoCommon::QueryType::Payload,
@@ -661,9 +661,9 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             }
         }, VideoCommon::GpuSplit::Writes::Noted);
         const bool four_words = properties == VideoCommon::QueryPropertiesFlags::HasTimeout;
-        const auto landing = VideoCommon::GpuSplit::ReportLanding(
-            properties == VideoCommon::QueryPropertiesFlags::IsAFence ||
-            VideoCommon::GpuSplit::Get().OrdersWrites());
+        const auto landing =
+            VideoCommon::GpuSplit::Get().OrderedLanding(VideoCommon::GpuSplit::ReportLanding(
+                properties == VideoCommon::QueryPropertiesFlags::IsAFence));
         NoteRelease(dma_pusher, sequence_address, payload, four_words, landing);
         if (auto& split = VideoCommon::GpuSplit::Get(); mirror != 0 && split.Active()) {
             const u64 size = four_words ? 16 : 4;

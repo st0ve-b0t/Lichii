@@ -214,9 +214,13 @@ void GpuSplit::MaybeStart(Core::System& system_) {
     };
     g_acquire_fenced = asked("EDEN_NX2_ACQUIRE_FENCED");
     g_acquire_order_gequal = asked("EDEN_NX2_ACQUIRE_ORDER_GEQUAL");
+    g_acquire_order_early = asked("EDEN_NX2_ACQUIRE_ORDER_EARLY");
     if (g_acquire_fenced || g_acquire_order_gequal) {
-        LOG_INFO(HW_GPU, "Early acquires: equal and mask {}, writes after greater-or-equal {}",
-                 g_acquire_fenced ? "on" : "off", g_acquire_order_gequal ? "ordered" : "as sent");
+        LOG_INFO(HW_GPU,
+                 "Early acquires: equal and mask {}, writes after greater-or-equal {}, ordered "
+                 "writes run {}",
+                 g_acquire_fenced ? "on" : "off", g_acquire_order_gequal ? "ordered" : "as sent",
+                 g_acquire_order_early ? "once the release landed" : "with a fence of their own");
     }
     ring = std::make_unique<u64[]>(RingWords);
     ++starts; // Before the back starts: its holds name entries with it (EntryTag)
@@ -528,6 +532,8 @@ void GpuSplit::Stop() {
         fenced_sealed = 0;
         fenced_landed.store(0, std::memory_order_release);
     }
+    // The back would have made these writes itself.
+    RunOrderedLanded(true);
     semaphore_writes.clear();
     semaphore_writes.reserve(1024);
     semaphore_writes_limit = 1024;
@@ -535,7 +541,8 @@ void GpuSplit::Stop() {
     early_passes.clear();
     order_open = false;
     order_entry = 0;
-    back_orders = false;
+    ordered_done = 0;
+    back_order_entry = 0;
     mirror_semaphore_writes_limit = 1024;
     syncpoint_writes.fill({});
     last_any_write = 0;
@@ -719,27 +726,18 @@ void GpuSplit::NoteSemaphoreWrite(u64 device_address, u32 payload, bool known, b
         .payload = payload,
         .known = known,
         .at_least = at_least,
-        .fenced = landing == Landing::Fenced,
+        .fenced = landing != Landing::AtRun,
+        .ordered = landing == Landing::Ordered,
     };
     const u64 word = device_address & ~u64{3};
-    if (!write.fenced) {
-        if (const auto mit = mirror_semaphore_writes.find(word);
-            mit != mirror_semaphore_writes.end() && mit->second.fenced && !InMemory(mit->second)) {
-            write.entry = mit->second.entry;
-            write.known = false;
-            write.at_least = false;
-            write.fenced = true;
-        }
+    if (const auto mit = mirror_semaphore_writes.find(word);
+        mit != mirror_semaphore_writes.end() && MayLandOver(mit->second, landing)) {
+        write.LandUnder(mit->second);
     }
     auto [it, inserted] = semaphore_writes.try_emplace(word, write);
     if (!inserted) {
-        if (!write.fenced && it->second.fenced && !InMemory(it->second)) {
-            // A fenced write sent before may land after this one: until it did, the word holds
-            // either.
-            write.entry = it->second.entry;
-            write.known = false;
-            write.at_least = false;
-            write.fenced = true;
+        if (MayLandOver(it->second, landing)) {
+            write.LandUnder(it->second);
         }
         it->second = write;
     }
@@ -779,23 +777,18 @@ void GpuSplit::NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool kn
         .payload = payload,
         .known = known,
         .at_least = false,
-        .fenced = landing == Landing::Fenced,
+        .fenced = landing != Landing::AtRun,
+        .ordered = landing == Landing::Ordered,
     };
     const u64 word = device_address & ~u64{3};
-    if (!write.fenced) {
-        if (const auto sit = semaphore_writes.find(word);
-            sit != semaphore_writes.end() && sit->second.fenced && !InMemory(sit->second)) {
-            write.entry = sit->second.entry;
-            write.known = false;
-            write.fenced = true;
-        }
+    if (const auto sit = semaphore_writes.find(word);
+        sit != semaphore_writes.end() && MayLandOver(sit->second, landing)) {
+        write.LandUnder(sit->second);
     }
     auto [it, inserted] = mirror_semaphore_writes.try_emplace(word, write);
     if (!inserted) {
-        if (!write.fenced && it->second.fenced && !InMemory(it->second)) {
-            write.entry = it->second.entry;
-            write.known = false;
-            write.fenced = true;
+        if (MayLandOver(it->second, landing)) {
+            write.LandUnder(it->second);
         }
         it->second = write;
     }
@@ -844,6 +837,20 @@ void GpuSplit::NoteChannelRelease(const void* channel, u64 device_address) {
     }
 }
 
+std::optional<u64> GpuSplit::OrderAfterPass(u64 word) const {
+    // What lands by itself is every fenced write there. An ordered one runs before every write
+    // ordered after it anyway, so passing on it asks for nothing more.
+    std::optional<u64> entry;
+    for (const auto* const writes : {&semaphore_writes, &mirror_semaphore_writes}) {
+        const auto it = writes->find(word);
+        if (it != writes->end() && it->second.fenced && !it->second.ordered &&
+            !InMemory(it->second)) {
+            entry = std::max(entry.value_or(0), it->second.entry);
+        }
+    }
+    return entry;
+}
+
 u64 GpuSplit::NoteEarlyPass(const void* channel, u64 device_address, bool order) {
     const u64 word = device_address & ~u64{3};
     const auto entry = UnlandedEntry(word);
@@ -851,17 +858,22 @@ u64 GpuSplit::NoteEarlyPass(const void* channel, u64 device_address, bool order)
         return 0; // It landed meanwhile.
     }
     NoteChannelWord(channel, word, *entry);
+    const auto after = OrderAfterPass(word);
     if (order) {
         Count(g_acquire_stats.early_passes);
-        order_entry = std::max(order_entry, *entry);
-        if (!order_open) {
-            order_open = true;
-            Count(g_acquire_stats.order_windows);
-            order_since = std::chrono::steady_clock::now();
-            Defer([this] { back_orders = true; }, FastDrawNeutral, Writes::Noted);
+        if (after && (!order_open || *after > order_entry)) {
+            order_entry = std::max(order_entry, *after);
+            if (!order_open) {
+                order_open = true;
+                Count(g_acquire_stats.order_windows);
+                order_since = std::chrono::steady_clock::now();
+            }
+            Defer([this, last = order_entry] { back_order_entry = last; }, FastDrawNeutral,
+                  Writes::Noted);
         }
     }
-    return *entry;
+    // An ordered write says no more than that the release it follows landed.
+    return after.value_or(order_entry);
 }
 
 void GpuSplit::CountOrderTime() {
@@ -874,25 +886,38 @@ void GpuSplit::CountOrderTime() {
 }
 
 void GpuSplit::EndOrderIfLanded() {
-    if (!order_open || fenced_landed.load(std::memory_order_acquire) <= order_entry) {
+    // In this order: a write found the release still to land before it was published here, so the
+    // count, raised before it looked, includes it. From then on nothing holds a write: none waits,
+    // and the release they all follow landed.
+    if (!order_open || fenced_landed.load(std::memory_order_seq_cst) <= order_entry ||
+        ordered_pending.load(std::memory_order_seq_cst) != 0) {
         return;
     }
     order_open = false;
+    ordered_done = EntryTag(last_entry_start);
     CountOrderTime();
-    Defer([this] { back_orders = false; }, FastDrawNeutral, Writes::Noted);
+    Defer([this] { back_order_entry = 0; }, FastDrawNeutral, Writes::Noted);
 }
 
 std::optional<u64> GpuSplit::AwaitsLanding(const void* channel, u64 device_address,
                                            u64 passed_entry) {
     const u64 word = device_address & ~u64{3};
+    const auto pass = early_passes.find({channel, word});
+    const auto entry = UnlandedEntry(word);
+    if (!entry) {
+        if (pass != early_passes.end()) {
+            early_passes.erase(pass);
+        }
+        return std::nullopt;
+    }
     const u64 landed = fenced_landed.load(std::memory_order_acquire);
     std::optional<u64> own;
-    if (const auto it = early_passes.find({channel, word}); it != early_passes.end()) {
+    if (pass != early_passes.end()) {
         const auto last = semaphore_writes.find(word);
-        if (landed > it->second) {
-            early_passes.erase(it);
+        if (landed > pass->second) {
+            early_passes.erase(pass);
         } else if (last == semaphore_writes.end() || last->second.known) {
-            own = it->second;
+            own = pass->second;
         }
         // Else a newer write may be there before the channel's own lands over it: waiting for that
         // one could miss the newer for good.
@@ -900,13 +925,9 @@ std::optional<u64> GpuSplit::AwaitsLanding(const void* channel, u64 device_addre
     if (landed > passed_entry) {
         return own;
     }
-    // Every fenced write up to passed_entry lands before what the channel passed on.
-    const auto entry = UnlandedEntry(word);
-    if (!entry) {
-        return own;
-    }
-    // A newer write hides which older one counts: then any write from the channel's own latches,
-    // as without the wait.
+    // Every fenced write up to passed_entry lands before what the channel passed on. A newer write
+    // hides which older one counts: then any write from the channel's own latches, as without the
+    // wait.
     return std::max(own.value_or(0), *entry <= passed_entry ? *entry : 0);
 }
 
@@ -920,7 +941,8 @@ void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
         .payload = 0,
         .known = false,
         .at_least = false,
-        .fenced = landing == Landing::Fenced,
+        .fenced = landing != Landing::AtRun,
+        .ordered = landing == Landing::Ordered,
     };
     SemaphoreWrite& slot = syncpoint_writes[id];
     if (!write.fenced && slot.fenced && !InMemory(slot)) {
@@ -1109,7 +1131,7 @@ std::deque<GpuSplit::HeldEntry>::iterator GpuSplit::FindHeldEntry(u64 tag) {
 }
 
 void GpuSplit::ReleaseFencedWrite(u64 tag) {
-    std::scoped_lock lock{fenced_mutex};
+    std::unique_lock lock{fenced_mutex};
     const auto it = FindHeldEntry(tag);
     // Stop forgot the entries: a hold of an earlier start lands nothing of this one.
     if (it == fenced_entries.end() || it->tag != tag) {
@@ -1117,6 +1139,67 @@ void GpuSplit::ReleaseFencedWrite(u64 tag) {
     }
     --it->holds;
     PublishFencedLanded();
+    lock.unlock();
+    if (ordered_pending.load(std::memory_order_seq_cst) != 0) {
+        RunOrderedLanded();
+    }
+}
+
+bool GpuSplit::HoldsReleased(u64 entry) {
+    std::scoped_lock lock{fenced_mutex};
+    for (const HeldEntry& held : fenced_entries) {
+        if (held.tag > entry) {
+            break;
+        }
+        if (held.holds != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool GpuSplit::OrderHolds(u64 entry) {
+    std::scoped_lock lock{ordered_mutex};
+    return !ordered_ops.empty() || ordered_running || !HoldsReleased(entry);
+}
+
+void GpuSplit::RunOrdered(u64 entry, std::function<void()>&& write) {
+    ordered_pending.fetch_add(1, std::memory_order_seq_cst);
+    {
+        std::unique_lock lock{ordered_mutex};
+        if (!HoldsReleased(entry)) {
+            // Whoever releases the last hold takes ordered_mutex after it did, and finds this.
+            ordered_ops.push_back({entry, std::move(write), TrackFencedWrite()});
+            Count(g_acquire_stats.order_held);
+            return;
+        }
+        // The writes before this one follow no later release, so none of them waits any more: the
+        // thread that landed theirs is running them. Any of them could have run on this thread,
+        // so none waits for it.
+        ordered_cv.wait(lock, [this] { return ordered_ops.empty() && !ordered_running; });
+    }
+    write();
+    ordered_pending.fetch_sub(1, std::memory_order_seq_cst);
+}
+
+void GpuSplit::RunOrderedLanded(bool all) {
+    std::unique_lock lock{ordered_mutex};
+    if (ordered_running) {
+        return; // From a write's own hold: the loop below goes on.
+    }
+    ordered_running = true;
+    while (!ordered_ops.empty() && (all || HoldsReleased(ordered_ops.front().entry))) {
+        OrderedOp op = std::move(ordered_ops.front());
+        ordered_ops.pop_front();
+        lock.unlock();
+        op.write();
+        op.hold.Release();
+        ordered_pending.fetch_sub(1, std::memory_order_seq_cst);
+        lock.lock();
+    }
+    ordered_running = false;
+    lock.unlock();
+    ordered_cv.notify_all();
 }
 
 void GpuSplit::SealFencedEntries(u64 position) {
@@ -1134,7 +1217,7 @@ void GpuSplit::PublishFencedLanded() {
     const u64 landed = fenced_entries.empty()
                            ? fenced_sealed
                            : std::min(fenced_sealed, fenced_entries.front().tag);
-    fenced_landed.store(landed, std::memory_order_release);
+    fenced_landed.store(landed, std::memory_order_seq_cst);
 }
 
 namespace {
@@ -2734,12 +2817,16 @@ void GpuSplit::ReportAcquire() {
                  "Early acquires per second: {:.1f} passed before their fence ran, {:.1f} waited "
                  "for a release to land; writes ordered behind them {:.1f} times, {:.1f} ms: "
                  "{:.1f} releases, {:.1f} syncpoint increments, {:.1f} compute signals, {:.1f} 3D "
-                 "reports",
+                 "reports; {}",
                  static_cast<double>(passed_early) / 10.0, static_cast<double>(waited_early) / 10.0,
                  static_cast<double>(take(stats.order_windows)) / 10.0,
                  static_cast<double>(take(stats.order_ns)) / 1e7, ordered(OrderedWrite::Release),
                  ordered(OrderedWrite::Syncpoint), ordered(OrderedWrite::Compute),
-                 ordered(OrderedWrite::Report));
+                 ordered(OrderedWrite::Report),
+                 g_acquire_order_early
+                     ? fmt::format("{:.1f} of them had to wait",
+                                   static_cast<double>(take(stats.order_held)) / 10.0)
+                     : std::string{"each with a fence"});
     }
     LOG_INFO(HW_GPU,
              "GPU thread waits for suspended channels in 10 s: {} in hardware, {} in the OS, {} "

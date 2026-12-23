@@ -276,7 +276,7 @@ TEST_CASE("An ordered fence operation under Immediate fences runs after the fenc
         manager.on_wait = [&] { gate.wait(); };
         manager.SyncOperation([&] { ran(1); });
         manager.SignalFence([] {});
-        manager.SignalFence([&] { ran(2); }, true);
+        manager.SignalFence([&] { ran(2); }, 1);
         manager.SignalFence([&] { ran(3); }); // Not ordered: at once, as the setting has it
         CHECK(snapshot() == std::vector{3});
         open_gate();

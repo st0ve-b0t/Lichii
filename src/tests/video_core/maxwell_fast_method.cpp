@@ -2300,7 +2300,7 @@ public:
     void Query(GPUVAddr address, VideoCommon::QueryType, VideoCommon::QueryPropertiesFlags flags,
                u32 payload, u32) override {
         if (False(flags & VideoCommon::QueryPropertiesFlags::IsAFence)) {
-            memory.Write<u32>(address, payload);
+            RunNow(address, payload);
             return;
         }
         Push(address, payload);
@@ -2364,11 +2364,25 @@ public:
         if (syncpoint_word == 0) {
             return;
         }
-        if (VideoCore::g_order_fence_operation) {
+        if (VideoCore::g_order_fence_operation != 0 && !VideoCommon::g_acquire_order_early) {
             Push(syncpoint_word, 1);
         } else {
-            memory.Write<u32>(syncpoint_word, 1);
+            RunNow(syncpoint_word, 1);
         }
+    }
+    /// A write the back makes itself, unless it is ordered behind a release yet to land.
+    void RunNow(GPUVAddr address, u32 payload) {
+        const u64 order = VideoCore::g_order_fence_operation;
+        if (order == 0) {
+            memory.Write<u32>(address, payload);
+            return;
+        }
+        auto& split = VideoCommon::GpuSplit::Get();
+        split.RunOrdered(order, [this, address, payload, entry = split.RunningEntry()] {
+            memory.Write<u32>(address, payload);
+            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(*memory.GpuToCpuAddress(address), payload,
+                                                      entry);
+        });
     }
     void SignalReference() override {}
     void ReleaseFences(bool) override {}
@@ -2851,6 +2865,8 @@ TEST_CASE("Work after an early acquire stays ordered after the release it passed
     enum class Mode { Off, Fenced, OrderGequal };
     const auto mode = GENERATE(Mode::Off, Mode::Fenced, Mode::OrderGequal);
     CAPTURE(static_cast<int>(mode));
+    const bool early = mode != Mode::Off && GENERATE(false, true);
+    CAPTURE(early);
     const bool fenced = mode == Mode::Fenced;
     const u32 passing = mode == Mode::OrderGequal ? Gequal : Equal;
     const auto fixture = std::make_unique<Fixture>();
@@ -2874,10 +2890,12 @@ TEST_CASE("Work after an early acquire stays ordered after the release it passed
     const bool was_fenced = std::exchange(VideoCommon::g_acquire_fenced, fenced);
     const bool was_ordered =
         std::exchange(VideoCommon::g_acquire_order_gequal, mode == Mode::OrderGequal);
+    const bool was_early = std::exchange(VideoCommon::g_acquire_order_early, early);
     SCOPE_EXIT {
         split.Stop();
         VideoCommon::g_acquire_fenced = was_fenced;
         VideoCommon::g_acquire_order_gequal = was_ordered;
+        VideoCommon::g_acquire_order_early = was_early;
         Tegra::g_nx2_ampere = ampere;
         Settings::values.current_gpu_accuracy = accuracy;
     };
@@ -2945,6 +2963,54 @@ TEST_CASE("Work after an early acquire stays ordered after the release it passed
         semaphore(a, done, 1, WideRelease);
         split.Drain(VideoCommon::DrainSite::Other);
         CHECK(f.memory.Read<u32>(done) == 1);
+    }
+    if (early) {
+        SECTION("A GPU that stays a fence behind does not keep the order going") {
+            semaphore(a, word, 1, OneWordRelease);
+            semaphore(a, word, 1, passing);
+            semaphore(a, done, 1, WideRelease); // Held behind the word
+            semaphore(a, word + 0x80, 1, OneWordRelease);
+            run_fence(1);
+            CHECK(f.memory.Read<u32>(word) == 1);
+            CHECK(f.memory.Read<u32>(done) == 1);
+            for (u32 i = 2; i < 10; ++i) {
+                semaphore(a, word + 0x80, i, OneWordRelease);
+                semaphore(a, done, i, WideRelease);
+                split.Drain(VideoCommon::DrainSite::Other);
+                CHECK(f.memory.Read<u32>(done) == i);
+                CHECK_FALSE(fences.reports.empty());
+                run_fence(1);
+            }
+        }
+        SECTION("Held writes land in the order sent") {
+            semaphore(a, word, 1, OneWordRelease);
+            semaphore(a, word, 1, passing);
+            semaphore(a, done, 1, WideRelease);
+            semaphore(a, done, 2, WideRelease);
+            semaphore(a, word, 2, WideRelease);
+            split.Drain(VideoCommon::DrainSite::Other);
+            CHECK(f.memory.Read<u32>(done) == 0);
+            run_fence(1);
+            CHECK(f.memory.Read<u32>(done) == 2);
+            CHECK(f.memory.Read<u32>(word) == 2);
+        }
+    }
+    if (fenced) {
+        SECTION("A newer release to the channel's own word is not missed for its older one") {
+            semaphore(a, word, 1, OneWordRelease);
+            semaphore(b, word, 2, WideRelease);
+            split.Drain(VideoCommon::DrainSite::Other);
+            semaphore(a, word, 2, Equal);
+            CHECK_FALSE(a.puller.HasPendingAcquire());
+        }
+        SECTION("A greater-or-equal pass counts for an equal acquire of another word") {
+            semaphore(a, word, 1, OneWordRelease);
+            semaphore(a, done, 1, OneWordRelease);
+            semaphore(b, done, 1, Gequal);
+            CHECK_FALSE(b.puller.HasPendingAcquire());
+            semaphore(b, word, 0, Equal);
+            CHECK(b.puller.HasPendingAcquire());
+        }
     }
     SECTION("Another channel's wait keeps the latch of a release a newer one overwrites") {
         f.memory.Write<u32>(word, 10);

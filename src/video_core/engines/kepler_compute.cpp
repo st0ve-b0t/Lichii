@@ -141,10 +141,10 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
     }
     auto flags = one_word ? VideoCommon::QueryPropertiesFlags::IsAFence
                           : VideoCommon::QueryPropertiesFlags::HasTimeout;
-    if (!one_word &&
-        VideoCommon::GpuSplit::Get().OrderOnBack(VideoCommon::OrderedWrite::Compute)) {
-        flags |= VideoCommon::QueryPropertiesFlags::IsAFence;
-    }
+    const VideoCore::OrderedFenceScope order{
+        one_word ? 0
+                 : VideoCommon::GpuSplit::Get().OrderReportOnBack(
+                       VideoCommon::OrderedWrite::Compute, flags)};
     rasterizer->Query(address, VideoCommon::QueryType::Payload, flags, payload, 0);
 }
 
@@ -2701,9 +2701,9 @@ void KeplerCompute::FrontNoteReport(VideoCommon::GpuSplit& split, const FrontSta
     // Else one word is a fence-flagged report.
     const bool reduction = ((control >> 3) & 1) != 0;
     const bool one_word = ((control >> 28) & 1) != 0;
-    const auto landing = split.OrdersWrites() ? VideoCommon::GpuSplit::Landing::Fenced
-                         : reduction          ? VideoCommon::GpuSplit::FenceLanding()
-                                              : VideoCommon::GpuSplit::ReportLanding(one_word);
+    const auto landing =
+        split.OrderedLanding(reduction ? VideoCommon::GpuSplit::FenceLanding()
+                                       : VideoCommon::GpuSplit::ReportLanding(one_word));
     split.NoteSemaphoreWrite(*device, fs.registers[0x6c2], !reduction, false, landing);
     if (!reduction && !one_word) {
         // 64 bits (a timestamp follows).
