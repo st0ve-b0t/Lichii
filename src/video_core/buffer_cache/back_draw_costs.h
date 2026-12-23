@@ -37,6 +37,13 @@ namespace BackDrawCosts {
     return on;
 }
 
+/// EDEN_NX2_UPLOAD_RUNS=1: an upload of guest-written pages takes the written pages right after
+/// them along, so that one mprotect watches them all.
+[[nodiscard]] inline bool UploadRuns() {
+    static const bool on = SwitchOn("EDEN_NX2_UPLOAD_RUNS");
+    return on;
+}
+
 /// Written and read by the thread that owns the buffer cache (the back).
 struct Counts {
     u64 draws{};
@@ -46,6 +53,9 @@ struct Counts {
     u64 uniform_bytes_copied{};
     u64 uniforms_kept{}; ///< with the switch off: copied, but unchanged
     u64 uniform_bytes_kept{};
+    u64 uploads{};         ///< that found guest-written pages
+    u64 upload_runs{};     ///< with written pages right after them
+    u64 upload_run_pages{}; ///< those pages (with the switch off: left for later uploads)
     u64 window_start{};
 };
 inline Counts g_counts;
@@ -95,5 +105,20 @@ private:
     std::array<u32, NumStages> clean{};
     std::array<std::array<std::pair<DAddr, u32>, NumSlots>, NumStages> ranges{};
 };
+
+/// The pages right after [address, address + size), up to `buffer_end`, that `takes` returns true
+/// for without a gap: how many an upload of the range can take along.
+template <typename Takes>
+[[nodiscard]] u32 UploadRunPages(DAddr address, u32 size, DAddr buffer_end, Takes&& takes) {
+    constexpr DAddr PageSize = 4096;
+    constexpr u32 MaxPages = 16;
+    const DAddr first = (address + size + PageSize - 1) & ~(PageSize - 1);
+    u32 pages = 0;
+    while (pages < MaxPages && first + (pages + 1) * PageSize <= buffer_end &&
+           takes(first + pages * PageSize)) {
+        ++pages;
+    }
+    return pages;
+}
 
 } // namespace VideoCommon

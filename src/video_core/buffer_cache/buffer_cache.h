@@ -5589,6 +5589,31 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
                       device_addr, size);
         }
     }
+    const u32 bound_size = size;
+    if constexpr (requires { buffer.IsRegionUsed(u64{}, u64{}); }) {
+        // Reads of memory a draw binds page by page protect each page alone. The written pages
+        // after these, uploaded before (else they may never be bound), go with them: a guest write
+        // to one later is noticed and uploaded again. Not where an upload would have to stay
+        // behind GPU work that reads the buffer.
+        if (skip_clean && size != 0 && (BackDrawCosts::UploadRuns() || Nx2Profile::Enabled()) &&
+            memory_tracker.IsRegionCpuModified(device_addr + size - 1, 1)) {
+            const u32 pages = UploadRunPages(
+                device_addr, size, buffer.cpu_addr_cached + buffer.SizeBytes(), [&](DAddr page) {
+                    return memory_tracker.IsRegionEverSynchronized(page, DEVICE_PAGESIZE) &&
+                           memory_tracker.IsRegionCpuModified(page, DEVICE_PAGESIZE) &&
+                           !Tegra::Nx2MayBeGpuWritten(page, DEVICE_PAGESIZE) &&
+                           !buffer.IsRegionUsed(page - buffer.cpu_addr_cached, DEVICE_PAGESIZE);
+                });
+            auto& costs = BackDrawCosts::g_counts;
+            ++costs.uploads;
+            costs.upload_runs += pages != 0 ? 1 : 0;
+            costs.upload_run_pages += pages;
+            if (pages != 0 && BackDrawCosts::UploadRuns()) {
+                size = static_cast<u32>(Common::AlignUp(device_addr + size, DEVICE_PAGESIZE) +
+                                        u64{pages} * DEVICE_PAGESIZE - device_addr);
+            }
+        }
+    }
     const auto for_each_upload_range = [&](auto&& func) -> bool {
         if (skip_clean) {
             return memory_tracker.ForEachDirtyUploadRange(device_addr, size, func);
@@ -5661,7 +5686,7 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
             return true;
         }
         if (track_shader_read) {
-            shader_read_pages.Mark(device_addr, size);
+            shader_read_pages.Mark(device_addr, bound_size);
         }
         const std::span<BufferCopy> copies_span(upload_copies.data(), upload_copies.size());
         UploadMemory(buffer, total_size_bytes, largest_copy, copies_span);
