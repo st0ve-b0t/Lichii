@@ -123,6 +123,9 @@ struct AcquireStats {
     std::atomic<u64> drain_queued{};    ///< ...a queued release to it is unknown or doesn't meet it
     std::atomic<u64> queued_unknown{};  ///< Of drain_queued: its value is unknown (a reduction)
     std::atomic<u64> queued_unknown_met{}; ///< ...and the word in memory already meets the acquire
+    /// Of drain_queued: a release to a mirrored word whose fence has yet to run
+    std::atomic<u64> queued_mirrored{};
+    std::atomic<u64> queued_mirrored_met{}; ///< ...and the word already meets the acquire
     std::atomic<u64> trigger_not_met{};    ///< Acquire methods not met without a drain (NotMet)
     std::atomic<u64> trigger_not_met_twice{}; ///< ...still not met after it: fences drain again
     std::atomic<u64> valve_drains{}; ///< Of drained: polls of an unmet acquire, once per 1 ms

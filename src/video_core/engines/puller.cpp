@@ -306,6 +306,10 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
                 }
             }
             VideoCommon::Count(stats.drain_queued);
+            VideoCommon::Count(stats.queued_mirrored);
+            if (VideoCommon::g_acquire_counting && acquire.Matches(read_current())) {
+                VideoCommon::Count(stats.queued_mirrored_met);
+            }
             return AcquireCheck::Drain;
         }
         // Else a fenced release the back ran whose fence has yet to run decides nothing: memory
