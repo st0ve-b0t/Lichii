@@ -74,6 +74,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/nx2_video_decoder.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_back_idle_trace.h"
 #include "video_core/textures/decoders.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -2462,6 +2463,7 @@ private:
                 m_stats = {.last_present = entered};
             }
         }
+        VideoCommon::BackIdleTrace::NoteGuestEvent();
         constexpr u64 AvailableSlots = 0x7fff;
         TipcReplyWords(ctx, {static_cast<u32>(AvailableSlots),
                              static_cast<u32>(AvailableSlots >> 32),
@@ -4296,6 +4298,10 @@ private:
     // images, in order.
     void DecodeLoop() {
         Common::SetCurrentThreadName("nx2:vdec");
+        Common::Nx2Activity::Meter activity{
+            "video decoder", "nx2:vdec",
+            {"inputs", "pictures decoded", "frames out", "frames dropped", "images held by the game",
+             "streams ended"}};
         std::unique_ptr<Tegra::Host1x::Nx2VideoDecoder> decoder;
         std::vector<Tegra::Host1x::Nx2Picture> pictures;
         std::vector<u8> bytes;
@@ -4360,6 +4366,11 @@ private:
                     DrainFreeAsEndOfStream();
                 }
                 ++m_frames_out;
+                activity.Set(2, m_frames_out);
+                activity.Set(3, m_frames_dropped);
+                activity.Set(4, ClientHeldImages());
+                activity.Add(5, frame.end ? 1 : 0);
+                activity.Touch();
                 const s64 written_us = HostTimeUs();
                 if (!m_stream_start) {
                     m_stream_start = {written_us, frame.pts};
@@ -4411,13 +4422,21 @@ private:
                                           " "));
                 }
                 decoder = std::make_unique<Tegra::Host1x::Nx2VideoDecoder>(codec);
+                activity.Rename("nx2:vdec " + codec);
             }
             pictures.clear();
+            activity.Add(0);
             const auto decode_start = std::chrono::steady_clock::now();
-            decoder->Decode(input.data, input.pts, pictures, config_prefix);
-            if (input.end) {
-                decoder->Drain(pictures);
+            {
+                const Common::Nx2Activity::WorkScope decoding{
+                    Common::Nx2Activity::Work::VideoDecode, input.pts};
+                decoder->Decode(input.data, input.pts, pictures, config_prefix);
+                if (input.end) {
+                    decoder->Drain(pictures);
+                }
             }
+            activity.Add(1, pictures.size());
+            activity.Touch();
             const auto decode_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                        std::chrono::steady_clock::now() - decode_start)
                                        .count();

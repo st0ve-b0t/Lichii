@@ -15,20 +15,17 @@ draws), `GPURender` (records draws, with the render thread setting on) and `Vulk
 and submits command buffers). Linux keeps 15 characters of a name; longer names are cut to match,
 so `VulkanPresentWait` and `VulkanPresentWatch` are the same there.
 
-## On a Steam Machine
+On SteamOS, in Desktop Mode, from the folder with the AppImage:
 
-In Desktop Mode, open Konsole in the folder with the AppImage and start it with:
-
+```sh
+EDEN_NX2_SAMPLE=GPU,GPUBack,GPURender,VulkanWorker EDEN_NX2_SAMPLE_START=120 \
+  EDEN_NX2_SAMPLE_OUT="$HOME/lichii-samples.txt" ./lichii-*linux-x86_64-pgo.AppImage
 ```
-EDEN_NX2_SAMPLE=GPU,GPUBack,GPURender,VulkanWorker EDEN_NX2_SAMPLE_START=120 EDEN_NX2_SAMPLE_SECONDS=30 EDEN_NX2_SAMPLE_OUT="$HOME/lichii-samples.txt" ./lichii-*linux-x86_64-pgo.AppImage
-```
 
-Boot the game and stand at the spot to measure before 120 seconds have passed. Stay there until
-Konsole prints `nx2 sampler: report written to ...`. Leave `EDEN_NX2_GPU_PROFILE` unset for this
-run: its timers would show up in the samples. Read the frame rate from a run without the sampler.
-
-Send `lichii-samples.txt` and `lichii-samples.txt.folded`. They hold function and thread names, no
-game data and no folder names.
+Be at the spot to measure before the start time, and stay until the terminal prints `nx2 sampler:
+report written to ...`. Leave `EDEN_NX2_GPU_PROFILE` unset, as its timers show up in the samples, and
+read the frame rate from a run without the sampler. The report holds function, thread and library
+names, no game data.
 
 ## Reading it
 
@@ -46,17 +43,17 @@ a fiber (`CPUCore_*`) can have all of its stacks counted there: a fiber may have
 
 ## Names for a release build
 
-Release builds are stripped, so the report shows `lichii+0x1234560`: the module and where the
-function starts in its file. The functions are already told apart and counted. To name them, download
-the run's `symbols-linux-x86_64-pgo-<sha>` artifact (kept 90 days), unpack it and run:
+Released Linux programs are stripped, so their reports show `lichii+0x1234560`: the module and where
+the function starts. The functions are already told apart and counted. `tools/nx2/symbolize.py`
+([symbols.md](symbols.md)) names them, and gives each hot instruction its source line:
 
-```
-python3 -I tools/nx2/symbolize_samples.py lichii-samples.txt <unpacked folder>
+```sh
+tools/nx2/symbolize.py build-740 -p linux-x86_64-pgo --samples lichii-samples.txt
 ```
 
-It writes `lichii-samples.txt.named` and `.named.folded`. It matches files by the build id at the end
-of the report, so symbols of another build are refused. Names are the functions left after inlining.
-System libraries (glibc, the RADV driver) keep offsets unless their own debug files are given too.
+It writes `lichii-samples.txt.named` and `.named.folded`, and refuses symbols whose build ID isn't
+the one in the report. A name is the function left after inlining. System libraries (glibc, the
+Vulkan driver) keep offsets for functions they don't export.
 
 ## How it works on Linux
 
@@ -67,6 +64,3 @@ thread is ever held and no build flag is needed. A sleeping thread gets no signa
 read from outside through `/proc/self/task/<tid>/syscall`. Up to 64 times a report, once for each
 place it sleeps, a thread is signalled in its sleep to learn its frame pointer, and a timed wait
 then ends early, as it may at any time.
-
-`tools/nx2/sampler_probe.cpp` tests all of this without the emulator; its first lines have the
-build command.

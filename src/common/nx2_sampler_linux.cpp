@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "common/nx2_sampler.h"
@@ -36,6 +36,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "common/code_module.h"
 #include "common/demangle.h"
 #include "common/nx2_unwind.h"
 
@@ -684,8 +685,8 @@ class Symbolizer {
 public:
     explicit Symbolizer(const Unwind::Modules& modules_) : modules{modules_} {}
 
-    /// The function holding `address`: its name, or "<module>+<its start in the file>" without a
-    /// symbol, which tools/nx2/symbolize_samples.py replaces with the name.
+    /// The function holding `address`: its name, or "<module>+<its start>" without a symbol, which
+    /// tools/nx2/symbolize.py --samples replaces with the name.
     const std::string& Name(uint64_t address) {
         const auto [it, is_new] = names.try_emplace(address);
         std::string& name = it->second;
@@ -705,40 +706,43 @@ public:
             name = Common::DemangleSymbol(*symbol).substr(0, 160);
             return name;
         }
-        used.insert(module->begin);
         const uint64_t start = Unwind::FunctionStart(*module, address);
-        name = module->name +
-               Format("+%#llx", static_cast<unsigned long long>(
-                                    (start != 0 ? start : address) - module->bias));
+        name = Describe(*module, start != 0 ? start : address);
         return name;
     }
 
     std::string Offset(uint64_t address) {
         const Unwind::Module* const module = modules.Find(address);
-        if (module == nullptr) {
-            return Format("?+%#llx", static_cast<unsigned long long>(address));
-        }
-        used.insert(module->begin);
-        return module->name +
-               Format("+%#llx", static_cast<unsigned long long>(address - module->bias));
+        return module != nullptr
+                   ? Describe(*module, address)
+                   : Format("(jit) %#llx", static_cast<unsigned long long>(address));
     }
 
-    /// The build ids of the modules the report names offsets in.
+    /// The build ids of the modules the report names offsets in, as ModuleTable lists them.
     std::string ModuleList() const {
-        std::string text = "=== modules (name, build id)\n";
-        for (const Unwind::Module& module : modules.All()) {
-            if (used.contains(module.begin)) {
-                text += module.name + " " + (module.build_id.empty() ? "-" : module.build_id) + "\n";
-            }
+        std::string text = "\nmodules, with their build ID, PDB GUID or UUID:\n";
+        for (const auto& [name, id] : build_ids) {
+            text += "  " + name + " " + (id.empty() ? "(none)" : id) + "\n";
         }
         return text;
     }
 
 private:
+    // Not ModuleTable's: glibc names the program after argv[0], which is the AppImage's file name.
+    std::string Describe(const Unwind::Module& module, uint64_t address) {
+        if (const auto [it, is_new] = build_ids.try_emplace(module.name); is_new) {
+            if (const auto loaded = Common::CodeModuleAt(address)) {
+                it->second = loaded->build_id;
+            }
+        }
+        return module.name +
+               Format("+%#llx", static_cast<unsigned long long>(address - module.bias));
+    }
+
     const Unwind::Modules& modules;
     std::unordered_map<uint64_t, std::string> names;
     std::map<uint64_t, std::unique_ptr<SymbolTable>> tables;
-    std::set<uint64_t> used;
+    std::map<std::string, std::string> build_ids;
 };
 
 /// A return address can be the start of the next function when the call is a function's last

@@ -105,6 +105,9 @@ public:
     [[nodiscard]] bool HasPendingAcquire() const {
         return pending_acquire.has_value();
     }
+    [[nodiscard]] GPUVAddr PendingAcquireAddress() const {
+        return pending_acquire ? pending_acquire->address : 0;
+    }
     [[nodiscard]] bool CanResumeAcquire(DmaPusher& dma_pusher);
     /// Clears the pending acquire once it is met; false while the channel has to keep waiting.
     bool ResumeAcquire(DmaPusher& dma_pusher);

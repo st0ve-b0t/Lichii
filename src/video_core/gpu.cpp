@@ -53,6 +53,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_async_readback.h"
+#include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_backx.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/renderer_base.h"
@@ -501,6 +502,7 @@ struct GPU::Impl {
         AsyncReadback::CountRead(raster_area.in_flight ? AsyncReadback::Read::InFlight
                                                        : AsyncReadback::Read::Async,
                                  AsyncReadback::Now() - request);
+        VideoCommon::BackIdleTrace::NoteGuestEvent();
         if (VideoCommon::Nx2Profile::Enabled()) {
             AsyncReadback::MaybeReport();
         }

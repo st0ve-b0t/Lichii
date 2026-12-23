@@ -1128,6 +1128,14 @@ void GpuSplit::TrackFencedWrite(FencedHold& hold) {
 }
 
 std::deque<GpuSplit::HeldEntry>::iterator GpuSplit::FindHeldEntry(u64 tag) {
+    // Entries come newest last and retire oldest first: the back mostly asks past the last one,
+    // a release for the first.
+    if (fenced_entries.empty() || fenced_entries.back().tag < tag) {
+        return fenced_entries.end();
+    }
+    if (fenced_entries.front().tag >= tag) {
+        return fenced_entries.begin();
+    }
     return std::lower_bound(fenced_entries.begin(), fenced_entries.end(), tag,
                             [](const HeldEntry& held, u64 value) { return held.tag < value; });
 }

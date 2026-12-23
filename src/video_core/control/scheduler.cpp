@@ -75,6 +75,9 @@ bool Scheduler::ResumePending(GPU& gpu) {
             if (!dma_pusher.HasPendingAcquire() || !dma_pusher.CanResumeAcquire()) {
                 continue;
             }
+            if (VideoCommon::BackIdleTrace::Enabled()) {
+                dma_pusher.NoteResumed();
+            }
             VideoCommon::BackIdleTrace::SetFrontState(
                 VideoCommon::BackIdleTrace::FrontState::Parse);
             BindChannel(gpu, state->bind_id);

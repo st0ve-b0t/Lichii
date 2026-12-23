@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <span>
 
 #include "common/common_types.h"
@@ -72,6 +73,38 @@ public:
 private:
     FrontState previous;
 };
+
+/// What gave the front something to send again, and so ended a wait of the back.
+enum class Progress : u8 {
+    Submission,   ///< The guest submitted command lists
+    OtherCommand, ///< ...or another command (a map, a flush, a frame's end)
+    Word,         ///< A suspended channel's semaphore word met it in memory: mostly guest CPU stores
+    Release,      ///< A GPU release met a suspended channel's acquire
+    ListCopy,     ///< The host GPU finished copying a command list
+    Count,
+};
+
+struct ProgressEvent {
+    u64 ns;
+    u64 address; ///< The semaphore of Word and Release, else 0
+    Progress kind;
+};
+
+/// The last event in [begin, end], or none: the front only sent work of its own (a fence kick).
+/// `events` are oldest first.
+std::optional<ProgressEvent> EndOf(std::span<const ProgressEvent> events, u64 begin, u64 end);
+
+/// How long the host GPU had work in [begin, end). `changes` are (ns << 1) | busy, oldest first;
+/// before the first the state is the opposite of the first's.
+u64 BusyNs(std::span<const u64> changes, u64 begin, u64 end);
+
+/// GPU thread: something came in or a suspended channel moved.
+void NoteProgress(Progress kind, u64 address = 0);
+/// The scheduler sent the work that signals `tick`; the host GPU is known to have passed it.
+void NoteGpuWork(u64 tick);
+void NoteGpuDone(u64 tick);
+/// A guest thread got the bytes of a read-back, or presented: what may let the guest go on.
+void NoteGuestEvent();
 
 /// Back thread: it had nothing to execute from `begin` to `end` (Now). Logs every 10 s.
 void NoteBackIdle(u64 begin, u64 end);

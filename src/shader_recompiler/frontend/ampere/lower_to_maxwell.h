@@ -330,7 +330,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             // Bits 32-39 name a register in register forms and in these opcodes: TEX/TLD, TXD's
             // gradients, and the data operand of the stores, ISBEWR (0x927), the global atomic
             // (0x9a8), RED (0x98e) and SURED (0x59f), all listed with operand 32 in RegisterPressure.
-            if (bit == 32 && insn.Bits(9, 3) != 1 && opcode != 0xb60 && opcode != 0xb66 && opcode != 0xb6c && opcode != 0xf6c && opcode != 0x986 && opcode != 0x987 && opcode != 0xf66 && opcode != 0x988 && opcode != 0x927 && opcode != 0x9a8 && opcode != 0x98e && opcode != 0x59f && opcode != 0x38d) continue;
+            if (bit == 32 && insn.Bits(9, 3) != 1 && opcode != 0xb60 && opcode != 0xf60 && opcode != 0xb66 && opcode != 0xb6c && opcode != 0xf6c && opcode != 0x986 && opcode != 0x987 && opcode != 0xf66 && opcode != 0x988 && opcode != 0x927 && opcode != 0x9a8 && opcode != 0x98e && opcode != 0x59f && opcode != 0x38d) continue;
             const u32 reg = insn.Bits(bit, 8);
             if (reg >= (uses_uniform_bank ? high_uniform_base : 246U) && reg < 255)
                 requires_shadow = true;
@@ -1420,28 +1420,36 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                  (u64{insn.Bits(64, 8)} << 20) | (u64{maxwell} << 28));
             break;
         }
+        case 0x36d: // TXD.B: Ra holds the handle, x, y and optional layer, as on Maxwell.
         case 0xf6c: {
-            const u32 handle = uniform_register(insn.Bits(40, 6));
-            const u32 coordinates = insn.Bits(24, 8), derivatives = insn.Bits(32, 8);
+            const bool gpr_handle = opcode == 0x36d;
+            const u32 src = insn.Bits(24, 8), derivatives = insn.Bits(32, 8);
+            const u32 handle = gpr_handle ? src : uniform_register(insn.Bits(40, 6));
             const u32 dimension = insn.Bits(61, 3), second_dest = insn.Bits(64, 8);
             const u32 mask = insn.Bits(72, 4), channels = static_cast<u32>(std::popcount(mask));
-            const u32 register_limit = high_uniform_base;
-            if ((dimension != 1 && dimension != 5) || insn.Bits(46, 15) ||
-                (insn.words[2] & ~0x04000fffU) != 0x081e0000U || mask == 0 ||
+            const u32 register_limit = uses_uniform_bank ? high_uniform_base : 246U;
+            const bool valid_handle = gpr_handle ? insn.Bits(40, 21) == (1U << 19)
+                                                 : insn.Bits(46, 15) == 0;
+            const u32 mode = gpr_handle ? 0x001e0000U : 0x081e0000U;
+            if ((dimension != 1 && dimension != 5) || !valid_handle ||
+                (insn.words[2] & ~0x04000fffU) != mode || mask == 0 ||
                 (insn.words[3] & 0xc00001ffU) || handle == ~0U || handle == 255 ||
-                coordinates + (dimension == 5 ? 3U : 2U) > register_limit ||
+                src + gpr_handle + (dimension == 5 ? 3U : 2U) > register_limit ||
                 derivatives + 4 > register_limit ||
                 dest + (std::min)(channels, 2U) > register_limit || (channels > 1 && (dest & 1)) ||
                 (channels > 2 ? second_dest != 255 &&
                     (second_dest + channels - 2 > register_limit || (channels == 4 && (second_dest & 1)) ||
                      (second_dest < dest + 2 && dest < second_dest + channels - 2))
                               : second_dest != 255))
-                return fail(index, "native uniform gradient texture mode");
-            emit(0x5c98000000000000ULL | predicate | 248 | (u64{15} << 39) | (u64{handle} << 20));
-            for (u32 i = 0; i < (dimension == 5 ? 3U : 2U); ++i)
-                emit(0x5c98000000000000ULL | predicate | (249 + i) | (u64{15} << 39) |
-                     (u64{coordinates + i} << 20));
-            emit(0xde40000000000000ULL | predicate | 248 | (u64{248} << 8) |
+                return fail(index, gpr_handle ? "native bindless gradient texture mode"
+                                              : "native uniform gradient texture mode");
+            if (!gpr_handle) {
+                emit(0x5c98000000000000ULL | predicate | 248 | (u64{15} << 39) | (u64{handle} << 20));
+                for (u32 i = 0; i < (dimension == 5 ? 3U : 2U); ++i)
+                    emit(0x5c98000000000000ULL | predicate | (249 + i) | (u64{15} << 39) |
+                         (u64{src + i} << 20));
+            }
+            emit(0xde40000000000000ULL | predicate | 248 | (u64{gpr_handle ? src : 248U} << 8) |
                  (u64{derivatives} << 20) | (u64{dimension == 5 ? 3U : 2U} << 28) |
                  (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51));
             for (u32 i = 0; i < channels; ++i) {

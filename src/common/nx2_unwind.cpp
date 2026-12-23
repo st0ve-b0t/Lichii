@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "common/nx2_unwind.h"
@@ -11,7 +11,6 @@
 #include <optional>
 
 #include <dlfcn.h>
-#include <elf.h>
 #include <link.h>
 #include <unistd.h>
 
@@ -732,28 +731,6 @@ int AddModule(dl_phdr_info* info, size_t, void* context) {
         } else if (header.p_type == PT_GNU_EH_FRAME && is_loaded(begin, end)) {
             module.eh_frame_hdr = reinterpret_cast<const unsigned char*>(begin);
             module.eh_frame_hdr_size = header.p_memsz;
-        } else if (header.p_type == PT_NOTE && is_loaded(begin, end)) {
-            const auto align = [&](uint64_t size) {
-                const uint64_t to = header.p_align == 8 ? 8 : 4;
-                return (size + to - 1) & ~(to - 1);
-            };
-            Cursor notes{reinterpret_cast<const unsigned char*>(begin),
-                         reinterpret_cast<const unsigned char*>(end)};
-            while (notes.ok && notes.Left() >= sizeof(ElfW(Nhdr))) {
-                const auto note = notes.Read<ElfW(Nhdr)>();
-                const unsigned char* const name = notes.at;
-                notes.Skip(align(note.n_namesz));
-                const unsigned char* const data = notes.at;
-                notes.Skip((std::min<uint64_t>)(align(note.n_descsz), notes.Left()));
-                if (notes.ok && note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 &&
-                    std::memcmp(name, "GNU", 4) == 0 && data + note.n_descsz <= notes.end) {
-                    for (size_t byte = 0; byte < note.n_descsz; ++byte) {
-                        constexpr char digits[] = "0123456789abcdef";
-                        module.build_id += digits[data[byte] >> 4];
-                        module.build_id += digits[data[byte] & 15];
-                    }
-                }
-            }
         }
     }
     if (module.end == 0 ||

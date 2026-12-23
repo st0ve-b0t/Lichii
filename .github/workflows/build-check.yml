@@ -89,6 +89,9 @@ jobs:
       - name: Test macOS DMG creation retries against a fake hdiutil
         run: python3 -B tools/ci/test_create_dmg.py
 
+      - name: Test crash address lookup and the symbols archive
+        run: python3 -B tools/nx2/test_symbolize.py
+
       - name: Restore apt packages
         id: apt-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25

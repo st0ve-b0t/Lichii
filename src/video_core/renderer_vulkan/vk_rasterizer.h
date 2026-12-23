@@ -283,7 +283,8 @@ private:
     /// EDEN_NX2_RENDER_QUERY_SYNC_E (the back): a report since the last lent sync whose value
     /// GPURender syncs where the back named no buffer for it (a lent report).
     bool query_sync_lent_only{};
-    /// The back: the device addresses of the Z-pass reports it posted since the last sync.
+    /// The back: the device addresses of the Z-pass reports it posted, and of the payload releases
+    /// whose timestamps the query cache defers, since the last sync.
     std::vector<DAddr> samples_slots;
     /// 1-slot page cache for ZPassPixelCount64 reports on GPUBack.
     GPUVAddr last_zpass_gpu_page{~GPUVAddr{0}};
