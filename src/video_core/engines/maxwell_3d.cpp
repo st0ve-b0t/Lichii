@@ -1405,6 +1405,13 @@ void Maxwell3D::ProcessQueryGet() {
         const u64 bytes = regs.report_semaphore.query.short_query != 0 ? 4 : 16;
         NoteFastDrawConstantData(sequence_address, sequence_address + bytes);
     }
+    if (regs.report_semaphore.query.short_query == 0 &&
+        query_type == VideoCommon::QueryType::Payload &&
+        (operation == Regs::ReportSemaphore::Operation::Release ||
+         operation == Regs::ReportSemaphore::Operation::ReportOnly) &&
+        VideoCommon::GpuSplit::Get().OrderOnBack(VideoCommon::OrderedWrite::Report)) {
+        flags |= VideoCommon::QueryPropertiesFlags::IsAFence;
+    }
     switch (operation) {
     case Regs::ReportSemaphore::Operation::Release:
         if (regs.report_semaphore.query.short_query != 0) {
@@ -1520,6 +1527,8 @@ void Maxwell3D::ProcessSyncPoint() {
     }
     const u32 sync_point = regs.sync_info.sync_point.Value();
     [[maybe_unused]] const u32 cache_flush = regs.sync_info.clean_l2.Value();
+    const VideoCore::OrderedFenceScope order{
+        VideoCommon::GpuSplit::Get().OrderOnBack(VideoCommon::OrderedWrite::Syncpoint)};
     rasterizer->SignalSyncPoint(sync_point);
 }
 
@@ -2531,8 +2540,9 @@ void Maxwell3D::FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& 
     // A short release is fence-flagged; a counter lands once a fence ran.
     const bool fence_flagged =
         operation == Regs::ReportSemaphore::Operation::Release && report.query.short_query != 0;
-    const auto landing = payload ? VideoCommon::GpuSplit::ReportLanding(fence_flagged)
-                                 : VideoCommon::GpuSplit::Landing::Fenced;
+    const auto landing = payload && !split.OrdersWrites()
+                             ? VideoCommon::GpuSplit::ReportLanding(fence_flagged)
+                             : VideoCommon::GpuSplit::Landing::Fenced;
     split.NoteSemaphoreWrite(*device, report.payload, payload, false, landing);
     if (report.query.short_query == 0) {
         // 64 bits (a timestamp follows).
@@ -3294,7 +3304,9 @@ void Maxwell3D::FrontNoteWrites(VideoCommon::GpuSplit& split, const FrontState& 
         // of the syncpoint shim), guest memory holds nothing new.
         split.NoteShimWrite();
         split.NoteSyncpointIncrement(fs.regs[MAXWELL3D_REG_INDEX(sync_info)] & 0xFFFFu,
-                                     VideoCommon::GpuSplit::Landing::AtRun);
+                                     split.OrdersWrites()
+                                         ? VideoCommon::GpuSplit::Landing::Fenced
+                                         : VideoCommon::GpuSplit::Landing::AtRun);
         break;
     default:
         break;

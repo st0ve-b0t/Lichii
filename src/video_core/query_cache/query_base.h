@@ -25,6 +25,7 @@ public:
     DAddr guest_address{};
     QueryFlagBits flags{};
     u64 value{};
+    u64 release_entry{~u64{0}}; ///< The entry that reported it (GpuSplit::RunningEntry)
 
 protected:
     // Default constructor

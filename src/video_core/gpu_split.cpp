@@ -207,7 +207,17 @@ void GpuSplit::MaybeStart(Core::System& system_) {
     g_acquire_counting = g_acquire_verify || Nx2Profile::Enabled() ||
                          std::getenv("EDEN_NX2_ACQUIRE_STATS") != nullptr ||
                          std::getenv("EDEN_NX2_GUEST_THREAD_STATS") != nullptr;
-    g_acquire_fenced = RenderSwitch("EDEN_NX2_ACQUIRE_FENCED");
+    // Off by default, unlike RenderSwitch's.
+    const auto asked = [](const char* name) {
+        const char* const value = std::getenv(name);
+        return value != nullptr && value[0] == '1';
+    };
+    g_acquire_fenced = asked("EDEN_NX2_ACQUIRE_FENCED");
+    g_acquire_order_gequal = asked("EDEN_NX2_ACQUIRE_ORDER_GEQUAL");
+    if (g_acquire_fenced || g_acquire_order_gequal) {
+        LOG_INFO(HW_GPU, "Early acquires: equal and mask {}, writes after greater-or-equal {}",
+                 g_acquire_fenced ? "on" : "off", g_acquire_order_gequal ? "ordered" : "as sent");
+    }
     ring = std::make_unique<u64[]>(RingWords);
     ++starts; // Before the back starts: its holds name entries with it (EntryTag)
     // EDEN_NX2_RENDER_FOLLOWER: record warm direct draws on GPURender. Off by default; the
@@ -523,6 +533,9 @@ void GpuSplit::Stop() {
     semaphore_writes_limit = 1024;
     mirror_semaphore_writes.clear();
     early_passes.clear();
+    order_open = false;
+    order_entry = 0;
+    back_orders = false;
     mirror_semaphore_writes_limit = 1024;
     syncpoint_writes.fill({});
     last_any_write = 0;
@@ -798,8 +811,7 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedMirrorSemaphoreWri
                                 it->second.fenced, it->second.position};
 }
 
-void GpuSplit::NoteEarlyPass(u64 device_address) {
-    const u64 word = device_address & ~u64{3};
+std::optional<u64> GpuSplit::UnlandedEntry(u64 word) const {
     std::optional<u64> entry;
     for (const auto* const writes : {&semaphore_writes, &mirror_semaphore_writes}) {
         const auto it = writes->find(word);
@@ -807,34 +819,84 @@ void GpuSplit::NoteEarlyPass(u64 device_address) {
             entry = std::max(entry.value_or(0), it->second.entry);
         }
     }
-    if (!entry) {
-        return; // It landed meanwhile.
-    }
+    return entry;
+}
+
+void GpuSplit::NoteChannelWord(const void* channel, u64 word, u64 entry) {
     if (early_passes.size() >= 4096) {
         const u64 landed = fenced_landed.load(std::memory_order_acquire);
         boost::unordered::erase_if(early_passes,
                                    [landed](const auto& pass) { return landed > pass.second; });
     }
-    auto [it, inserted] = early_passes.try_emplace(word, *entry);
-    if (!inserted) {
-        it->second = std::max(it->second, *entry);
-    }
-    Count(g_acquire_stats.early_passes);
+    u64& last = early_passes[{channel, word}];
+    last = std::max(last, entry);
 }
 
-bool GpuSplit::EarlyPassPending(u64 device_address) {
-    if (early_passes.empty()) {
-        return false;
+void GpuSplit::NoteChannelRelease(const void* channel, u64 device_address) {
+    const u64 word = device_address & ~u64{3};
+    if (const auto entry = UnlandedEntry(word)) {
+        NoteChannelWord(channel, word, *entry);
     }
-    const auto it = early_passes.find(device_address & ~u64{3});
-    if (it == early_passes.end()) {
-        return false;
+}
+
+u64 GpuSplit::NoteEarlyPass(const void* channel, u64 device_address, bool order) {
+    const u64 word = device_address & ~u64{3};
+    const auto entry = UnlandedEntry(word);
+    if (!entry) {
+        return 0; // It landed meanwhile.
     }
-    if (fenced_landed.load(std::memory_order_acquire) > it->second) {
+    NoteChannelWord(channel, word, *entry);
+    if (order) {
+        Count(g_acquire_stats.early_passes);
+        order_entry = std::max(order_entry, *entry);
+        if (!order_open) {
+            order_open = true;
+            Count(g_acquire_stats.order_windows);
+            order_since = std::chrono::steady_clock::now();
+            Defer([this] { back_orders = true; }, FastDrawNeutral, Writes::Noted);
+        }
+    }
+    return *entry;
+}
+
+void GpuSplit::CountOrderTime() {
+    const auto now = std::chrono::steady_clock::now();
+    const std::chrono::nanoseconds open_for = now - std::exchange(order_since, now);
+    if (g_acquire_counting) {
+        g_acquire_stats.order_ns.fetch_add(static_cast<u64>(open_for.count()),
+                                           std::memory_order_relaxed);
+    }
+}
+
+void GpuSplit::EndOrderIfLanded() {
+    if (!order_open || fenced_landed.load(std::memory_order_acquire) <= order_entry) {
+        return;
+    }
+    order_open = false;
+    CountOrderTime();
+    Defer([this] { back_orders = false; }, FastDrawNeutral, Writes::Noted);
+}
+
+std::optional<u64> GpuSplit::AwaitsLanding(const void* channel, u64 device_address,
+                                           u64 passed_entry) {
+    const u64 word = device_address & ~u64{3};
+    const u64 landed = fenced_landed.load(std::memory_order_acquire);
+    if (const auto it = early_passes.find({channel, word}); it != early_passes.end()) {
+        if (landed <= it->second) {
+            return it->second;
+        }
         early_passes.erase(it);
-        return false;
     }
-    return true;
+    if (landed > passed_entry) {
+        return std::nullopt;
+    }
+    // Every fenced write up to passed_entry lands before what the channel passed on.
+    const auto entry = UnlandedEntry(word);
+    if (!entry) {
+        return std::nullopt;
+    }
+    // A newer write hides which older one counts: then any write latches, as without the wait.
+    return *entry <= passed_entry ? *entry : 0;
 }
 
 void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
@@ -2637,9 +2699,8 @@ void GpuSplit::ReportAcquire() {
     const u64 back_sleeps = take(stats.back_sleeps);
     const double spin_ms = static_cast<double>(take(stats.back_spin_ns)) / 1e6;
     LOG_INFO(HW_GPU,
-             "Acquires: {} passed without a drain ({} by a queued release; {} equal or mask before "
-             "its fence ran, {} waited for one of those to land), {} resumed by a latch, {} "
-             "drained ({} by the 1 ms valve; {} equal or mask (of them on a word queued "
+             "Acquires: {} passed without a drain ({} by a queued release), {} resumed by a "
+             "latch, {} drained ({} by the 1 ms valve; {} equal or mask (of them on a word queued "
              "work may still change: {} read elsewhere, {} released an unknown value, {} with "
              "other writes queued, {} with unnoted releases, {} released by a fence yet to "
              "run), {} by the settings, {} unmapped or GPU-written word, {} queued release "
@@ -2647,10 +2708,28 @@ void GpuSplit::ReportAcquire() {
              "without a drain in 10 s; polls: {} of acquires, {} of GPU-written list copies; "
              "back: {} waits for work, {} slept, {:.1f} ms spinning; {} early publishes, {} idle "
              "hooks asked by polls",
-             passed, by_queued, passed_early, waited_early, latched, drained, valve_drains,
-             drain_operation, unsettled[0], unsettled[1], unsettled[2], unsettled[3], unsettled[4],
-             drain_settings, drain_word, drain_queued, polls, acquire_polls, list_polls, back_waits,
-             back_sleeps, spin_ms, early_publishes, settles);
+             passed, by_queued, latched, drained, valve_drains, drain_operation, unsettled[0],
+             unsettled[1], unsettled[2], unsettled[3], unsettled[4], drain_settings, drain_word,
+             drain_queued, polls, acquire_polls, list_polls, back_waits, back_sleeps, spin_ms,
+             early_publishes, settles);
+    if (g_acquire_fenced || g_acquire_order_gequal) {
+        if (order_open) {
+            CountOrderTime();
+        }
+        const auto ordered = [&stats, &take](OrderedWrite write) {
+            return static_cast<double>(take(stats.ordered[static_cast<size_t>(write)])) / 10.0;
+        };
+        LOG_INFO(HW_GPU,
+                 "Early acquires per second: {:.1f} passed before their fence ran, {:.1f} waited "
+                 "for a release to land; writes ordered behind them {:.1f} times, {:.1f} ms: "
+                 "{:.1f} releases, {:.1f} syncpoint increments, {:.1f} compute signals, {:.1f} 3D "
+                 "reports",
+                 static_cast<double>(passed_early) / 10.0, static_cast<double>(waited_early) / 10.0,
+                 static_cast<double>(take(stats.order_windows)) / 10.0,
+                 static_cast<double>(take(stats.order_ns)) / 1e7, ordered(OrderedWrite::Release),
+                 ordered(OrderedWrite::Syncpoint), ordered(OrderedWrite::Compute),
+                 ordered(OrderedWrite::Report));
+    }
     LOG_INFO(HW_GPU,
              "GPU thread waits for suspended channels in 10 s: {} in hardware, {} in the OS, {} "
              "ended by a wake, {} by a store to a semaphore word; channels that moved without "

@@ -324,6 +324,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         streamer->ForgetPendingSync(new_query_id);
     }
     auto* query = streamer->GetQuery(new_query_id);
+    query->release_entry = VideoCommon::GpuSplit::Get().RunningEntry();
     if (is_fence) {
         query->flags |= QueryFlagBits::IsFence;
     }
@@ -435,7 +436,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         if (!op_mirrored && op_counter_type == QueryType::Payload) {
             shadow.NoteDirectRelease(op_cpu_addr, op_addr);
         }
-        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(op_cpu_addr, static_cast<u32>(query_base->value));
+        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
+            op_cpu_addr, static_cast<u32>(query_base->value), query_base->release_entry);
         if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
             const bool wide = True(query_base->flags & QueryFlagBits::HasTimestamp);
             LOG_INFO(HW_GPU,
