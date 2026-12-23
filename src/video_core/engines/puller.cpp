@@ -285,8 +285,10 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         if (queued->known && acquire.Matches(queued->payload)) {
             if (queued->fenced &&
                 (VideoCommon::g_acquire_fenced || VideoCommon::g_acquire_order_gequal)) {
-                split.NoteEarlyPass(&dma_pusher.puller, *device,
-                                    VideoCommon::g_acquire_order_gequal);
+                auto& passed_entry = dma_pusher.puller.passed_entry;
+                passed_entry = std::max(passed_entry,
+                                        split.NoteEarlyPass(&dma_pusher.puller, *device,
+                                                            VideoCommon::g_acquire_order_gequal));
             }
             release = queued->position;
             return AcquireCheck::MetByQueued;
