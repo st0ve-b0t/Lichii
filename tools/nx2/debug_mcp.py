@@ -158,7 +158,7 @@ TOOLS = [
         "description": "Sampling profiler: pauses the named host threads about 1000 times a second "
                        "for the given seconds and returns where they were (self, self <- caller, "
                        "inclusive counts per function). Also writes the report and its folded "
-                       "stacks to the dump directory. Windows only.",
+                       "stacks to the dump directory. Windows and Linux x86-64.",
         "inputSchema": {
             "type": "object",
             "properties": {
