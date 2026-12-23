@@ -53,6 +53,25 @@ using DiskResourceLoadCallback = std::function<void(LoadCallbackStage, std::size
 /// manager makes that fence even when it is empty (FenceManager::SignalFence).
 inline thread_local bool g_signaling_query_report_fence = false;
 
+/// Set by OrderedFenceScope: the operation of a SignalFence or SignalSyncPoint, or an immediate
+/// payload report, has to follow the release of this entry of the split, 0 for none
+/// (GpuSplit::OrderOnBack).
+inline thread_local u64 g_order_fence_operation = 0;
+
+class OrderedFenceScope {
+public:
+    explicit OrderedFenceScope(u64 entry)
+        : previous{std::exchange(g_order_fence_operation, entry)} {}
+    ~OrderedFenceScope() {
+        g_order_fence_operation = previous;
+    }
+    OrderedFenceScope(const OrderedFenceScope&) = delete;
+    OrderedFenceScope& operator=(const OrderedFenceScope&) = delete;
+
+private:
+    u64 previous;
+};
+
 class RasterizerInterface {
 public:
     virtual ~RasterizerInterface() = default;

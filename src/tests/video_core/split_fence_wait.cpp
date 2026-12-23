@@ -242,6 +242,50 @@ TEST_CASE("A forced fence wait under Immediate fences waits for the fences befor
     }
 }
 
+TEST_CASE("An ordered fence operation under Immediate fences runs after the fences before it",
+          "[video_core][split_fence_wait]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    Cache texture, buffer, query;
+    Submission submission;
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT { Settings::values.gpu_fence_behavior.SetValue(previous); };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Immediate);
+    std::latch gate{1};
+    std::atomic<bool> gate_open{};
+    const auto open_gate = [&] {
+        if (!gate_open.exchange(true)) {
+            gate.count_down();
+        }
+    };
+    std::mutex order_mutex;
+    std::vector<int> order;
+    const auto ran = [&](int id) {
+        std::scoped_lock lock{order_mutex};
+        order.push_back(id);
+    };
+    const auto snapshot = [&] {
+        std::scoped_lock lock{order_mutex};
+        return order;
+    };
+    {
+        FenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+        SCOPE_EXIT { open_gate(); };
+        manager.on_wait = [&] { gate.wait(); };
+        manager.SyncOperation([&] { ran(1); });
+        manager.SignalFence([] {});
+        manager.SignalFence([&] { ran(2); }, 1);
+        manager.SignalFence([&] { ran(3); }); // Not ordered: at once, as the setting has it
+        CHECK(snapshot() == std::vector{3});
+        open_gate();
+        manager.WaitPendingFences(true);
+        CHECK(snapshot() == std::vector{3, 1, 2});
+    }
+    REQUIRE_FALSE(submission.timed_out.load());
+}
+
 TEST_CASE("Destroying the fence manager wakes a fencing thread about to sleep",
           "[video_core][split_fence_wait]") {
     ScopedSystemTestContext context;

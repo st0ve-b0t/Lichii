@@ -161,8 +161,10 @@ public:
     void UnmapMemory(DAddr addr, u64 size) override;
     void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) override;
     void SignalFence(std::function<void()>&& func) override;
+    void SignalFence(std::function<void()>&& func, u64 order);
     void SyncOperation(std::function<void()>&& func) override;
     void SignalSyncPoint(u32 value) override;
+    void SignalSyncPoint(u32 value, u64 order);
     void SignalReference() override;
     void ReleaseFences(bool force = true) override;
     void KickPendingFences() override;

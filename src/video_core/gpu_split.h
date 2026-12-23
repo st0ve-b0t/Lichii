@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -25,6 +26,7 @@
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_render_follower.h"
 #include "video_core/page_filter.h"
+#include "video_core/query_cache/types.h"
 
 namespace Core {
 class System;
@@ -100,6 +102,15 @@ enum class QmdBase : u32 {
 /// How semaphore acquires and the polls of suspended ones were decided, counted with
 /// EDEN_NX2_GPU_PROFILE, EDEN_NX2_ACQUIRE_VERIFY, EDEN_NX2_ACQUIRE_STATS or
 /// EDEN_NX2_GUEST_THREAD_STATS and logged every 10 s (GpuSplit::ReportAcquire).
+/// What lands with a fence operation while writes are ordered behind an early pass.
+enum class OrderedWrite : u8 {
+    Release,   ///< A host semaphore release with a timestamp, and its mirror
+    Syncpoint, ///< A syncpoint increment
+    Compute,   ///< A compute report or a QMD's reduction or maximum
+    Report,    ///< A 3D payload report with a timestamp
+    Count,
+};
+
 struct AcquireStats {
     std::atomic<u64> passed{};    ///< Acquires and polls met without a drain
     std::atomic<u64> by_queued{}; ///< Of passed: met by a release the back had not run yet
@@ -150,16 +161,29 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_waits{};
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_before_ns{};
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_after_ns{};
-    std::atomic<u64> early_passes{}; ///< Acquires NoteEarlyPass told of
-    std::atomic<u64> early_waits{};  ///< Acquires that waited for one of those to land
+    std::atomic<u64> early_passes{}; ///< Acquires NoteEarlyPass ordered later writes behind
+    std::atomic<u64> early_waits{};  ///< Acquires that waited for a release to land (AwaitsLanding)
+    std::atomic<u64> order_windows{}; ///< Times writes began to be ordered behind an early pass
+    std::atomic<u64> order_ns{};      ///< How long the front sent them ordered
+    std::atomic<u64> order_held{};    ///< Of `ordered`, with g_acquire_order_early: had to wait
+    /// Writes that wait for their fence instead of landing as the back runs them (OrderedWrite)
+    std::array<std::atomic<u64>, static_cast<size_t>(OrderedWrite::Count)> ordered{};
 };
 inline AcquireStats g_acquire_stats;
 /// Whether g_acquire_stats counts, as of the split's last start.
 inline bool g_acquire_counting{};
-/// An equal or mask acquire met by the last release sent to its word passes before the fence that
-/// writes it ran. Until it did, memory holds an older value: no other acquire of the word may pass
-/// on that (GpuSplit::EarlyPassPending). Set as the split starts, unless EDEN_NX2_ACQUIRE_FENCED=0.
+/// EDEN_NX2_ACQUIRE_FENCED=1: an equal or mask acquire met by the last release sent to its word
+/// passes before the fence that writes it ran. Until it did, memory holds an older value, on which
+/// the channel passes no equal or mask acquire (GpuSplit::AwaitsLanding), and writes that land as
+/// the back runs them are fence operations instead, behind it (GpuSplit::NoteEarlyPass).
 inline bool g_acquire_fenced{};
+/// EDEN_NX2_ACQUIRE_ORDER_GEQUAL=1: the same order for the writes after a greater-or-equal acquire
+/// that passed so, which one does with or without g_acquire_fenced.
+inline bool g_acquire_order_gequal{};
+/// EDEN_NX2_ACQUIRE_ORDER_EARLY=1: a write ordered behind an early pass runs as soon as the release
+/// passed on landed (GpuSplit::RunOrdered), instead of as a fence operation of its own behind
+/// every fence made before it.
+inline bool g_acquire_order_early{};
 /// EDEN_NX2_ACQUIRE_VERIFY=1: acquires decided without a drain drain anyway and compare.
 inline bool g_acquire_verify{};
 
@@ -1384,6 +1408,9 @@ public:
     enum class Landing : u8 {
         AtRun,  ///< As the back runs it
         Fenced, ///< Once the fence operation that writes it ran (FenceManager::SignalFence)
+        /// In the order an early pass began, with g_acquire_order_early: as the back runs it or
+        /// once the release passed on landed, but maybe before fenced writes sent in between
+        Ordered,
     };
     /// How a payload report the back sends through the query cache lands
     /// (QueryCacheBase::CounterReport): a fence-flagged one once its fence ran, another one as
@@ -1449,13 +1476,76 @@ public:
     /// entry ran.
     void NoteUnnotedReleases() {
         unnoted_releases_landed = EntryTag(last_entry_start) + 1;
+        (void)OrdersWrites();
     }
-    /// An equal or mask acquire just passed on the fenced release last sent to the word at
-    /// `device_address`, which has not landed.
-    void NoteEarlyPass(u64 device_address);
-    /// Whether the word at `device_address` may still hold what it did before a release that
-    /// NoteEarlyPass told of.
-    [[nodiscard]] bool EarlyPassPending(u64 device_address);
+    /// An acquire of `channel` just passed on the fenced release last sent to the word at
+    /// `device_address`. Unless that landed, the back orders every write behind it from here on
+    /// (`order`): what the channel sends next must not reach guest memory or a syncpoint first.
+    /// Returns the entry whose fenced writes must have landed for memory to be past the pass, 0 if
+    /// they did.
+    u64 NoteEarlyPass(const void* channel, u64 device_address, bool order);
+    /// `channel` just sent a release to the word: its next equal and mask acquires come after it,
+    /// where the front knows that it lands after every release sent before.
+    void NoteChannelRelease(const void* channel, u64 device_address);
+    /// Whether the front sends writes ordered: those the back would make as it runs them are
+    /// fence operations. Asked for the entry just sent, which later ordered writes then follow.
+    [[nodiscard]] bool OrdersWrites() {
+        if (order_open && !g_acquire_order_early) {
+            order_entry = std::max(order_entry, EntryTag(last_entry_start));
+        }
+        return order_open;
+    }
+    /// How a write of the entry just sent lands that would land as `landing` without the order.
+    [[nodiscard]] Landing OrderedLanding(Landing landing) {
+        if (!OrdersWrites() || landing == Landing::Fenced) {
+            return landing;
+        }
+        return g_acquire_order_early ? Landing::Ordered : Landing::Fenced;
+    }
+    /// Before a write is sent: ends the order once everything in it landed.
+    void EndOrderIfLanded();
+    /// Back thread, before a write that would land now: the entry whose release it has to follow,
+    /// 0 for none (VideoCore::OrderedFenceScope). The order starts and ends between two entries,
+    /// so this is what the front noted.
+    [[nodiscard]] u64 OrderOnBack(OrderedWrite write) const {
+        if (!OnBackThread() || back_order_entry == 0) {
+            return 0;
+        }
+        Count(g_acquire_stats.ordered[static_cast<size_t>(write)]);
+        return back_order_entry;
+    }
+    /// OrderOnBack for a payload report that is not fence-flagged: without g_acquire_order_early
+    /// it becomes so in `flags`, which is all the order it needs.
+    [[nodiscard]] u64 OrderReportOnBack(OrderedWrite write, QueryPropertiesFlags& flags) const {
+        const u64 entry = OrderOnBack(write);
+        if (entry == 0 || g_acquire_order_early) {
+            return entry;
+        }
+        flags |= QueryPropertiesFlags::IsAFence;
+        return 0;
+    }
+
+    /// g_acquire_order_early. Runs `write`, sent after an acquire passed on the release of `entry`:
+    /// now, if that landed and no ordered write waits, else on the thread that lands it, right
+    /// after it did and before any later fence operation. Ordered writes run in the order given.
+    void RunOrdered(u64 entry, std::function<void()>&& write);
+    /// Whether RunOrdered would hold a write behind `entry` now. Once it would not, it never will
+    /// for that entry: only a later early pass holds writes again.
+    [[nodiscard]] bool OrderHolds(u64 entry);
+    /// Whether memory may hold, at `device_address`, a value from before a release that
+    /// `channel` sent there or passed an acquire on, or from before `passed_entry`, the last
+    /// entry an acquire of it passed on early. Then the first entry whose write
+    /// there is no older: only writes from it on latch a waiter.
+    [[nodiscard]] std::optional<u64> AwaitsLanding(const void* channel, u64 device_address,
+                                                   u64 passed_entry);
+    /// The entry whose write the calling thread makes or queues, for
+    /// Nx2SemaphoreWaiters::OnWrite; past every entry where that is not known.
+    [[nodiscard]] u64 RunningEntry() const {
+        if (PlayingUnlent() && playing_position != ~u64{0}) {
+            return EntryTag(playing_position);
+        }
+        return OnBackThread() ? EntryTag(back_entry_start) : ~u64{0};
+    }
     /// Whether every release NoteUnnotedReleases told of landed.
     [[nodiscard]] bool UnnotedReleasesLanded() const {
         return fenced_landed.load(std::memory_order_acquire) >= unnoted_releases_landed;
@@ -1798,15 +1888,44 @@ private:
         bool known;
         bool at_least;
         bool fenced;
+        bool ordered; ///< Landing::Ordered, and nothing sent before may land over it
+
+        /// A fenced write sent before may land after this one: until both did, the word holds
+        /// either.
+        void LandUnder(const SemaphoreWrite& earlier) {
+            entry = fenced ? std::max(entry, earlier.entry) : earlier.entry;
+            known = false;
+            at_least = false;
+            fenced = true;
+            ordered = false;
+        }
     };
+    /// Ordered behind order_entry only: a fenced write sent after that may land over it.
+    [[nodiscard]] bool MayLandOver(const SemaphoreWrite& earlier, Landing landing) const {
+        return earlier.fenced && !InMemory(earlier) &&
+               (landing == Landing::AtRun ||
+                (landing == Landing::Ordered && !earlier.ordered && earlier.entry > order_entry));
+    }
     /// The front's NoteSemaphoreWrite, by word address.
     Common::unordered_map<u64, SemaphoreWrite> semaphore_writes;
     size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
     Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
     size_t mirror_semaphore_writes_limit = 4096;
-    /// By word address, the entry whose fenced writes must have landed (SemaphoreWrite::entry)
-    /// before memory holds what an acquire passed on (NoteEarlyPass).
-    Common::unordered_map<u64, u64> early_passes;
+    /// By channel and word address, the entry whose fenced writes must have landed
+    /// (SemaphoreWrite::entry) before memory holds what the channel released there or passed on.
+    Common::unordered_map<std::pair<const void*, u64>, u64> early_passes;
+    void NoteChannelWord(const void* channel, u64 word, u64 entry);
+    /// The entry of the fenced writes last sent to `word`, unless they landed.
+    [[nodiscard]] std::optional<u64> UnlandedEntry(u64 word) const;
+    /// The entry the writes after an early pass on `word` have to follow, if any.
+    [[nodiscard]] std::optional<u64> OrderAfterPass(u64 word) const;
+    bool order_open{};  ///< The front sends writes ordered (NoteEarlyPass)
+    /// The order ends once this landed: the last release passed on early, or without
+    /// g_acquire_order_early the last write ordered behind it
+    u64 order_entry{};
+    u64 ordered_done{}; ///< The last entry sent when an order ended: its ordered writes are done
+    std::chrono::steady_clock::time_point order_since{}; ///< When it began or was last counted
+    void CountOrderTime();
     static constexpr size_t NumTrackedSyncpoints = 192;
     std::array<SemaphoreWrite, NumTrackedSyncpoints> syncpoint_writes{};
     /// After the last entry that may write guest memory anywhere, the caches included
@@ -1864,6 +1983,7 @@ private:
     // Back side, in its own block.
     alignas(128) Tegra::Engines::EngineInterface* back_engine{};
     u64 back_entry_start{}; ///< Where the entry the back runs starts (TrackFencedWrite)
+    u64 back_order_entry{}; ///< Set between the entries that start and end the order (OrderOnBack)
 
     /// An entry's position as fenced writes name it, with this start of the split in the high
     /// bits: a hold of an earlier start released late lands nothing of this one (positions stay
@@ -1875,7 +1995,8 @@ private:
     /// it, and a fenced one landed.
     [[nodiscard]] bool InMemory(const SemaphoreWrite& write) const {
         return write.position <= FrontPosition(std::memory_order_acquire) &&
-               (!write.fenced || fenced_landed.load(std::memory_order_acquire) > write.entry);
+               (!write.fenced || fenced_landed.load(std::memory_order_acquire) > write.entry ||
+                (write.ordered && write.entry <= ordered_done));
     }
     struct HeldEntry {
         u64 tag;
@@ -1893,6 +2014,22 @@ private:
     /// The back is about to publish `position` as consumed.
     void SealFencedEntries(u64 position);
     void PublishFencedLanded(); ///< With fenced_mutex held
+    /// Whether the back ran `entry` and every fence operation up to it ran, published or not.
+    [[nodiscard]] bool HoldsReleased(u64 entry);
+    /// A fence operation's hold was released: runs the ordered writes that waited for it.
+    void RunOrderedLanded(bool all = false);
+
+    struct OrderedOp {
+        u64 entry;
+        std::function<void()> write;
+        FencedHold hold; ///< Its own entry's: the front counts it landed once it ran
+    };
+    std::mutex ordered_mutex;
+    std::condition_variable ordered_cv; ///< The last ordered write ran
+    std::deque<OrderedOp> ordered_ops;
+    bool ordered_running{}; ///< A thread runs ordered_ops (guarded by ordered_mutex)
+    /// Writes in RunOrdered or ordered_ops. The front ends the order once it is 0.
+    std::atomic<u32> ordered_pending{};
 
     /// Whether the back is done with the Vulkan scheduler until it gets more work: set after its
     /// idle hook ran, cleared before it executes entries.

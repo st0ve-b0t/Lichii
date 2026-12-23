@@ -647,8 +647,8 @@ private:
         const auto device = memory.Device(address);
         // Plain and four-word releases are fence-flagged reports; reductions and maxima run in
         // SignalFence operations (KeplerCompute::ProcessNativeMethod).
-        const auto landing =
-            reduction || maximum ? GpuSplit::FenceLanding() : GpuSplit::Landing::Fenced;
+        const auto landing = split.OrderedLanding(
+            reduction || maximum ? GpuSplit::FenceLanding() : GpuSplit::Landing::Fenced);
         // The word a reduction or a maximum combines the payload with, before this write.
         Base base{0, QmdBase::Unknown};
         if (device && (reduction || maximum)) {

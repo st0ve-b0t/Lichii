@@ -446,6 +446,9 @@ private:
         const uint64_t top = slot.own_stack != 0 ? slot.own_stack : slot.thread_pointer;
         constexpr uint64_t MaxStack = 64 * 1024 * 1024;
         constexpr unsigned MaxTries = 16; // a fiber fails each time
+        if (target.tid == getpid()) {
+            return; // the main thread's stack has no guard page below its control block
+        }
         if (sp >= top || top - sp > MaxStack || target.foreign_stacks >= MaxTries) {
             return;
         }

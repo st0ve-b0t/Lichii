@@ -131,16 +131,21 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
     }
     if ((argument >> 3) & 1) {
         const u32 reduction = (argument >> 9) & 7;
+        const VideoCore::OrderedFenceScope order{
+            VideoCommon::GpuSplit::Get().OrderOnBack(VideoCommon::OrderedWrite::Compute)};
         rasterizer->SignalFence([this, address, payload, reduction] {
             memory_manager.Write<u32>(address, ReduceSemaphore(reduction, false,
                                                                memory_manager.Read<u32>(address), payload));
         });
         return;
     }
-    rasterizer->Query(address, VideoCommon::QueryType::Payload,
-                      one_word ? VideoCommon::QueryPropertiesFlags::IsAFence
-                               : VideoCommon::QueryPropertiesFlags::HasTimeout,
-                      payload, 0);
+    auto flags = one_word ? VideoCommon::QueryPropertiesFlags::IsAFence
+                          : VideoCommon::QueryPropertiesFlags::HasTimeout;
+    const VideoCore::OrderedFenceScope order{
+        one_word ? 0
+                 : VideoCommon::GpuSplit::Get().OrderReportOnBack(
+                       VideoCommon::OrderedWrite::Compute, flags)};
+    rasterizer->Query(address, VideoCommon::QueryType::Payload, flags, payload, 0);
 }
 
 bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call) {
@@ -503,7 +508,11 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     checked ? memory_manager.GpuToCpuAddress(address) : std::nullopt;
                 if (flags & (1U << 26)) {
                     const DrainCheck::BackRelease check{checked_device};
-                    rasterizer->SignalFence([this, address, payload, flags] {
+                    const VideoCore::OrderedFenceScope order{
+                        VideoCommon::GpuSplit::Get().OrderOnBack(
+                            VideoCommon::OrderedWrite::Compute)};
+                    rasterizer->SignalFence([this, address, payload, flags,
+                                             entry = VideoCommon::GpuSplit::Get().RunningEntry()] {
                         const auto combine = [&](u32 current) {
                             return ReduceSemaphore((flags >> 20) & 7, (flags >> 24) & 1, current, payload);
                         };
@@ -514,7 +523,8 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
                             Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
                                 *device, Tegra::Nx2MirrorShadow::Get().NoteCombinedRelease(
-                                             *device, address, guest, value, combine));
+                                             *device, address, guest, value, combine),
+                                entry);
                         }
                         static const u64 watch = [] {
                             const char* text = std::getenv("EDEN_NX2_SEM_WATCH");
@@ -541,7 +551,11 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     // releases also advance: a plain write would move it backwards and leave
                     // GEQ acquires waiting forever.
                     const DrainCheck::BackRelease check{checked_device};
-                    rasterizer->SignalFence([this, address, payload] {
+                    const VideoCore::OrderedFenceScope order{
+                        VideoCommon::GpuSplit::Get().OrderOnBack(
+                            VideoCommon::OrderedWrite::Compute)};
+                    rasterizer->SignalFence([this, address, payload,
+                                             entry = VideoCommon::GpuSplit::Get().RunningEntry()] {
                         const auto combine = [payload](u32 current) { return (std::max)(current, payload); };
                         const u32 guest = memory_manager.Read<u32>(address);
                         const u32 value = combine(guest);
@@ -550,7 +564,8 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
                             Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
                                 *device, Tegra::Nx2MirrorShadow::Get().NoteCombinedRelease(
-                                             *device, address, guest, value, combine));
+                                             *device, address, guest, value, combine),
+                                entry);
                         }
                     });
                 } else {
@@ -2686,8 +2701,9 @@ void KeplerCompute::FrontNoteReport(VideoCommon::GpuSplit& split, const FrontSta
     // Else one word is a fence-flagged report.
     const bool reduction = ((control >> 3) & 1) != 0;
     const bool one_word = ((control >> 28) & 1) != 0;
-    const auto landing = reduction ? VideoCommon::GpuSplit::FenceLanding()
-                                   : VideoCommon::GpuSplit::ReportLanding(one_word);
+    const auto landing =
+        split.OrderedLanding(reduction ? VideoCommon::GpuSplit::FenceLanding()
+                                       : VideoCommon::GpuSplit::ReportLanding(one_word));
     split.NoteSemaphoreWrite(*device, fs.registers[0x6c2], !reduction, false, landing);
     if (!reduction && !one_word) {
         // 64 bits (a timestamp follows).

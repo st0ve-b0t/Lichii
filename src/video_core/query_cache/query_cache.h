@@ -201,7 +201,14 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     u64 streamer_mask;
     std::mutex flush_guard;
     std::deque<u64> flushes_pending;
+    std::mutex unregister_guard; ///< Guards pending_unregister
     std::vector<QueryCacheBase<Traits>::QueryLocation> pending_unregister;
+    std::vector<QueryCacheBase<Traits>::QueryLocation> unregistering;
+
+    void Unregister(QueryCacheBase<Traits>::QueryLocation location) {
+        std::scoped_lock lock{unregister_guard};
+        pending_unregister.push_back(location);
+    }
     /// UnregisterPending's ids to free, by streamer, kept with their capacity.
     std::array<std::vector<size_t>, static_cast<size_t>(QueryType::MaxQueryTypes)>
         unregister_scratch;
@@ -313,7 +320,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         return;
     }
     DAddr cpu_addr = *cpu_addr_opt;
-    if (!is_fence && !Settings::IsGPULevelHigh() && counter_type == QueryType::Payload) {
+    // One held behind a release an acquire passed on early lands later, as a query.
+    const u64 order = is_fence ? 0 : VideoCore::g_order_fence_operation;
+    if (!is_fence && !Settings::IsGPULevelHigh() && counter_type == QueryType::Payload &&
+        (order == 0 || !VideoCommon::GpuSplit::Get().OrderHolds(order))) {
         // Synced by value: a query freed here could be built again before the sync reads it.
         WriteImmediate(addr, cpu_addr, payload, has_timestamp, mirrored);
         streamer->AddSyncValue(cpu_addr, payload, has_timestamp ? 8 : 4);
@@ -324,6 +334,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         streamer->ForgetPendingSync(new_query_id);
     }
     auto* query = streamer->GetQuery(new_query_id);
+    query->release_entry = VideoCommon::GpuSplit::Get().RunningEntry();
     if (is_fence) {
         query->flags |= QueryFlagBits::IsFence;
     }
@@ -393,7 +404,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                          trace, asid, op_addr, op_cpu_addr, static_cast<u32>(op_counter_type),
                          static_cast<u32>(query_base->flags));
             }
-            impl->pending_unregister.push_back(op_location);
+            impl->Unregister(op_location);
             return;
         }
         if (False(query_base->flags & QueryFlagBits::IsFinalValueSynced)) [[unlikely]] {
@@ -406,7 +417,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             }
             LOG_ERROR(HW_GPU,
                       "Query report value not synchronized. Consider increasing GPU accuracy.");
-            impl->pending_unregister.push_back(op_location);
+            impl->Unregister(op_location);
             return;
         }
         query_base->value += op_streamer->GetAmendValue();
@@ -435,7 +446,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         if (!op_mirrored && op_counter_type == QueryType::Payload) {
             shadow.NoteDirectRelease(op_cpu_addr, op_addr);
         }
-        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(op_cpu_addr, static_cast<u32>(query_base->value));
+        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
+            op_cpu_addr, static_cast<u32>(query_base->value), query_base->release_entry);
         if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
             const bool wide = True(query_base->flags & QueryFlagBits::HasTimestamp);
             LOG_INFO(HW_GPU,
@@ -445,7 +457,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                      wide ? 8 : 4, wide ? query_base->value : static_cast<u32>(query_base->value),
                      static_cast<u32>(query_base->flags));
         }
-        impl->pending_unregister.push_back(op_location);
+        impl->Unregister(op_location);
     };
     static_assert(sizeof(operation_body) <= 48,
                   "the report operation must fit MSVC's std::function storage");
@@ -454,6 +466,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         VideoCore::g_signaling_query_report_fence = true;
         impl->rasterizer.SignalFence(std::move(operation));
         VideoCore::g_signaling_query_report_fence = false;
+    } else if (order != 0 && counter_type == QueryType::Payload) {
+        VideoCommon::GpuSplit::Get().RunOrdered(order, std::move(operation));
     } else {
         impl->rasterizer.SyncOperation(std::move(operation));
     }
@@ -526,13 +540,17 @@ void QueryCacheBase<Traits>::UnregisterPending() {
     // The fencing thread runs this for every fence's reports while the GPU thread registers and
     // builds new ones: the queries leave the cache under its lock, then each streamer frees its
     // batch under its own lock once, instead of a streamer lock per query inside the cache's.
+    {
+        std::scoped_lock lock{impl->unregister_guard};
+        impl->unregistering.swap(impl->pending_unregister);
+    }
     auto& freed = impl->unregister_scratch;
     for (auto& ids : freed) {
         ids.clear();
     }
     {
         std::scoped_lock lock(cache_mutex);
-        for (QueryLocation loc : impl->pending_unregister) {
+        for (QueryLocation loc : impl->unregistering) {
             const auto [streamer_id, query_id] = loc.unpack();
             auto* streamer = impl->streamers[streamer_id];
             if (!streamer) [[unlikely]] {
@@ -552,7 +570,7 @@ void QueryCacheBase<Traits>::UnregisterPending() {
             freed[streamer_id].push_back(query_id);
         }
     }
-    impl->pending_unregister.clear();
+    impl->unregistering.clear();
     for (size_t streamer_id = 0; streamer_id < freed.size(); ++streamer_id) {
         if (!freed[streamer_id].empty()) {
             impl->streamers[streamer_id]->FreeMany(freed[streamer_id]);

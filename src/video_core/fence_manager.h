@@ -89,8 +89,19 @@ public:
         HoldUncommitted();
     }
 
-    void SignalFence(std::function<void()>&& func) {
-        SignalFenceImpl(std::move(func), false);
+    /// `order`: the entry `func` has to follow (VideoCore::OrderedFenceScope). It runs once the
+    /// fences before it did, whatever the settings, or with g_acquire_order_early where it would
+    /// have, but not before that entry landed.
+    void SignalFence(std::function<void()>&& func, u64 order = 0) {
+        if (order != 0 && VideoCommon::g_acquire_order_early) {
+            SignalFenceImpl(
+                [order, func = std::move(func)]() mutable {
+                    VideoCommon::GpuSplit::Get().RunOrdered(order, std::move(func));
+                },
+                false);
+            return;
+        }
+        SignalFenceImpl(std::move(func), false, order != 0);
     }
 
 private:
@@ -101,13 +112,13 @@ private:
     /// (Fire Emblem: Fortune's Weave drew its lit scene black for a frame whenever the GPU ran
     /// behind). Delayed, `func` runs on the fencing thread once this fence and every fence before
     /// it have retired. Only the forced waits pay for it (about 20 a second in that title).
-    void SignalFenceImpl(std::function<void()>&& func, bool forced_wait) {
+    void SignalFenceImpl(std::function<void()>&& func, bool forced_wait, bool ordered = false) {
         Nx2Profile::Scope profile_scope{Nx2Profile::Zone::Fence};
         // A fence that writes a fence-flagged query report is never skipped as empty: a skipped
         // fence runs its operation at once, before the host GPU has run the work the report
         // follows, and Ocarina of Time then reads a wrong report (white flashes on leaves and walls
         // at low GPU accuracy).
-        const bool delay_by_setting = VideoCore::g_signaling_query_report_fence ||
+        const bool delay_by_setting = VideoCore::g_signaling_query_report_fence || ordered ||
                                       (Settings::IsGPUFenceBehaviorDefault()
                                            ? Settings::IsGPULevelHigh()
                                            : Settings::IsGPUFenceBehaviorBalanced() ||
@@ -219,7 +230,7 @@ private:
     }
 
 public:
-    void SignalSyncPoint(u32 value) {
+    void SignalSyncPoint(u32 value, u64 order = 0) {
         // The id comes from a command list (the 3D engine's sync method, the puller's fence
         // action). Past the syncpoint table, the increment would walk memory after it as an
         // action list; command words read wrong carry any id (Splatoon Raiders on Linux).
@@ -229,7 +240,7 @@ public:
         }
         syncpoint_manager.IncrementGuest(value);
         std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
-        SignalFence(std::move(func));
+        SignalFence(std::move(func), order);
     }
 
     /// Tests only: runs on the fencing thread, with guard held, each time it found no fences and

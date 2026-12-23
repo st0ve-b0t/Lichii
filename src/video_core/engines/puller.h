@@ -84,9 +84,6 @@ public:
         u32 operation;
         std::chrono::steady_clock::time_point since;
         std::chrono::steady_clock::time_point last_fences; ///< When it last released fences
-        /// Not registered with Nx2SemaphoreWaiters yet: the word's memory is older than a value an
-        /// acquire of it already passed on (GpuSplit::EarlyPassPending)
-        bool awaits_landing{};
         /// When an unmet poll last drained (CanResumeAcquire)
         std::chrono::steady_clock::time_point last_drain;
         bool reported; ///< The 2 s warning was logged
@@ -95,6 +92,10 @@ public:
         /// Whether it waits for the word to reach `value` (greater or equal).
         [[nodiscard]] bool WaitsToReach() const;
     };
+
+    /// The last entry of the split whose fenced release an acquire of this channel passed on
+    /// before it landed (GpuSplit::NoteEarlyPass).
+    u64 passed_entry{};
 
     Puller() = default;
     /// Leaves the semaphore waiters, so a channel torn down mid-wait leaves no slot (and no host
