@@ -414,6 +414,7 @@ void GpuSplit::MaybeStart(Core::System& system_) {
         last_pool_tic_slot = last_pool_tsc_slot = ~u32{0};
         if (render_unlend) {
             stamps = std::make_unique<std::atomic<u64>[]>(StampSlots);
+            late_reads = Nx2Profile::Enabled() ? std::make_unique<LateReadCounts>() : nullptr;
             for (auto& post : idle_posts) {
                 post.store(0, std::memory_order_relaxed);
             }
@@ -479,6 +480,7 @@ void GpuSplit::Stop() {
         render_follower->Stop();
         render_thread.join();
         render_follower.reset();
+        late_reads.reset();
         hot_stream_written_pages.reset();
         deferred_read_pkt.reset();
         pending_payload_pkt.reset();

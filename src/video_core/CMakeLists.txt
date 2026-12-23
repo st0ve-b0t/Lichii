@@ -103,6 +103,7 @@ add_library(video_core STATIC
     host1x/vic.h
     host1x/vic_geometry.cpp
     host1x/vic_geometry.h
+    late_read_counts.h
     macro.cpp
     macro.h
     macro_memo.h

@@ -948,6 +948,42 @@ public:
     void BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta);
 
     /// The vertex streams that resolved to memory, the ones BindHostVertexBuffers binds.
+    /// The guest ranges the draw just configured binds from buffers: vertex, index and storage
+    /// buffers, and uniform buffers too large for the back to copy for GPURender.
+    template <typename Func>
+    void ForEachGraphicsRange(bool is_indexed, Func&& func) const {
+        const auto each = [&func](const Binding& binding, u32 size) {
+            if (binding.buffer_id && binding.buffer_id != NULL_BUFFER_ID) {
+                func(binding.device_addr, size);
+            }
+        };
+        if (is_indexed) {
+            each(channel_state->index_buffer, channel_state->index_buffer.size);
+        }
+        for (u32 mask = enabled_vertex_buffers_mask; mask != 0; mask &= mask - 1) {
+            const Binding& binding = v_buffer[std::countr_zero(mask)];
+            each(binding, binding.size);
+        }
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            for (u32 mask = channel_state->enabled_storage_buffers[stage]; mask != 0;
+                 mask &= mask - 1) {
+                const Binding& binding =
+                    channel_state->storage_buffers[stage][std::countr_zero(mask)];
+                each(binding, binding.size);
+            }
+            for (u32 mask = channel_state->enabled_uniform_buffer_masks[stage]; mask != 0;
+                 mask &= mask - 1) {
+                const u32 index = static_cast<u32>(std::countr_zero(mask));
+                const Binding& binding = channel_state->uniform_buffers[stage][index];
+                const u32 size =
+                    (std::min)(binding.size, (*channel_state->uniform_buffer_sizes)[stage][index]);
+                if (size > 16384) {
+                    each(binding, size);
+                }
+            }
+        }
+    }
+
     [[nodiscard]] u32 EnabledVertexBuffersMask() const noexcept {
         return enabled_vertex_buffers_mask;
     }
