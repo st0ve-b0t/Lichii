@@ -160,6 +160,11 @@ struct GpuSplitTestAccess {
         split.front_macros = true;
     }
 
+    /// As with EDEN_NX2_RENDER_SOFT_RELEASE_E (GPURender on).
+    static void SetSoftReleases(GpuSplit& split, bool enabled) {
+        split.soft_release_e = enabled;
+    }
+
     /// Runs what was sent and not run yet on the calling thread, as the back does.
     static void RunBack(GpuSplit& split) {
         GpuSplit::on_back_thread = true;
@@ -2807,6 +2812,59 @@ TEST_CASE("Split front passes an acquire on a QMD release the back ran before it
     launch(qmd_address + 0x400, other, Enable | OneWord | Add, 1);
     CHECK(bases(QmdBase::ExactMemory) == exact + 1);
     CHECK(f.memory.Read<u32>(other) == 3);
+}
+
+TEST_CASE("A resumed acquire ends what the back kept from before the CPU's store",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using MethodCall = Tegra::Engines::Puller::MethodCall;
+    constexpr GPUVAddr word = MappedPages::gpu_address + 0x1000;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    f.system.Initialize();
+    Tegra::Nx2ClearGpuWrittenPages();
+    MappedPages pages{f};
+    FencedReports fences{f.memory};
+    Tegra::Control::ChannelState channel_state{0};
+    Tegra::DmaPusher dma_pusher{f.system, f.memory, channel_state};
+    dma_pusher.BindRasterizer(&fences);
+    const auto accuracy = Settings::values.current_gpu_accuracy;
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    auto& split = VideoCommon::GpuSplit::Get();
+    Access::Start(split, f.system);
+    Access::SetFrontMacros(split);
+    Access::SetSoftReleases(split, true);
+    SCOPE_EXIT {
+        split.Stop();
+        Access::SetSoftReleases(split, false);
+        Tegra::g_nx2_ampere = ampere;
+        Settings::values.current_gpu_accuracy = accuracy;
+    };
+    // Read as the thread that draws does: a thread that reads the serial bumps it once per read.
+    const auto serial = [] { return VideoCommon::Nx2FastDraw::SyncSerial(); };
+
+    f.memory.Write<u32>(word, 0);
+    const std::array<std::pair<u32, u32>, 4> methods{{
+        {0x4, static_cast<u32>(word >> 32)},
+        {0x5, static_cast<u32>(word)},
+        {0x6, 1},
+        {0x7, 4}, // AcquireGequal
+    }};
+    for (const auto& [method, argument] : methods) {
+        dma_pusher.puller.CallMethod(dma_pusher, MethodCall{method, argument});
+    }
+    REQUIRE(dma_pusher.puller.HasPendingAcquire());
+
+    // A draw sent before the acquire keeps what it reads under this serial while the channel waits.
+    const u64 kept = serial();
+    f.memory.Write<u32>(word, 1);
+    REQUIRE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    const u64 resumed = serial();
+    CHECK(resumed != kept);
+    // Entries without a wait note nothing.
+    REQUIRE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    CHECK(serial() == resumed);
 }
 
 TEST_CASE("Split front passes equal and mask acquires only on what their word settles at",
