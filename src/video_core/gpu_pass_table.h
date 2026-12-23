@@ -14,9 +14,11 @@
 #include <vector>
 
 #include "common/common_types.h"
-// X11 (through vulkan.h) defines Success, which NvResult (included by surface.h) uses as a name.
-#undef Success
-#include "video_core/surface.h"
+
+// Not surface.h: it brings in NvResult, whose names X11 (through vulkan.h) defines as macros.
+namespace VideoCore::Surface {
+enum class PixelFormat : u32;
+}
 
 // EDEN_NX2_GPU_PASS_TABLE=1: the host GPU time of a frame by render pass and dispatch, averaged
 // over the sampled frames of a 10 s window. The scheduler writes the timestamps, this adds them up.
@@ -39,11 +41,14 @@ enum class Kind : u8 {
     SubmissionEnd,
 };
 
+/// PixelFormat::Invalid (checked in vk_scheduler.cpp).
+inline constexpr auto NoFormat = VideoCore::Surface::PixelFormat{255};
+
 /// What makes two passes or dispatches one row.
 struct Key {
     static constexpr std::array<VideoCore::Surface::PixelFormat, 8> NoColors = [] {
         std::array<VideoCore::Surface::PixelFormat, 8> formats{};
-        formats.fill(VideoCore::Surface::PixelFormat::Invalid);
+        formats.fill(NoFormat);
         return formats;
     }();
 
@@ -53,7 +58,7 @@ struct Key {
     u32 depth{};
     u64 shader{}; ///< Dispatches only
     std::array<VideoCore::Surface::PixelFormat, 8> color_formats{NoColors};
-    VideoCore::Surface::PixelFormat depth_format{VideoCore::Surface::PixelFormat::Invalid};
+    VideoCore::Surface::PixelFormat depth_format{NoFormat};
     u32 samples{1};
     u32 color_clear_mask{};
     u32 color_discard_mask{};
