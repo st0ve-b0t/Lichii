@@ -3058,6 +3058,57 @@ TEST_CASE("Work after an early acquire stays ordered after the release it passed
     }
 }
 
+TEST_CASE("An ordered write does not wait for the thread that runs earlier ones",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    auto& split = VideoCommon::GpuSplit::Get();
+    Access::Start(split, f.system);
+    SCOPE_EXIT {
+        split.Stop();
+    };
+    u64 entry{};
+    std::optional<VideoCommon::GpuSplit::FencedHold> hold;
+    std::atomic<bool> held{};
+    std::atomic<bool> first_runs{};
+    std::atomic<bool> back_went_on{};
+    std::atomic<bool> timed_out{};
+    std::atomic<bool> second_ran{};
+    const auto wait = [&](const std::atomic<bool>& flag) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!flag.load()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                timed_out = true;
+                return;
+            }
+            std::this_thread::yield();
+        }
+    };
+    split.Defer([&] {
+        entry = split.RunningEntry();
+        hold.emplace(split.TrackFencedWrite());
+    });
+    split.Defer([&] {
+        // As a report that waits for a download the back has yet to submit.
+        split.RunOrdered(entry, [&] {
+            first_runs = true;
+            wait(back_went_on);
+        });
+        held = true;
+        wait(first_runs);
+        split.RunOrdered(entry, [&] { second_ran = true; });
+        back_went_on = true;
+    });
+    split.Publish();
+    wait(held);
+    std::thread fence{[&] { hold->Release(); }};
+    fence.join();
+    split.Drain(VideoCommon::DrainSite::Other);
+    CHECK_FALSE(timed_out.load());
+    CHECK(second_ran.load());
+}
+
 TEST_CASE("Split front passes equal and mask acquires only on what their word settles at",
           "[video_core][gpu_split_dependencies]") {
     using Access = VideoCommon::GpuSplitTestAccess;

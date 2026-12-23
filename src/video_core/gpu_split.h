@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -1526,8 +1525,9 @@ public:
     }
 
     /// g_acquire_order_early. Runs `write`, sent after an acquire passed on the release of `entry`:
-    /// now, if that landed and no ordered write waits, else on the thread that lands it, right
-    /// after it did and before any later fence operation. Ordered writes run in the order given.
+    /// now, if that landed and no earlier ordered write is left, else on the thread that lands it,
+    /// right after it did and before any later fence operation. Ordered writes run in the order
+    /// given.
     void RunOrdered(u64 entry, std::function<void()>&& write);
     /// Whether RunOrdered would hold a write behind `entry` now. Once it would not, it never will
     /// for that entry: only a later early pass holds writes again.
@@ -2025,7 +2025,6 @@ private:
         FencedHold hold; ///< Its own entry's: the front counts it landed once it ran
     };
     std::mutex ordered_mutex;
-    std::condition_variable ordered_cv; ///< The last ordered write ran
     std::deque<OrderedOp> ordered_ops;
     bool ordered_running{}; ///< A thread runs ordered_ops (guarded by ordered_mutex)
     /// Writes in RunOrdered or ordered_ops. The front ends the order once it is 0.
