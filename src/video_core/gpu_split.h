@@ -1526,7 +1526,8 @@ public:
 
     /// g_acquire_order_early. Runs `write`, sent after an acquire passed on the release of `entry`:
     /// now, if that landed and no earlier ordered write is left, else on the thread that lands it,
-    /// right after it did and before any later fence operation. Ordered writes run in the order given.
+    /// right after it did and before any later fence operation. Ordered writes run in the order
+    /// given.
     void RunOrdered(u64 entry, std::function<void()>&& write);
     /// Whether RunOrdered would hold a write behind `entry` now. Once it would not, it never will
     /// for that entry: only a later early pass holds writes again.
