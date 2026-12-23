@@ -84,6 +84,31 @@ private:
     std::vector<Entry> entries;
 };
 
+/// The vertex input a command buffer has: the key it was recorded from and the recording epoch
+/// (Scheduler::RecordingEpoch), which changes whenever the command buffer's state may be gone.
+class RecordedVertexInput {
+public:
+    void Record(const VertexInputKey& key_, u64 epoch_) noexcept {
+        key = key_;
+        epoch = epoch_;
+        valid = true;
+    }
+
+    /// Something else recorded, or a pipeline replaced, the vertex input.
+    void Forget() noexcept {
+        valid = false;
+    }
+
+    [[nodiscard]] bool Holds(const VertexInputKey& key_, u64 epoch_) const noexcept {
+        return valid && epoch == epoch_ && key == key_;
+    }
+
+private:
+    VertexInputKey key{};
+    u64 epoch{};
+    bool valid{};
+};
+
 /// Returns true when any active vertex stream's current stride differs from the last stride
 /// recorded via vkCmdSetVertexInputEXT. Dynamic vertex input pipelines omit
 /// VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT and vkCmdBindVertexBuffers2 does not pass

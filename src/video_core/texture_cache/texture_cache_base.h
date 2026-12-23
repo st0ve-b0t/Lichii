@@ -409,6 +409,19 @@ public:
         return VideoCommon::SampledViewsChange(views, slot_image_views, slot_images);
     }
 
+    /// Whether views an earlier frame resolved need no preparing now; marks their images used in
+    /// this frame, as preparing them would (the collector deletes images by age).
+    [[nodiscard]] bool KeepSampledViews(std::span<const ImageViewInOut> views) {
+        return prepare_log == nullptr &&
+               VideoCommon::KeepSampledViews(views, slot_image_views, slot_images,
+                                             [this](Image& image) {
+                                                 if (image.last_lru_tick != frame_tick) {
+                                                     image.last_lru_tick = frame_tick;
+                                                     lru_cache.Touch(image.lru_index, frame_tick);
+                                                 }
+                                             });
+    }
+
     /// EDEN_NX2_TEXTURE_MEMO_VERIFY: PrepareImage adds the images it is asked to prepare to `log`
     /// (nullptr stops it) and, with `dry`, does nothing else.
     void LogPrepares(std::vector<ImageId>* log, bool dry) noexcept {

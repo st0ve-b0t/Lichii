@@ -75,3 +75,29 @@ TEST_CASE("Dynamic vertex input detects active stream stride changes",
     current[3] = 52;
     CHECK(VideoCommon::VertexInputStrideChanged(active_streams, recorded, get_stride));
 }
+
+TEST_CASE("A recorded vertex input holds for the same registers in the same command buffer",
+          "[video_core][vertex_input_cache]") {
+    VideoCommon::RecordedVertexInput recorded;
+    VideoCommon::VertexInputKey key{.num_attributes = 32, .num_bindings = 32};
+    CHECK_FALSE(recorded.Holds(key, 0));
+
+    key.attributes[0] = 0x3e400000;
+    key.strides[0] = 16;
+    recorded.Record(key, 7);
+    CHECK(recorded.Holds(key, 7));
+    // A submit or a blit since: the command buffer may not have it.
+    CHECK_FALSE(recorded.Holds(key, 8));
+
+    // Strides raise only the vertex buffer flags, so the key has to tell them apart.
+    VideoCommon::VertexInputKey other = key;
+    other.strides[0] = 20;
+    CHECK_FALSE(recorded.Holds(other, 7));
+    other = key;
+    other.attributes[3] = 1;
+    CHECK_FALSE(recorded.Holds(other, 7));
+
+    // A lent draw recorded its own.
+    recorded.Forget();
+    CHECK_FALSE(recorded.Holds(key, 7));
+}

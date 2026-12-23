@@ -317,6 +317,11 @@ public:
 
     void InvalidateState();
 
+    [[nodiscard]] const Tegra::Engines::Maxwell3D::DirtyState::Flags& CurrentFlags()
+        const noexcept {
+        return *flags;
+    }
+
 private:
     static constexpr auto INVALID_TOPOLOGY = static_cast<Maxwell::PrimitiveTopology>(~0u);
 

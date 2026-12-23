@@ -71,6 +71,7 @@
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_render_view.h"
 #include "video_core/renderer_vulkan/submission_policy.h"
+#include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_depth_stencil_download.h"
@@ -775,6 +776,15 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
     for (size_t i = Dirty::First; i < Dirty::Last; ++i) {
         dynamic_state_mask[i] = true;
     }
+    dynamic_state_reads = DynamicStateReads({
+        .extended = device.IsExtExtendedDynamicStateSupported(),
+        .extended2 = device.IsExtExtendedDynamicState2Supported(),
+        .logic_op = device.IsExtExtendedDynamicState2ExtrasSupported(),
+        .extended3_enables = device.IsExtExtendedDynamicState3EnablesSupported(),
+        .extended3_blending = device.IsExtExtendedDynamicState3BlendingSupported(),
+        .color_write_enable = device.IsExtColorWriteEnableSupported(),
+        .line_rasterization = device.IsExtLineRasterizationSupported(),
+    });
     dynamic_state_mask[VideoCommon::Dirty::RescaleViewports] = true;
     dynamic_state_mask[VideoCommon::Dirty::RescaleScissors] = true;
     dynamic_state_mask[VideoCommon::Dirty::DepthBiasGlobal] = true;
@@ -2522,6 +2532,7 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         }
     }
     NoteOcarinaDraw(pipeline);
+    ReportUnlentDrawCosts();
 }
 
 void* RasterizerVulkan::LendEnter(void* argument) {
@@ -7255,6 +7266,7 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
     const bool emulated_mesh{pipeline != nullptr && pipeline->IsEmulatedMesh()};
     if (emulated_mesh) {
         state_tracker.InvalidateInputState();
+        recorded_input.Forget();
     }
     const auto topology = DrawEngine().draw_manager.draw_state.topology;
     const bool topology_changed = !emulated_mesh && state_tracker.ChangePrimitiveTopology(topology);
@@ -7284,6 +7296,21 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         device.IsExtExtendedDynamicStateSupported() && blending_clean && !amd_logic_op &&
         (flags & dynamic_state_mask).none()) [[likely]] {
         return;
+    }
+    // The check above seldom passes on GPURender's view: every new command buffer raises
+    // LineStippleParams and the per-binding vertex buffer flags there, and nothing clears them.
+    if (render_engine != nullptr && pipeline != nullptr && !emulated_mesh && !topology_changed &&
+        blending_clean && !state_tracker.StencilReset() &&
+        (UnlentDynamicSkip() || VideoCommon::Nx2Profile::Enabled()) &&
+        DynamicStateUnchanged(regs)) {
+        ++g_unlent_draw_costs.dynamic_unchanged;
+        if (UnlentDynamicSkip()) {
+            if (device.IsExtVertexInputDynamicStateSupported() &&
+                pipeline->HasDynamicVertexInput()) {
+                UpdateVertexInput(regs);
+            }
+            return;
+        }
     }
 
     UpdateViewportsState(regs);
@@ -7362,6 +7389,70 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
             UpdateVertexInput(regs);
         }
     }
+}
+
+bool RasterizerVulkan::DynamicStateUnchanged(const Tegra::Engines::Maxwell3D::Regs& regs) const {
+    if ((state_tracker.CurrentFlags() & dynamic_state_reads).any()) {
+        return false;
+    }
+    // UpdateViewportsState compares the first target's size, which no viewport flag covers.
+    if (!regs.viewport_scale_offset_enabled &&
+        (regs.surface_clip.width == 0 || regs.surface_clip.height == 0)) {
+        return false;
+    }
+    // UpdateDepthBias
+    const float slope_scale =
+        texture_cache.IsRescaling() ? Settings::values.resolution_info.up_factor : 1.0f;
+    if (slope_scale != depth_bias_slope_scale) {
+        return false;
+    }
+    // The AMD logic op workaround reads the vertex attributes.
+    if (regs.logic_op.enable != 0) {
+        return false;
+    }
+    // UpdateBlending
+    if (device.IsExtExtendedDynamicState3BlendingSupported()) {
+        u64 target_formats = 0;
+        for (size_t index = 0; index < Maxwell::NumRenderTargets; index++) {
+            target_formats |= u64{static_cast<u32>(regs.rt[index].format)} << (index * 8);
+        }
+        if (target_formats != last_target_formats) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void RasterizerVulkan::ReportUnlentDrawCosts() {
+    UnlentDrawCosts& costs = g_unlent_draw_costs;
+    if ((++costs.draws & 1023) != 0 || !VideoCommon::Nx2Profile::Enabled()) {
+        return;
+    }
+    const u64 now = VideoCommon::Nx2Profile::Now();
+    if (costs.window_start != 0 && now - costs.window_start < 10'000'000'000ULL) {
+        return;
+    }
+    if (costs.window_start != 0) {
+        const double seconds = static_cast<double>(now - costs.window_start) / 1e9;
+        const auto rate = [seconds](u64 count) { return static_cast<double>(count) / seconds; };
+        const auto missed = [&](ImageMiss reason) {
+            return rate(costs.image_misses[static_cast<size_t>(reason)]);
+        };
+        LOG_INFO(Render_Vulkan,
+                 "Unlent draw costs per second: {:.0f} draws | images: {:.0f} kept ({:.0f} from an "
+                 "earlier frame), resolved for {:.0f} new handles, {:.0f} earlier frame, {:.0f} "
+                 "tables or views changed, {:.0f} headers changed, {:.0f} uploads, {:.0f} "
+                 "uncacheable | vertex input: {:.0f} recorded, {:.0f} repeats {} | dynamic state: "
+                 "{:.0f} unchanged {}",
+                 rate(costs.draws), rate(costs.image_hits), rate(costs.image_hits_across_frames),
+                 missed(ImageMiss::Handles), missed(ImageMiss::Frame), missed(ImageMiss::Tables),
+                 missed(ImageMiss::Headers), missed(ImageMiss::Upload),
+                 missed(ImageMiss::Uncacheable), rate(costs.inputs_recorded),
+                 rate(costs.inputs_repeated),
+                 UnlentInputDedup() ? "left out" : "recorded again", rate(costs.dynamic_unchanged),
+                 UnlentDynamicSkip() ? "left early" : "walked");
+    }
+    costs = {.window_start = now};
 }
 
 void RasterizerVulkan::HandleTransformFeedback() {
@@ -8183,6 +8274,7 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         }
         return;
     }
+    const bool input_flagged = dirty[Dirty::VertexInput];
     dirty[Dirty::VertexInput] = false;
     for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
         dirty[Dirty::VertexAttribute0 + index] = false;
@@ -8195,6 +8287,23 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
     // into the command again (jpkto/Lichii e7581fa9f6): converting every attribute's format and
     // copying both arrays into the command was ~0.5 ms a frame of Mario Kart World's back.
     const VideoCommon::VertexInputKey key = VertexInputKeyOf(regs, max_attributes, max_bindings);
+    // On GPURender's view a draw that only moved its vertex buffers has VertexBuffers set, and the
+    // command buffer usually has this input already.
+    if (render_engine != nullptr) {
+        if (UnlentInputDedup() || VideoCommon::Nx2Profile::Enabled()) {
+            const u64 epoch = scheduler.RecordingEpoch();
+            if (!input_flagged && recorded_input.Holds(key, epoch)) {
+                ++g_unlent_draw_costs.inputs_repeated;
+                if (UnlentInputDedup()) {
+                    return;
+                }
+            }
+            recorded_input.Record(key, epoch);
+        }
+        ++g_unlent_draw_costs.inputs_recorded;
+    } else if (dynamic_commands == nullptr) {
+        recorded_input.Forget();
+    }
     input_strides = key.strides;
     input_stride_streams = 0;
     for (u32 index = 0; index < max_attributes; ++index) {

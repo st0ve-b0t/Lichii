@@ -426,6 +426,7 @@ add_executable(tests
     video_core/vk_stream_ring.cpp
     video_core/usage_tracker.cpp
     video_core/nx2_backx.cpp
+    video_core/unlent_draw_costs.cpp
     video_core/vertex_input_cache.cpp
     video_core/detached_graphics_environment.cpp
     video_core/graphics_pipeline_library_policy.cpp
