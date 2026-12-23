@@ -321,8 +321,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     }
     DAddr cpu_addr = *cpu_addr_opt;
     // One held behind a release an acquire passed on early lands later, as a query.
-    const u64 order = is_fence ? 0 : VideoCore::g_order_fence_operation;
-    if (!is_fence && !Settings::IsGPULevelHigh() && counter_type == QueryType::Payload &&
+    // Not at High accuracy, where a report waits for the host GPU anyway (SyncOperation).
+    const bool high = Settings::IsGPULevelHigh();
+    const u64 order = is_fence || high ? 0 : VideoCore::g_order_fence_operation;
+    if (!is_fence && !high && counter_type == QueryType::Payload &&
         (order == 0 || !VideoCommon::GpuSplit::Get().OrderHolds(order))) {
         // Synced by value: a query freed here could be built again before the sync reads it.
         WriteImmediate(addr, cpu_addr, payload, has_timestamp, mirrored);
