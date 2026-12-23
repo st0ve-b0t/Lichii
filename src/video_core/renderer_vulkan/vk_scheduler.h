@@ -32,6 +32,7 @@
 #include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
 #include "video_core/renderer_vulkan/frame_pacer.h"
+#include "video_core/renderer_vulkan/ordered_submitter.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -103,14 +104,19 @@ public:
         return tick < master_semaphore->CurrentTick();
     }
 
-    /// Waits for the worker thread to finish executing everything. After this function returns it's
-    /// safe to touch worker resources.
+    /// Waits for the worker thread to finish executing everything and for its submissions to reach
+    /// the queue. After this function returns it's safe to touch worker resources.
     void WaitWorker();
 
     /// Keeps the worker from executing chunks while the lock is held. Take it before submit_mutex.
+    /// Nothing recorded is on its way to the queue meanwhile.
     [[nodiscard]] std::unique_lock<std::mutex> PauseWorker() {
         JoinRecorders();
-        return std::unique_lock{execution_mutex};
+        std::unique_lock lock{execution_mutex};
+        if (submitter) {
+            submitter->Drain();
+        }
+        return lock;
     }
 
     enum class FrameMark : u8 { None, Start, End, Both };
@@ -779,6 +785,13 @@ private:
     void WorkerThread(std::stop_token stop_token);
 
     void AllocateWorkerCommandBuffer();
+    void StartSubmitThread();
+    /// Worker thread: submits now, or on the submit thread if there is one.
+    void Submit(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_cmdbuf,
+                VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 tick);
+    /// Hands ended command buffers to the graphics queue under submit_mutex.
+    void SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_cmdbuf,
+                       VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 tick);
     vk::CommandBuffer EnsureUploadCommandBuffer(bool has_writes);
 
     void TraceGpuSubmission();
@@ -977,6 +990,15 @@ private:
     std::condition_variable empty_cv;
     bool worker_waiting{}; ///< The worker is waiting for work (guarded by queue_mutex)
     u32 empty_waiters{};   ///< Threads waiting for work_queue.empty() (guarded by queue_mutex)
+    struct PendingSubmit {
+        vk::CommandBuffer cmdbuf;
+        VkCommandBuffer upload_cmdbuf{};
+        u64 tick{};
+        u64 queued_ns{}; ///< Zero unless profiling
+    };
+    /// EDEN_NX2_SUBMIT_THREAD. Only the worker pushes, holding execution_mutex. Declared before the
+    /// worker: the worker ends first, then what it pushed is submitted.
+    std::unique_ptr<OrderedSubmitter<PendingSubmit>> submitter;
     std::jthread worker_thread;
 
     FramePacer frame_pacer;

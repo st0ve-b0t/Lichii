@@ -359,6 +359,9 @@ public:
         return *static_pipeline_cache;
     }
 
+    /// Device memory blocks VMA holds: the driver or the kernel tracks each one at a submission.
+    [[nodiscard]] static s64 LiveMemoryBlocks();
+
     /// Returns the main graphics queue.
     vk::Queue GetGraphicsQueue() const {
         return graphics_queue;
