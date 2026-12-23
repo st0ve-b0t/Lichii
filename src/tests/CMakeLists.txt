@@ -189,6 +189,7 @@ add_executable(tests
     video_core/maxwell_half_fmz.cpp
     video_core/constant_fold_immediates.cpp
     video_core/maxwell_permute_lod.cpp
+    video_core/ordered_submitter.cpp
     video_core/submission_policy.cpp
     video_core/vertex_bind_tracker.cpp
     video_core/native_pending_policy.cpp
