@@ -776,6 +776,15 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
     for (size_t i = Dirty::First; i < Dirty::Last; ++i) {
         dynamic_state_mask[i] = true;
     }
+    dynamic_state_reads = DynamicStateReads({
+        .extended = device.IsExtExtendedDynamicStateSupported(),
+        .extended2 = device.IsExtExtendedDynamicState2Supported(),
+        .logic_op = device.IsExtExtendedDynamicState2ExtrasSupported(),
+        .extended3_enables = device.IsExtExtendedDynamicState3EnablesSupported(),
+        .extended3_blending = device.IsExtExtendedDynamicState3BlendingSupported(),
+        .color_write_enable = device.IsExtColorWriteEnableSupported(),
+        .line_rasterization = device.IsExtLineRasterizationSupported(),
+    });
     dynamic_state_mask[VideoCommon::Dirty::RescaleViewports] = true;
     dynamic_state_mask[VideoCommon::Dirty::RescaleScissors] = true;
     dynamic_state_mask[VideoCommon::Dirty::DepthBiasGlobal] = true;
@@ -7288,6 +7297,21 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         (flags & dynamic_state_mask).none()) [[likely]] {
         return;
     }
+    // The check above seldom passes on GPURender's view: every new command buffer raises
+    // LineStippleParams and the per-binding vertex buffer flags there, and nothing clears them.
+    if (render_engine != nullptr && pipeline != nullptr && !emulated_mesh && !topology_changed &&
+        blending_clean && !state_tracker.StencilReset() &&
+        (UnlentDynamicSkip() || VideoCommon::Nx2Profile::Enabled()) &&
+        DynamicStateUnchanged(regs)) {
+        ++g_unlent_draw_costs.dynamic_unchanged;
+        if (UnlentDynamicSkip()) {
+            if (device.IsExtVertexInputDynamicStateSupported() &&
+                pipeline->HasDynamicVertexInput()) {
+                UpdateVertexInput(regs);
+            }
+            return;
+        }
+    }
 
     UpdateViewportsState(regs);
     UpdateScissorsState(regs);
@@ -7365,6 +7389,38 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
             UpdateVertexInput(regs);
         }
     }
+}
+
+bool RasterizerVulkan::DynamicStateUnchanged(const Tegra::Engines::Maxwell3D::Regs& regs) const {
+    if ((state_tracker.CurrentFlags() & dynamic_state_reads).any()) {
+        return false;
+    }
+    // UpdateViewportsState compares the first target's size, which no viewport flag covers.
+    if (!regs.viewport_scale_offset_enabled &&
+        (regs.surface_clip.width == 0 || regs.surface_clip.height == 0)) {
+        return false;
+    }
+    // UpdateDepthBias
+    const float slope_scale =
+        texture_cache.IsRescaling() ? Settings::values.resolution_info.up_factor : 1.0f;
+    if (slope_scale != depth_bias_slope_scale) {
+        return false;
+    }
+    // The AMD logic op workaround reads the vertex attributes.
+    if (regs.logic_op.enable != 0) {
+        return false;
+    }
+    // UpdateBlending
+    if (device.IsExtExtendedDynamicState3BlendingSupported()) {
+        u64 target_formats = 0;
+        for (size_t index = 0; index < Maxwell::NumRenderTargets; index++) {
+            target_formats |= u64{static_cast<u32>(regs.rt[index].format)} << (index * 8);
+        }
+        if (target_formats != last_target_formats) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void RasterizerVulkan::ReportUnlentDrawCosts() {

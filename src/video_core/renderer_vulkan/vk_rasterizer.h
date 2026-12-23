@@ -349,6 +349,9 @@ private:
     /// Records the dynamic state of the draw being prepared with `pipeline` (null for
     /// DrawTexture's blit).
     void UpdateDynamicStates(const GraphicsPipeline* pipeline);
+    /// Whether no Update function of UpdateDynamicStates but UpdateVertexInput would record:
+    /// neither their dirty flags nor what they compare besides asks for it.
+    [[nodiscard]] bool DynamicStateUnchanged(const Tegra::Engines::Maxwell3D::Regs& regs) const;
     /// GPURender, after an unlent draw: logs g_unlent_draw_costs every 10 s with
     /// EDEN_NX2_GPU_PROFILE.
     void ReportUnlentDrawCosts();
@@ -569,6 +572,7 @@ private:
     /// The render targets' formats the integer mask above was taken from
     u64 last_target_formats{};
     Tegra::Engines::Maxwell3D::DirtyState::Flags dynamic_state_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags dynamic_state_reads{}; ///< DynamicStateReads
     bool any_draw_debug_active{};
     bool indirect_reset_enabled{true};
     bool last_repack_dynamic_input{};

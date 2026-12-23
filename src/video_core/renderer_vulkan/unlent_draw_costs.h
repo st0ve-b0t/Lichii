@@ -8,6 +8,9 @@
 #include <cstdlib>
 
 #include "common/common_types.h"
+#include "video_core/engines/maxwell_3d.h"
+#include "video_core/dirty_flags.h"
+#include "video_core/renderer_vulkan/vk_state_tracker.h"
 
 namespace Vulkan {
 
@@ -36,6 +39,54 @@ namespace Vulkan {
 [[nodiscard]] inline bool UnlentDynamicSkip() {
     static const bool on = DrawSwitchOn("EDEN_NX2_UNLENT_DYNAMIC_SKIP");
     return on;
+}
+
+/// The device features that decide which dirty flags UpdateDynamicStates reads.
+struct DynamicStateFeatures {
+    bool extended{};           ///< VK_EXT_extended_dynamic_state
+    bool extended2{};          ///< VK_EXT_extended_dynamic_state2
+    bool logic_op{};           ///< its logic op
+    bool extended3_enables{};  ///< VK_EXT_extended_dynamic_state3 enables
+    bool extended3_blending{}; ///< VK_EXT_extended_dynamic_state3 blending
+    bool color_write_enable{}; ///< VK_EXT_color_write_enable
+    bool line_rasterization{}; ///< VK_EXT_line_rasterization
+};
+
+/// The flags that make UpdateDynamicStates record something, the vertex input aside
+/// (UpdateVertexInput decides that itself). A flag read only behind another one is left out: the
+/// register tables raise both. So is one nothing clears on GPURender's view (LineStippleParams,
+/// ViewportSwizzles, the per-binding vertex buffer flags): it would stay set for good.
+[[nodiscard]] inline Tegra::Engines::Maxwell3D::DirtyState::Flags DynamicStateReads(
+    const DynamicStateFeatures& features) {
+    Tegra::Engines::Maxwell3D::DirtyState::Flags reads{};
+    const auto add = [&reads](auto... flags) { (reads.set(static_cast<size_t>(flags)), ...); };
+    add(Dirty::Viewports, Dirty::Scissors, VideoCommon::Dirty::RescaleViewports,
+        VideoCommon::Dirty::RescaleScissors, Dirty::DepthBias, VideoCommon::Dirty::DepthBiasGlobal,
+        Dirty::BlendConstants, Dirty::DepthBounds, Dirty::StencilProperties, Dirty::LineWidth);
+    if (features.extended) {
+        add(Dirty::CullMode, Dirty::DepthCompareOp, Dirty::FrontFace, Dirty::StencilOp,
+            Dirty::StateEnable);
+    }
+    if (features.extended2) {
+        add(Dirty::PrimitiveRestartEnable, Dirty::RasterizerDiscardEnable, Dirty::DepthBiasEnable);
+    }
+    if (features.logic_op) {
+        add(Dirty::LogicOp);
+    }
+    if (features.extended3_enables) {
+        add(Dirty::LogicOpEnable, Dirty::DepthClampEnable, Dirty::LineStippleEnable,
+            Dirty::ConservativeRasterizationMode, Dirty::AlphaToCoverageEnable,
+            Dirty::AlphaToOneEnable);
+        if (features.line_rasterization) {
+            add(Dirty::LineRasterizationMode);
+        }
+    }
+    if (features.extended3_blending) {
+        add(Dirty::Blending);
+    } else if (features.color_write_enable) {
+        add(Dirty::ColorMask);
+    }
+    return reads;
 }
 
 /// Why an unlent draw resolved its image descriptors in full: the last check an entry with its
