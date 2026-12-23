@@ -606,12 +606,12 @@ void StartFromEnvironment() {
 
 } // namespace Nx2Sampler
 
-#else
+#elif !defined(__linux__) || !defined(__x86_64__) || defined(__ANDROID__) // see nx2_sampler_linux.cpp
 
 namespace Nx2Sampler {
 void StartFromEnvironment() {}
 std::string Sample(const char*, double, const std::string&) {
-    return "the sampler is Windows only";
+    return "the sampler needs Windows or Linux x86-64";
 }
 } // namespace Nx2Sampler
 

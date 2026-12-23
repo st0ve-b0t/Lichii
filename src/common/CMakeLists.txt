@@ -52,7 +52,10 @@ add_library(
     nx2_module_table.h
     nx2_sampler.cpp
     nx2_sampler.h
+    nx2_sampler_linux.cpp
     nx2_stack_snapshot.cpp
+    nx2_unwind.cpp
+    nx2_unwind.h
     dynamic_library.cpp
     dynamic_library.h
     elf.h
