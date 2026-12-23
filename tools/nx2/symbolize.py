@@ -4,6 +4,7 @@
   symbolize.py build-731 -p windows-x86_64 0x286f759 lichii.exe+0x16f0de7
   symbolize.py nx2-nightly-a80f231c6b -p windows-x86_64 --stack eden_log.txt
   symbolize.py --symbols <dir with the symbol files> 0x286f759
+  symbolize.py nx2-nightly-a80f231c6b -p linux-x86_64-pgo --samples nx2_samples.txt
 
 Addresses are hex offsets from the module's load address, as in Lichii's "Host crash" line."""
 
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from collections import Counter
 from pathlib import Path
 
 REPO = "zortos293/lichii"
@@ -25,6 +27,10 @@ DRAFT = "symbols"
 MACHO_BASE = 0x100000000
 # A frame: lichii.exe+0x1234, glibc's /path/lichii(+0x1234) or winedbg's lichii (+0x1234).
 FRAME = re.compile(r"([\w.-]+) ?\(?\+(0x[0-9a-fA-F]+)")
+# In an EDEN_NX2_SAMPLE report: a function without a name, by where it starts, and the line of one
+# instruction, whose first offset is exact.
+UNNAMED = re.compile(r"(?<![^\s;])([\w.-]+)\+(0x[0-9a-f]+)(?![^\s;])")
+INSTRUCTION = re.compile(r" *\d+ ([\w.-]+)\+(0x[0-9a-f]+) ")
 CHECKOUT = re.compile(r"^.*[\\/]lichii[\\/]lichii[\\/]", re.IGNORECASE)
 
 
@@ -281,6 +287,51 @@ def symbolize(modules, frames):
     return results
 
 
+def report_ids(report):
+    """The build ID of each module a sampler report names offsets in."""
+    _, found, listed = report.partition("\nmodules, with their build ID")
+    if not found:
+        sys.exit("the report has no module list: only the Linux sampler's reports need this")
+    return dict(re.findall(r"^  (\S+) ([0-9a-f]+)$", listed, re.MULTILINE))
+
+
+def name_samples(path, modules):
+    """Writes <path>.named and <path>.named.folded with names for the offsets of `modules`."""
+    report = Path(path).read_text(encoding="utf-8", errors="replace")
+    ids = report_ids(report)
+    modules = {name: file for name, file in modules.items() if ids.get(name) == binary_id(file)}
+    if not modules:
+        sys.exit("these symbols are from another build than the report")
+    folded = Path(f"{path}.folded").read_text(encoding="utf-8", errors="replace")
+    frames = sorted({(module, int(offset, 16), False)
+                     for text in (report, folded) for module, offset in UNNAMED.findall(text)
+                     if module in modules})
+    found = {frame[:2]: symbols for frame, symbols in zip(frames, symbolize(modules, frames))}
+
+    def name(match):
+        symbols = found.get((match[1], int(match[2], 16)))
+        # The last is the function itself, the ones before it were inlined into it.
+        return symbols[-1][0].replace(";", ",") if symbols else match[0]
+
+    lines = []
+    for line in report.splitlines():
+        if exact := INSTRUCTION.match(line):
+            symbols = found.get((exact[1], int(exact[2], 16)))
+            line = exact[0] + UNNAMED.sub(name, line[exact.end():])
+            line += f" ({symbols[0][1]})" if symbols else ""
+        else:
+            line = UNNAMED.sub(name, line)
+        lines.append(line)
+    Path(f"{path}.named").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    counts = Counter()
+    for line in folded.splitlines():
+        stack, _, count = line.rpartition(" ")
+        counts[UNNAMED.sub(name, stack)] += int(count)
+    Path(f"{path}.named.folded").write_text(
+        "".join(f"{stack} {count}\n" for stack, count in sorted(counts.items())), encoding="utf-8")
+    print(f"wrote {path}.named and {path}.named.folded")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -291,6 +342,8 @@ def main():
                         help="package name, such as linux-x86_64-pgo (default: %(default)s)")
     parser.add_argument("--id", type=normal_id, help="build ID or PDB GUID of lichii")
     parser.add_argument("--stack", metavar="FILE", help="text with module+0x frames; - reads stdin")
+    parser.add_argument("--samples", metavar="FILE",
+                        help="name the functions in an EDEN_NX2_SAMPLE report and its .folded file")
     parser.add_argument("--symbols", metavar="DIR", help="use these symbol files")
     parser.add_argument("--match", nargs=2, metavar=("SYMBOLS", "SHIPPED"),
                         help="CI: check symbol files against the packaged programs, print the ID")
@@ -300,6 +353,12 @@ def main():
         return
     if not args.symbols and not args.items:
         parser.error("name a build or pass --symbols")
+    if args.samples:
+        report = Path(args.samples).read_text(encoding="utf-8", errors="replace")
+        wanted = args.id or report_ids(report).get("lichii")
+        symbols = args.symbols or fetch(args.items[0], args.platform, wanted)
+        name_samples(args.samples, load(symbols, args.id))
+        return
     addresses = args.items if args.symbols else args.items[1:]
     frames = []
     for address in addresses:
