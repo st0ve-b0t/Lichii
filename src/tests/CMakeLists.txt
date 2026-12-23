@@ -43,6 +43,7 @@ add_executable(tests
     video_core/host_mip_limits.cpp
     video_core/writeback_ranges.cpp
     video_core/writeback_switches.cpp
+    video_core/color_compression.cpp
     video_core/gpu_pass_table.cpp
     video_core/gpu_timestamp.cpp
     video_core/semaphore_waiters.cpp

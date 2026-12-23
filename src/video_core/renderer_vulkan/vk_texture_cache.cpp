@@ -44,6 +44,7 @@
 
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/color_compression.h"
 #include "video_core/renderer_vulkan/framebuffer_limits.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
@@ -697,7 +698,15 @@ using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
             image_ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
 
-        if (device.IsKhrImageFormatListSupported()) {
+        const bool drop_list = ColorCompression::Enabled() && !unbacked &&
+                               device.CompressesMutableColorOnRadv() &&
+                               ColorCompression::ListPreventsCompression(image_ci, view_formats);
+        if (drop_list) {
+            if (ColorCompression::g_images.fetch_add(1, std::memory_order_relaxed) == 0) {
+                LOG_INFO(Render_Vulkan, "EDEN_NX2_RADV_DCC: large colour targets are created "
+                                        "without a view format list");
+            }
+        } else if (device.IsKhrImageFormatListSupported()) {
             image_ci.pNext = &image_format_list;
         }
     }

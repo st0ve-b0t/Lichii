@@ -1003,6 +1003,14 @@ FN_MAX_LIMIT_LIST
         return extensions.image_compression_control;
     }
 
+    /// Returns true on RADV for RDNA3 and later, which compresses colour images whatever formats
+    /// they are viewed in. RADV reports accelerated mixed-signedness dot4 only from GFX11 on.
+    bool CompressesMutableColorOnRadv() const {
+        return properties.driver.driverID == VK_DRIVER_ID_MESA_RADV &&
+               properties.integer_dot_product
+                   .integerDotProduct4x8BitPackedMixedSignednessAccelerated == VK_TRUE;
+    }
+
     /// Returns true if the device supports VK_EXT_border_color_swizzle.
     bool IsExtBorderColorSwizzleSupported() const {
         return extensions.border_color_swizzle;

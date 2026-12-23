@@ -27,6 +27,7 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/gpu_pass_table.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/renderer_vulkan/color_compression.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -87,6 +88,10 @@ void ReportSubmitCounts() {
              static_cast<double>(g_profile_renderpasses.exchange(0)) / seconds,
              static_cast<double>(g_profile_finishes.exchange(0)) / seconds,
              static_cast<double>(g_profile_finish_ns.exchange(0)) / 1e6 / seconds);
+    if (const u64 images = ColorCompression::g_images.load(std::memory_order_relaxed)) {
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_RADV_DCC: {} colour targets created without a list since "
+                                "the start", images);
+    }
     MasterSemaphore::ReportWaitSamples(seconds);
     std::map<std::string_view, std::map<std::string, u64>> kinds;
     {
