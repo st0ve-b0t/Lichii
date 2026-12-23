@@ -424,6 +424,7 @@ add_executable(tests
     video_core/turing_macro_ram.cpp
     video_core/back_draw_costs.cpp
     video_core/late_read_counts.cpp
+    video_core/pending_reports.cpp
     video_core/uniform_stream_reuse.cpp
     video_core/vk_stream_ring.cpp
     video_core/usage_tracker.cpp
