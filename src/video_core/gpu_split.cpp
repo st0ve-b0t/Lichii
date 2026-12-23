@@ -1166,17 +1166,15 @@ bool GpuSplit::OrderHolds(u64 entry) {
 void GpuSplit::RunOrdered(u64 entry, std::function<void()>&& write) {
     ordered_pending.fetch_add(1, std::memory_order_seq_cst);
     {
-        std::unique_lock lock{ordered_mutex};
-        if (!HoldsReleased(entry)) {
-            // Whoever releases the last hold takes ordered_mutex after it did, and finds this.
+        std::scoped_lock lock{ordered_mutex};
+        if (ordered_running || !ordered_ops.empty() || !HoldsReleased(entry)) {
+            // Whoever releases the last hold takes ordered_mutex after it did, and finds this. A
+            // thread that runs earlier ones now takes this one too: waiting for it could deadlock,
+            // as it may need this thread to submit what it waits for.
             ordered_ops.push_back({entry, std::move(write), TrackFencedWrite()});
             Count(g_acquire_stats.order_held);
             return;
         }
-        // The writes before this one follow no later release, so none of them waits any more: the
-        // thread that landed theirs is running them. Any of them could have run on this thread,
-        // so none waits for it.
-        ordered_cv.wait(lock, [this] { return ordered_ops.empty() && !ordered_running; });
     }
     write();
     ordered_pending.fetch_sub(1, std::memory_order_seq_cst);
@@ -1194,12 +1192,12 @@ void GpuSplit::RunOrderedLanded(bool all) {
         lock.unlock();
         op.write();
         op.hold.Release();
-        ordered_pending.fetch_sub(1, std::memory_order_seq_cst);
         lock.lock();
+        // Under the lock: at 0 the front ends the order, and by the time another write gets the
+        // lock no thread runs earlier ones.
+        ordered_pending.fetch_sub(1, std::memory_order_seq_cst);
     }
     ordered_running = false;
-    lock.unlock();
-    ordered_cv.notify_all();
 }
 
 void GpuSplit::SealFencedEntries(u64 position) {

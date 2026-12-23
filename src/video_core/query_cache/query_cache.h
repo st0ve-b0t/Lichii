@@ -321,8 +321,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     }
     DAddr cpu_addr = *cpu_addr_opt;
     // One held behind a release an acquire passed on early lands later, as a query.
-    const u64 order = is_fence ? 0 : VideoCore::g_order_fence_operation;
-    if (!is_fence && !Settings::IsGPULevelHigh() && counter_type == QueryType::Payload &&
+    // Not at High accuracy, where a report waits for the host GPU anyway (SyncOperation).
+    const bool high = Settings::IsGPULevelHigh();
+    const u64 order = is_fence || high ? 0 : VideoCore::g_order_fence_operation;
+    if (!is_fence && !high && counter_type == QueryType::Payload &&
         (order == 0 || !VideoCommon::GpuSplit::Get().OrderHolds(order))) {
         // Synced by value: a query freed here could be built again before the sync reads it.
         WriteImmediate(addr, cpu_addr, payload, has_timestamp, mirrored);
@@ -332,6 +334,13 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     const size_t new_query_id = streamer->WriteCounter(cpu_addr, has_timestamp, payload, subreport);
     if (posted && posted->by_value) {
         streamer->ForgetPendingSync(new_query_id);
+    }
+    const bool held = order != 0 && counter_type == QueryType::Payload;
+    if (held) {
+        // Synced by value, as below High accuracy above: it may land, and its query be freed and
+        // built again, before the sync reads it.
+        streamer->ForgetPendingSync(new_query_id);
+        streamer->AddSyncValue(cpu_addr, payload, has_timestamp ? 8 : 4);
     }
     auto* query = streamer->GetQuery(new_query_id);
     query->release_entry = VideoCommon::GpuSplit::Get().RunningEntry();
@@ -466,9 +475,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         VideoCore::g_signaling_query_report_fence = true;
         impl->rasterizer.SignalFence(std::move(operation));
         VideoCore::g_signaling_query_report_fence = false;
-    } else if (order != 0 && counter_type == QueryType::Payload) {
-        VideoCommon::GpuSplit::Get().RunOrdered(order, std::move(operation));
-    } else {
+    } else if (!held) {
         impl->rasterizer.SyncOperation(std::move(operation));
     }
     auto [cont_addr, base] = gen_caching_indexing(cpu_addr);
@@ -483,6 +490,11 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             old_query->flags |= QueryFlagBits::IsRewritten;
             it_current->second = query_location;
         }
+    }
+    if (held) {
+        // Once registered: it may run at once, here or on the fencing thread, which then removes
+        // the query from the cache.
+        VideoCommon::GpuSplit::Get().RunOrdered(order, std::move(operation));
     }
 }
 
