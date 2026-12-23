@@ -2413,6 +2413,12 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
                 const BufferArena::Collect collect{draw.half.commands};
                 pipeline->ConfigureBack(is_indexed, draw.half, UnlendCapture(), active_delta);
             }
+            if (auto* const late_reads = split.LateReads()) {
+                const u64 packet = split.PushedPacket() + 1;
+                buffer_cache.ForEachGraphicsRange(is_indexed, [&](DAddr begin, u32 size) {
+                    late_reads->Read(begin, size, packet);
+                });
+            }
             unlent_vb_engine = maxwell3d;
             draw.half.ensure_vertex_mask = buffer_cache.EnabledVertexBuffersMask();
             if (program_id == 0x0400486024DEC000ULL &&
@@ -2468,6 +2474,20 @@ void RasterizerVulkan::ReportBackDrawCosts() {
                  Costs::BackUniformKeep() ? "kept" : "copied again", rate(counts.uploads),
                  rate(counts.upload_runs), rate(counts.upload_run_pages),
                  Costs::UploadRuns() ? "taken along" : "left");
+        constexpr u64 share = VideoCommon::GpuSplit::LateReadShare;
+        auto* const late = VideoCommon::GpuSplit::Get().LateReadTotals();
+        LOG_INFO(Render_Vulkan,
+                 "Back buffer cache needs per second: {:.0f} flush checks, {:.0f} on pages the GPU "
+                 "may have written; {:.0f} macro reads, {:.0f} on such pages | {:.0f} stream "
+                 "writes, {:.0f} over a buffer an unplayed draw reads ({:.0f} large ranges lost; "
+                 "from one run of packets in {})",
+                 rate(counts.flush_checks), rate(counts.flush_checks_gpu_written),
+                 rate(counts.macro_reads), rate(counts.macro_reads_gpu_written),
+                 rate(late ? late->writes * share : 0), rate(late ? late->hits * share : 0),
+                 rate(late ? late->ranges_lost * share : 0), share);
+        if (late != nullptr) {
+            late->writes = late->hits = late->ranges_lost = 0;
+        }
     }
     counts = {.window_start = now};
 }
@@ -4551,6 +4571,9 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
             split.MarkGuestWrite();
         } else {
             split.NoteStreamWritten(*cpu_addr, size);
+            if (split.LateReads() != nullptr) {
+                split.CountLateWrite(*cpu_addr, size);
+            }
             split.NotePayloadOnBack(where);
             if (where != GpuSplit::PayloadWrite::OnBack) {
                 split.LendRender([&] {
@@ -4993,6 +5016,11 @@ bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheT
         // is lent unless GPURender played every packet and no image was registered there.
         auto& split = GpuSplit::Get();
         if (True(which & CacheType::BufferCache)) {
+            if (VideoCommon::Nx2Profile::Enabled()) {
+                auto& counts = VideoCommon::BackDrawCosts::g_counts;
+                ++counts.flush_checks;
+                counts.flush_checks_gpu_written += Tegra::Nx2MayBeGpuWritten(addr, size) ? 1 : 0;
+            }
             bool modified = buffer_cache_runtime.Nx2Slots().Owes(addr, size);
             if (!modified && (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
                               Tegra::Nx2MayBeGpuWritten(addr, size))) {

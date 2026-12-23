@@ -25,6 +25,7 @@
 #include "common/fs/path_util.h"
 #include "common/settings.h"
 #include "common/container_hash.h"
+#include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/dirty_flags.h"
@@ -1462,8 +1463,15 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
                         VideoCommon::QueryDma::FlushPending(memory, maxwell3d.Rasterizer(), source,
                                                             read_bytes);
                     }
+                    auto& counts = VideoCommon::BackDrawCosts::g_counts;
+                    const u64 gpu_written = back_call ? counts.flush_checks_gpu_written : 0;
                     const bool dirty =
                         memory.IsMemoryDirty(source, read_bytes, VideoCommon::CacheType::BufferCache);
+                    if (back_call) {
+                        ++counts.macro_reads;
+                        counts.macro_reads_gpu_written +=
+                            counts.flush_checks_gpu_written != gpu_written ? 1 : 0;
+                    }
                     if (dirty) {
                         VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Call);
                         memory.FlushRegion(source, read_bytes, VideoCommon::CacheType::BufferCache);

@@ -56,6 +56,10 @@ struct Counts {
     u64 uploads{};         ///< that found guest-written pages
     u64 upload_runs{};     ///< with written pages right after them
     u64 upload_run_pages{}; ///< those pages (with the switch off: left for later uploads)
+    u64 flush_checks{};             ///< the back answered (MustFlushRegion)
+    u64 flush_checks_gpu_written{}; ///< on pages the GPU may have written
+    u64 macro_reads{};              ///< by macros on the back; their checks are counted above too
+    u64 macro_reads_gpu_written{};
     u64 window_start{};
 };
 inline Counts g_counts;
