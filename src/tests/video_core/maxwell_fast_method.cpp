@@ -2303,7 +2303,7 @@ public:
             memory.Write<u32>(address, payload);
             return;
         }
-        reports.push_back({address, payload, VideoCommon::GpuSplit::Get().TrackFencedWrite()});
+        Push(address, payload);
     }
     void SignalFence(std::function<void()>&& func) override {
         func();
@@ -2315,6 +2315,22 @@ public:
             report.hold.Release();
         }
         reports.clear();
+    }
+    /// The oldest report's fence, or every one: the write, then its latch, as the query cache's.
+    void RunReports(size_t count = ~size_t{0}) {
+        count = std::min(count, reports.size());
+        for (size_t i = 0; i < count; ++i) {
+            Report& report = reports[i];
+            memory.Write<u32>(report.address, report.payload);
+            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(*memory.GpuToCpuAddress(report.address),
+                                                      report.payload, report.entry);
+            report.hold.Release();
+        }
+        reports.erase(reports.begin(), reports.begin() + count);
+    }
+    void Push(GPUVAddr address, u32 payload) {
+        auto& split = VideoCommon::GpuSplit::Get();
+        reports.push_back({address, payload, split.RunningEntry(), split.TrackFencedWrite()});
     }
 
     void FlushRegion(DAddr address, u64 size, VideoCommon::CacheType which) override {
@@ -2343,7 +2359,17 @@ public:
     void SyncOperation(std::function<void()>&& func) override {
         func();
     }
-    void SignalSyncPoint(u32) override {}
+    /// The fence manager's rule: at once, unless ordered. `syncpoint_word` stands for its value.
+    void SignalSyncPoint(u32) override {
+        if (syncpoint_word == 0) {
+            return;
+        }
+        if (VideoCore::g_order_fence_operation) {
+            Push(syncpoint_word, 1);
+        } else {
+            memory.Write<u32>(syncpoint_word, 1);
+        }
+    }
     void SignalReference() override {}
     void ReleaseFences(bool) override {}
     void FlushAll() override {}
@@ -2372,12 +2398,14 @@ public:
     struct Report {
         GPUVAddr address;
         u32 payload;
+        u64 entry;
         VideoCommon::GpuSplit::FencedHold hold;
     };
     Tegra::MemoryManager& memory;
     std::vector<Report> reports;
     std::optional<std::pair<GPUVAddr, u32>> owed_word;
     std::function<void()> dispatch_compute;
+    GPUVAddr syncpoint_word{};
 };
 
 } // Anonymous namespace
@@ -2792,7 +2820,7 @@ TEST_CASE("Split front passes an acquire on a QMD release the back ran before it
     constexpr GPUVAddr other = word + 0x10;
     split.Defer(
         [&fences] {
-            fences.reports.push_back({other, 2, VideoCommon::GpuSplit::Get().TrackFencedWrite()});
+            fences.Push(other, 2);
         },
         0, VideoCommon::GpuSplit::Writes::Noted);
     split.NoteUnnotedReleases();
@@ -2807,6 +2835,161 @@ TEST_CASE("Split front passes an acquire on a QMD release the back ran before it
     launch(qmd_address + 0x400, other, Enable | OneWord | Add, 1);
     CHECK(bases(QmdBase::ExactMemory) == exact + 1);
     CHECK(f.memory.Read<u32>(other) == 3);
+}
+
+// What a channel sends after an acquire that passed on a fenced release still to land.
+TEST_CASE("Work after an early acquire stays ordered after the release it passed on",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using MethodCall = Tegra::Engines::Puller::MethodCall;
+    constexpr u32 Equal = 0x1;
+    constexpr u32 Gequal = 0x4;
+    constexpr u32 OneWordRelease = 0x2 | (1U << 24); // Lands with its fence
+    constexpr u32 WideRelease = 0x2;                 // Lands as the back runs it
+    constexpr GPUVAddr word = MappedPages::gpu_address + 0x1000;
+    constexpr GPUVAddr done = word + 0x40;
+    enum class Mode { Off, Fenced, OrderGequal };
+    const auto mode = GENERATE(Mode::Off, Mode::Fenced, Mode::OrderGequal);
+    CAPTURE(static_cast<int>(mode));
+    const bool fenced = mode == Mode::Fenced;
+    const u32 passing = mode == Mode::OrderGequal ? Gequal : Equal;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    f.system.Initialize();
+    Tegra::Nx2ClearGpuWrittenPages();
+    MappedPages pages{f};
+    FencedReports fences{f.memory};
+    Tegra::Control::ChannelState state_a{0};
+    Tegra::Control::ChannelState state_b{1};
+    Tegra::DmaPusher a{f.system, f.memory, state_a};
+    Tegra::DmaPusher b{f.system, f.memory, state_b};
+    a.BindRasterizer(&fences);
+    b.BindRasterizer(&fences);
+    const auto accuracy = Settings::values.current_gpu_accuracy;
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    auto& split = VideoCommon::GpuSplit::Get();
+    Access::Start(split, f.system);
+    Access::SetFrontMacros(split);
+    const bool was_fenced = std::exchange(VideoCommon::g_acquire_fenced, fenced);
+    const bool was_ordered =
+        std::exchange(VideoCommon::g_acquire_order_gequal, mode == Mode::OrderGequal);
+    SCOPE_EXIT {
+        split.Stop();
+        VideoCommon::g_acquire_fenced = was_fenced;
+        VideoCommon::g_acquire_order_gequal = was_ordered;
+        Tegra::g_nx2_ampere = ampere;
+        Settings::values.current_gpu_accuracy = accuracy;
+    };
+    const auto semaphore = [](Tegra::DmaPusher& pusher, GPUVAddr address, u32 value, u32 trigger) {
+        const std::array<std::pair<u32, u32>, 4> methods{{
+            {0x4, static_cast<u32>(address >> 32)},
+            {0x5, static_cast<u32>(address)},
+            {0x6, value},
+            {0x7, trigger},
+        }};
+        for (const auto& [method, argument] : methods) {
+            pusher.puller.CallMethod(pusher, MethodCall{method, argument});
+        }
+    };
+    const auto run_fence = [&](size_t count = ~size_t{0}) {
+        split.Drain(VideoCommon::DrainSite::Other);
+        fences.RunReports(count);
+    };
+    // A channel runs nothing past an acquire it waits on.
+    const auto finish_acquire = [&](Tegra::DmaPusher& pusher) {
+        if (pusher.puller.HasPendingAcquire()) {
+            run_fence();
+            REQUIRE(pusher.puller.ResumeAcquire(pusher));
+        }
+    };
+    f.memory.Write<u32>(word, 0);
+    f.memory.Write<u32>(done, 0);
+
+    SECTION("A later release that lands as it runs is not overwritten by the older one") {
+        semaphore(a, word, 1, OneWordRelease);
+        semaphore(a, word, 1, passing);
+        CHECK(a.puller.HasPendingAcquire() == (mode == Mode::Off));
+        finish_acquire(a);
+        semaphore(a, word, 0, WideRelease);
+        run_fence();
+        CHECK(f.memory.Read<u32>(word) == 0);
+    }
+    SECTION("The guest CPU never sees what the channel signals before the acquired word") {
+        const bool syncpoint = GENERATE(false, true);
+        CAPTURE(syncpoint);
+        fences.syncpoint_word = syncpoint ? done : 0;
+        semaphore(a, word, 1, OneWordRelease);
+        semaphore(a, word, 1, passing);
+        finish_acquire(a);
+        if (syncpoint) {
+            a.puller.CallMethod(a, MethodCall{0x1d, 1 | (3U << 8)});
+        } else {
+            semaphore(a, done, 1, WideRelease);
+        }
+        split.Drain(VideoCommon::DrainSite::Other);
+        for (int i = 0; i < 4 && f.memory.Read<u32>(done) == 0; ++i) {
+            run_fence(1);
+        }
+        REQUIRE(f.memory.Read<u32>(done) == 1);
+        CHECK(f.memory.Read<u32>(word) == 1);
+        f.memory.Write<u32>(word, 0); // The CPU resets it for its next use
+        run_fence();
+        CHECK(f.memory.Read<u32>(word) == 0);
+    }
+    SECTION("Writes land as they run again once the order ended") {
+        semaphore(a, word, 1, OneWordRelease);
+        semaphore(a, word, 1, passing);
+        finish_acquire(a);
+        run_fence();
+        semaphore(a, done, 1, WideRelease);
+        split.Drain(VideoCommon::DrainSite::Other);
+        CHECK(f.memory.Read<u32>(done) == 1);
+    }
+    SECTION("Another channel's wait keeps the latch of a release a newer one overwrites") {
+        f.memory.Write<u32>(word, 10);
+        semaphore(a, word, 11, OneWordRelease);
+        semaphore(a, word, 11, passing);
+        semaphore(b, word, 12, Equal);
+        REQUIRE(b.puller.HasPendingAcquire());
+        finish_acquire(a);
+        semaphore(a, word, 12, OneWordRelease);
+        semaphore(a, word, 13, OneWordRelease);
+        run_fence();
+        CHECK(b.puller.ResumeAcquire(b));
+    }
+    // Without g_acquire_fenced these two pass on what memory held before the channel's release.
+    if (fenced) {
+        SECTION("A channel waits past the value its own later release overwrites") {
+            semaphore(a, word, 1, OneWordRelease);
+            semaphore(a, word, 1, Equal);
+            finish_acquire(a);
+            semaphore(a, word, 0, OneWordRelease);
+            semaphore(a, word, 1, Equal);
+            REQUIRE(a.puller.HasPendingAcquire());
+            run_fence(1);
+            CHECK(f.memory.Read<u32>(word) == 1);
+            CHECK_FALSE(a.puller.ResumeAcquire(a));
+            run_fence();
+            CHECK_FALSE(a.puller.ResumeAcquire(a));
+        }
+        SECTION("An equal acquire does not go back past a greater-or-equal one") {
+            f.memory.Write<u32>(word, 7);
+            semaphore(a, word, 8, OneWordRelease);
+            semaphore(a, word, 8, Gequal);
+            CHECK_FALSE(a.puller.HasPendingAcquire());
+            semaphore(a, word, 7, Equal);
+            CHECK(a.puller.HasPendingAcquire());
+        }
+        SECTION("A channel past another's signal does not pass on a word older than it") {
+            semaphore(a, word, 1, OneWordRelease);
+            semaphore(a, done, 1, OneWordRelease);
+            semaphore(b, done, 1, Equal);
+            CHECK_FALSE(b.puller.HasPendingAcquire());
+            semaphore(b, word, 0, Equal);
+            CHECK(b.puller.HasPendingAcquire());
+        }
+    }
 }
 
 TEST_CASE("Split front passes equal and mask acquires only on what their word settles at",
@@ -2872,8 +3055,7 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     const auto fenced = [&](u32 payload, bool known, bool at_least) {
         split.Defer(
             [&fences, payload] {
-                fences.reports.push_back(
-                    {word, payload, VideoCommon::GpuSplit::Get().TrackFencedWrite()});
+                fences.Push(word, payload);
             },
             0, VideoCommon::GpuSplit::Writes::Noted);
         split.NoteSemaphoreWrite(word_device, payload, known, at_least, Landing::Fenced);
@@ -3009,8 +3191,7 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     const u64 unnoted = unsettled(AcquireUnsettled::Unnoted);
     split.Defer(
         [&fences] {
-            fences.reports.push_back(
-                {word + 0x10, 2, VideoCommon::GpuSplit::Get().TrackFencedWrite()});
+            fences.Push(word + 0x10, 2);
         },
         0, VideoCommon::GpuSplit::Writes::Noted);
     split.NoteUnnotedReleases();

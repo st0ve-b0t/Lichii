@@ -100,6 +100,15 @@ enum class QmdBase : u32 {
 /// How semaphore acquires and the polls of suspended ones were decided, counted with
 /// EDEN_NX2_GPU_PROFILE, EDEN_NX2_ACQUIRE_VERIFY, EDEN_NX2_ACQUIRE_STATS or
 /// EDEN_NX2_GUEST_THREAD_STATS and logged every 10 s (GpuSplit::ReportAcquire).
+/// What lands with a fence operation while writes are ordered behind an early pass.
+enum class OrderedWrite : u8 {
+    Release,   ///< A host semaphore release with a timestamp, and its mirror
+    Syncpoint, ///< A syncpoint increment
+    Compute,   ///< A compute report or a QMD's reduction or maximum
+    Report,    ///< A 3D payload report with a timestamp
+    Count,
+};
+
 struct AcquireStats {
     std::atomic<u64> passed{};    ///< Acquires and polls met without a drain
     std::atomic<u64> by_queued{}; ///< Of passed: met by a release the back had not run yet
@@ -150,16 +159,24 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_waits{};
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_before_ns{};
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_after_ns{};
-    std::atomic<u64> early_passes{}; ///< Acquires NoteEarlyPass told of
-    std::atomic<u64> early_waits{};  ///< Acquires that waited for one of those to land
+    std::atomic<u64> early_passes{}; ///< Acquires NoteEarlyPass ordered later writes behind
+    std::atomic<u64> early_waits{};  ///< Acquires that waited for a release to land (AwaitsLanding)
+    std::atomic<u64> order_windows{}; ///< Times writes began to be ordered behind an early pass
+    std::atomic<u64> order_ns{};      ///< How long the front sent them ordered
+    /// Writes that wait for their fence instead of landing as the back runs them (OrderedWrite)
+    std::array<std::atomic<u64>, static_cast<size_t>(OrderedWrite::Count)> ordered{};
 };
 inline AcquireStats g_acquire_stats;
 /// Whether g_acquire_stats counts, as of the split's last start.
 inline bool g_acquire_counting{};
-/// An equal or mask acquire met by the last release sent to its word passes before the fence that
-/// writes it ran. Until it did, memory holds an older value: no other acquire of the word may pass
-/// on that (GpuSplit::EarlyPassPending). Set as the split starts, unless EDEN_NX2_ACQUIRE_FENCED=0.
+/// EDEN_NX2_ACQUIRE_FENCED=1: an equal or mask acquire met by the last release sent to its word
+/// passes before the fence that writes it ran. Until it did, memory holds an older value, on which
+/// the channel passes no equal or mask acquire (GpuSplit::AwaitsLanding), and writes that land as
+/// the back runs them are fence operations instead, behind it (GpuSplit::NoteEarlyPass).
 inline bool g_acquire_fenced{};
+/// EDEN_NX2_ACQUIRE_ORDER_GEQUAL=1: the same order for the writes after a greater-or-equal acquire
+/// that passed so, which one does with or without g_acquire_fenced.
+inline bool g_acquire_order_gequal{};
 /// EDEN_NX2_ACQUIRE_VERIFY=1: acquires decided without a drain drain anyway and compare.
 inline bool g_acquire_verify{};
 
@@ -1449,13 +1466,48 @@ public:
     /// entry ran.
     void NoteUnnotedReleases() {
         unnoted_releases_landed = EntryTag(last_entry_start) + 1;
+        (void)OrdersWrites();
     }
-    /// An equal or mask acquire just passed on the fenced release last sent to the word at
-    /// `device_address`, which has not landed.
-    void NoteEarlyPass(u64 device_address);
-    /// Whether the word at `device_address` may still hold what it did before a release that
-    /// NoteEarlyPass told of.
-    [[nodiscard]] bool EarlyPassPending(u64 device_address);
+    /// An acquire of `channel` just passed on the fenced release last sent to the word at
+    /// `device_address`. Unless that landed, the back orders every write behind it from here on
+    /// (`order`): what the channel sends next must not reach guest memory or a syncpoint first.
+    /// Returns the entry whose fenced writes must have landed, 0 if they did.
+    u64 NoteEarlyPass(const void* channel, u64 device_address, bool order);
+    /// `channel` just sent a fenced release to the word: its next acquires of it come after.
+    void NoteChannelRelease(const void* channel, u64 device_address);
+    /// Whether the front sends writes ordered: those the back would make as it runs them are
+    /// fence operations. Asked for the entry just sent, which later ordered writes then follow.
+    [[nodiscard]] bool OrdersWrites() {
+        if (order_open) {
+            order_entry = std::max(order_entry, EntryTag(last_entry_start));
+        }
+        return order_open;
+    }
+    /// Before a write is sent: ends the order once everything in it landed.
+    void EndOrderIfLanded();
+    /// Back thread, before a write that would land now: whether it has to be a fence operation.
+    /// The order starts and ends between two entries, so this is what the front noted.
+    [[nodiscard]] bool OrderOnBack(OrderedWrite write) const {
+        if (!OnBackThread() || !back_orders) {
+            return false;
+        }
+        Count(g_acquire_stats.ordered[static_cast<size_t>(write)]);
+        return true;
+    }
+    /// Whether memory may hold, at `device_address`, a value from before a release that
+    /// `channel` sent there or passed an acquire on, or from before `passed_entry`, the last
+    /// entry an equal or mask acquire of it passed on early. Then the first entry whose write
+    /// there is no older: only writes from it on latch a waiter.
+    [[nodiscard]] std::optional<u64> AwaitsLanding(const void* channel, u64 device_address,
+                                                   u64 passed_entry);
+    /// The entry whose write the calling thread makes or queues, for
+    /// Nx2SemaphoreWaiters::OnWrite; past every entry where that is not known.
+    [[nodiscard]] u64 RunningEntry() const {
+        if (PlayingUnlent() && playing_position != ~u64{0}) {
+            return EntryTag(playing_position);
+        }
+        return OnBackThread() ? EntryTag(back_entry_start) : ~u64{0};
+    }
     /// Whether every release NoteUnnotedReleases told of landed.
     [[nodiscard]] bool UnnotedReleasesLanded() const {
         return fenced_landed.load(std::memory_order_acquire) >= unnoted_releases_landed;
@@ -1804,9 +1856,16 @@ private:
     size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
     Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
     size_t mirror_semaphore_writes_limit = 4096;
-    /// By word address, the entry whose fenced writes must have landed (SemaphoreWrite::entry)
-    /// before memory holds what an acquire passed on (NoteEarlyPass).
-    Common::unordered_map<u64, u64> early_passes;
+    /// By channel and word address, the entry whose fenced writes must have landed
+    /// (SemaphoreWrite::entry) before memory holds what the channel released there or passed on.
+    Common::unordered_map<std::pair<const void*, u64>, u64> early_passes;
+    void NoteChannelWord(const void* channel, u64 word, u64 entry);
+    /// The entry of the fenced writes last sent to `word`, unless they landed.
+    [[nodiscard]] std::optional<u64> UnlandedEntry(u64 word) const;
+    bool order_open{};  ///< The front sends writes ordered (NoteEarlyPass)
+    u64 order_entry{};  ///< The last entry in that order: it ends once this landed
+    std::chrono::steady_clock::time_point order_since{}; ///< When it began or was last counted
+    void CountOrderTime();
     static constexpr size_t NumTrackedSyncpoints = 192;
     std::array<SemaphoreWrite, NumTrackedSyncpoints> syncpoint_writes{};
     /// After the last entry that may write guest memory anywhere, the caches included
@@ -1864,6 +1923,7 @@ private:
     // Back side, in its own block.
     alignas(128) Tegra::Engines::EngineInterface* back_engine{};
     u64 back_entry_start{}; ///< Where the entry the back runs starts (TrackFencedWrite)
+    bool back_orders{};     ///< Between the entries that start and end the order (OrderOnBack)
 
     /// An entry's position as fenced writes name it, with this start of the split in the high
     /// bits: a hold of an earlier start released late lands nothing of this one (positions stay

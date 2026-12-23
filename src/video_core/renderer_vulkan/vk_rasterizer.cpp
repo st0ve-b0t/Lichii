@@ -5588,22 +5588,27 @@ void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
 }
 
 void RasterizerVulkan::SignalFence(std::function<void()>&& func) {
+    // Read here: GPURender may make the fence.
+    SignalFence(std::move(func), VideoCore::g_order_fence_operation);
+}
+
+void RasterizerVulkan::SignalFence(std::function<void()>&& func, bool ordered) {
     // EDEN_NX2_RENDER_POST_SIGNAL_FENCE: as a posted sync point. The callback runs where it did,
     // on the fence's completion; only the fence is made on GPURender in stream order.
     if (FencePostable(VideoCommon::GpuSplit::PostedOp::SignalFence)) {
         PostCheckedFence(VideoCommon::GpuSplit::PostedOp::SignalFence,
-                         [this, func = std::move(func)]() mutable {
+                         [this, func = std::move(func), ordered]() mutable {
                              VideoCommon::Nx2FastDraw::NoteSync();
-                             fence_manager.SignalFence(std::move(func));
+                             fence_manager.SignalFence(std::move(func), ordered);
                          });
         return;
     }
     if (VideoCommon::GpuSplit::LendsToRender()) {
         NoteSyncLent();
     }
-    RENDER_LEND(SignalFence(std::move(func)))
+    RENDER_LEND(SignalFence(std::move(func), ordered))
     VideoCommon::Nx2FastDraw::NoteSync();
-    fence_manager.SignalFence(std::move(func));
+    fence_manager.SignalFence(std::move(func), ordered);
 }
 
 void RasterizerVulkan::SyncOperation(std::function<void()>&& func) {
@@ -5613,18 +5618,22 @@ void RasterizerVulkan::SyncOperation(std::function<void()>&& func) {
 }
 
 void RasterizerVulkan::SignalSyncPoint(u32 value) {
-    if (PostFence([this, value] {
+    SignalSyncPoint(value, VideoCore::g_order_fence_operation);
+}
+
+void RasterizerVulkan::SignalSyncPoint(u32 value, bool ordered) {
+    if (PostFence([this, value, ordered] {
             VideoCommon::Nx2FastDraw::NoteSync();
-            fence_manager.SignalSyncPoint(value);
+            fence_manager.SignalSyncPoint(value, ordered);
         })) {
         return;
     }
     if (VideoCommon::GpuSplit::LendsToRender()) {
         NoteSyncLent();
     }
-    RENDER_LEND(SignalSyncPoint(value))
+    RENDER_LEND(SignalSyncPoint(value, ordered))
     VideoCommon::Nx2FastDraw::NoteSync();
-    fence_manager.SignalSyncPoint(value);
+    fence_manager.SignalSyncPoint(value, ordered);
 }
 
 void RasterizerVulkan::SignalReference() {

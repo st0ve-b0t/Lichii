@@ -191,6 +191,24 @@ TEST_CASE("The GPU tick a list copy waits for wakes the GPU thread", "[video_cor
     CHECK(wake.Poll(std::chrono::steady_clock::now()));
 }
 
+TEST_CASE("Semaphore waiters skip writes sent before the entry they wait from",
+          "[video_core][nx2_waiters]") {
+    Nx2SemaphoreWaiters waiters;
+    const int owner{};
+    REQUIRE(waiters.Add(&owner, 0x1000, 5, Nx2SemaphoreWaiters::AcquireEqual, nullptr, 40));
+    waiters.OnWrite(0x1000, 5, 39);
+    CHECK_FALSE(waiters.Latched(&owner));
+    waiters.OnWrite(0x1000, 5, 40);
+    CHECK(waiters.Latched(&owner));
+    // An acquire that waits for no entry latches on any, and a write that names none counts.
+    REQUIRE(waiters.Add(&owner, 0x1000, 6, Nx2SemaphoreWaiters::AcquireEqual));
+    waiters.OnWrite(0x1000, 6, 1);
+    CHECK(waiters.Latched(&owner));
+    REQUIRE(waiters.Add(&owner, 0x1000, 7, Nx2SemaphoreWaiters::AcquireEqual, nullptr, 40));
+    waiters.OnWrite(0x1000, 7);
+    CHECK(waiters.Latched(&owner));
+}
+
 TEST_CASE("Latching writes wake the GPU thread", "[video_core][nx2_waiters]") {
     Nx2SemaphoreWaiters waiters;
     auto& wake = Tegra::Nx2PendingWake::Get();

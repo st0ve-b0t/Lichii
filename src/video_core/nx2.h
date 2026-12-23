@@ -598,9 +598,10 @@ public:
     }
 
     /// False, and nothing is latched for owner, when MaxWaiters others wait already. `word`, if
-    /// set, is the semaphore in host memory (4-byte aligned), for WordStored.
+    /// set, is the semaphore in host memory (4-byte aligned), for WordStored. Writes of an entry
+    /// before `first_entry` (GpuSplit::AwaitsLanding) latch nothing.
     bool Add(const void* owner, u64 device_address, u32 value, u32 operation,
-             u32* word = nullptr) {
+             u32* word = nullptr, u64 first_entry = 0) {
         std::scoped_lock lk{mutex};
         Slot* free_slot = nullptr;
         for (Slot& slot : slots) {
@@ -620,6 +621,7 @@ public:
         free_slot->value = value;
         free_slot->operation = operation;
         free_slot->word = word;
+        free_slot->first_entry = first_entry;
         free_slot->seen =
             word != nullptr ? Common::AtomicRef<u32>{*word}.load(std::memory_order_relaxed) : 0;
         free_slot->latched.store(false, std::memory_order_relaxed);
@@ -674,8 +676,9 @@ public:
         return stored;
     }
 
-    /// A GPU write of value to the u32 at device_address.
-    void OnWrite(u64 device_address, u32 value) {
+    /// A GPU write of value to the u32 at device_address, sent with `entry`
+    /// (GpuSplit::RunningEntry).
+    void OnWrite(u64 device_address, u32 value, u64 entry = ~u64{0}) {
         if (count.load(std::memory_order_acquire) == 0) {
             return;
         }
@@ -684,7 +687,8 @@ public:
             std::scoped_lock lk{mutex};
             for (Slot& slot : slots) {
                 if (slot.owner.load(std::memory_order_relaxed) != nullptr &&
-                    slot.address == device_address && Matches(slot, value)) {
+                    slot.address == device_address && entry >= slot.first_entry &&
+                    Matches(slot, value)) {
                     slot.latched.store(true, std::memory_order_release);
                     latched = true;
                 }
@@ -701,6 +705,7 @@ private:
         u64 address{};
         u32 value{};
         u32 operation{};
+        u64 first_entry{};
         u32* word{}; ///< The semaphore in host memory, or null
         u32 seen{};  ///< *word when last looked at (WordStored)
         std::atomic<bool> latched{};
