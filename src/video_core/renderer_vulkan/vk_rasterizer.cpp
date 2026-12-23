@@ -4486,7 +4486,10 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
     if (lends) {
         fence_query_owed = true;
     }
-    if (GpuSplit::PayloadsOnBack() && type == VideoCommon::QueryType::Payload &&
+    // Written later, after the release it is ordered behind: as a query, which keeps track of it.
+    const u64 order = is_fence ? 0 : VideoCore::g_order_fence_operation;
+    const bool held = order != 0 && GpuSplit::Get().OrderHolds(order);
+    if (!held && GpuSplit::PayloadsOnBack() && type == VideoCommon::QueryType::Payload &&
         False(flags & VideoCommon::QueryPropertiesFlags::IsAFence) && !Settings::IsGPULevelHigh()) {
         // EDEN_NX2_RENDER_PAYLOAD_E: such a release registers no query and writes at once, so the
         // back writes it at its place in the stream when GPURender has played every packet
@@ -4576,7 +4579,13 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
     } else if (GpuSplit::QuerySyncOnBack()) {
         query_sync_lent_only = true;
     }
-    RENDER_LEND(Query(gpu_addr, type, flags, payload, subreport))
+    if (lends) {
+        GpuSplit::Get().LendRender([&] {
+            const VideoCore::OrderedFenceScope scope{order};
+            Query(gpu_addr, type, flags, payload, subreport);
+        });
+        return;
+    }
     // Reports and semaphore releases reach guest memory the CPU may wait on.
     VideoCommon::Nx2FastDraw::NoteSync();
     query_cache.CounterReport(gpu_addr, type, flags, payload, subreport);
@@ -5592,23 +5601,23 @@ void RasterizerVulkan::SignalFence(std::function<void()>&& func) {
     SignalFence(std::move(func), VideoCore::g_order_fence_operation);
 }
 
-void RasterizerVulkan::SignalFence(std::function<void()>&& func, bool ordered) {
+void RasterizerVulkan::SignalFence(std::function<void()>&& func, u64 order) {
     // EDEN_NX2_RENDER_POST_SIGNAL_FENCE: as a posted sync point. The callback runs where it did,
     // on the fence's completion; only the fence is made on GPURender in stream order.
     if (FencePostable(VideoCommon::GpuSplit::PostedOp::SignalFence)) {
         PostCheckedFence(VideoCommon::GpuSplit::PostedOp::SignalFence,
-                         [this, func = std::move(func), ordered]() mutable {
+                         [this, func = std::move(func), order]() mutable {
                              VideoCommon::Nx2FastDraw::NoteSync();
-                             fence_manager.SignalFence(std::move(func), ordered);
+                             fence_manager.SignalFence(std::move(func), order);
                          });
         return;
     }
     if (VideoCommon::GpuSplit::LendsToRender()) {
         NoteSyncLent();
     }
-    RENDER_LEND(SignalFence(std::move(func), ordered))
+    RENDER_LEND(SignalFence(std::move(func), order))
     VideoCommon::Nx2FastDraw::NoteSync();
-    fence_manager.SignalFence(std::move(func), ordered);
+    fence_manager.SignalFence(std::move(func), order);
 }
 
 void RasterizerVulkan::SyncOperation(std::function<void()>&& func) {
@@ -5621,19 +5630,19 @@ void RasterizerVulkan::SignalSyncPoint(u32 value) {
     SignalSyncPoint(value, VideoCore::g_order_fence_operation);
 }
 
-void RasterizerVulkan::SignalSyncPoint(u32 value, bool ordered) {
-    if (PostFence([this, value, ordered] {
+void RasterizerVulkan::SignalSyncPoint(u32 value, u64 order) {
+    if (PostFence([this, value, order] {
             VideoCommon::Nx2FastDraw::NoteSync();
-            fence_manager.SignalSyncPoint(value, ordered);
+            fence_manager.SignalSyncPoint(value, order);
         })) {
         return;
     }
     if (VideoCommon::GpuSplit::LendsToRender()) {
         NoteSyncLent();
     }
-    RENDER_LEND(SignalSyncPoint(value, ordered))
+    RENDER_LEND(SignalSyncPoint(value, order))
     VideoCommon::Nx2FastDraw::NoteSync();
-    fence_manager.SignalSyncPoint(value, ordered);
+    fence_manager.SignalSyncPoint(value, order);
 }
 
 void RasterizerVulkan::SignalReference() {

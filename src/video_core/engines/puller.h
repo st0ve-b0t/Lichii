@@ -93,8 +93,8 @@ public:
         [[nodiscard]] bool WaitsToReach() const;
     };
 
-    /// The last entry of the split whose fenced release an equal or mask acquire of this channel
-    /// passed on before it landed (GpuSplit::NoteEarlyPass).
+    /// The last entry of the split whose fenced release an acquire of this channel passed on
+    /// before it landed (GpuSplit::NoteEarlyPass).
     u64 passed_entry{};
 
     Puller() = default;

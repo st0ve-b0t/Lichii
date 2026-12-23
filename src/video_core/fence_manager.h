@@ -89,10 +89,19 @@ public:
         HoldUncommitted();
     }
 
-    /// `ordered`: `func` runs once the fences before it did, whatever the settings
-    /// (VideoCore::OrderedFenceScope).
-    void SignalFence(std::function<void()>&& func, bool ordered = false) {
-        SignalFenceImpl(std::move(func), false, ordered);
+    /// `order`: the entry `func` has to follow (VideoCore::OrderedFenceScope). It runs once the
+    /// fences before it did, whatever the settings, or with g_acquire_order_early where it would
+    /// have, but not before that entry landed.
+    void SignalFence(std::function<void()>&& func, u64 order = 0) {
+        if (order != 0 && VideoCommon::g_acquire_order_early) {
+            SignalFenceImpl(
+                [order, func = std::move(func)]() mutable {
+                    VideoCommon::GpuSplit::Get().RunOrdered(order, std::move(func));
+                },
+                false);
+            return;
+        }
+        SignalFenceImpl(std::move(func), false, order != 0);
     }
 
 private:
@@ -221,7 +230,7 @@ private:
     }
 
 public:
-    void SignalSyncPoint(u32 value, bool ordered = false) {
+    void SignalSyncPoint(u32 value, u64 order = 0) {
         // The id comes from a command list (the 3D engine's sync method, the puller's fence
         // action). Past the syncpoint table, the increment would walk memory after it as an
         // action list; command words read wrong carry any id (Splatoon Raiders on Linux).
@@ -231,7 +240,7 @@ public:
         }
         syncpoint_manager.IncrementGuest(value);
         std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
-        SignalFence(std::move(func), ordered);
+        SignalFence(std::move(func), order);
     }
 
     /// Tests only: runs on the fencing thread, with guard held, each time it found no fences and
