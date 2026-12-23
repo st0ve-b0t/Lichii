@@ -349,6 +349,9 @@ private:
     /// Records the dynamic state of the draw being prepared with `pipeline` (null for
     /// DrawTexture's blit).
     void UpdateDynamicStates(const GraphicsPipeline* pipeline);
+    /// GPURender, after an unlent draw: logs g_unlent_draw_costs every 10 s with
+    /// EDEN_NX2_GPU_PROFILE.
+    void ReportUnlentDrawCosts();
 
     using DynamicCommands = std::vector<Common::UniqueFunction<void, const vk::CommandBuffer&>>;
     DynamicCommands* dynamic_commands{};
@@ -412,6 +415,8 @@ private:
     /// vkCmdSetVertexInputEXT is always the only place the host gets the strides (UpdateVertexInput).
     std::array<u32, VideoCommon::VertexInputKey::MaxEntries> input_strides{};
     u32 input_stride_streams{};
+    /// GPURender: the vertex input its last unlent draw recorded (EDEN_NX2_UNLENT_INPUT_DEDUP).
+    VideoCommon::RecordedVertexInput recorded_input;
 
     /// Clears a 3D color target whose slices the framebuffer can't reach. Returns true when handled.
     bool ClearVolumeSlices(const Tegra::Engines::Maxwell3D::Regs& regs,

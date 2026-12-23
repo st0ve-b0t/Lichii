@@ -71,6 +71,7 @@
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_render_view.h"
 #include "video_core/renderer_vulkan/submission_policy.h"
+#include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_depth_stencil_download.h"
@@ -2522,6 +2523,7 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         }
     }
     NoteOcarinaDraw(pipeline);
+    ReportUnlentDrawCosts();
 }
 
 void* RasterizerVulkan::LendEnter(void* argument) {
@@ -7255,6 +7257,7 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
     const bool emulated_mesh{pipeline != nullptr && pipeline->IsEmulatedMesh()};
     if (emulated_mesh) {
         state_tracker.InvalidateInputState();
+        recorded_input.Forget();
     }
     const auto topology = DrawEngine().draw_manager.draw_state.topology;
     const bool topology_changed = !emulated_mesh && state_tracker.ChangePrimitiveTopology(topology);
@@ -7362,6 +7365,38 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
             UpdateVertexInput(regs);
         }
     }
+}
+
+void RasterizerVulkan::ReportUnlentDrawCosts() {
+    UnlentDrawCosts& costs = g_unlent_draw_costs;
+    if ((++costs.draws & 1023) != 0 || !VideoCommon::Nx2Profile::Enabled()) {
+        return;
+    }
+    const u64 now = VideoCommon::Nx2Profile::Now();
+    if (costs.window_start != 0 && now - costs.window_start < 10'000'000'000ULL) {
+        return;
+    }
+    if (costs.window_start != 0) {
+        const double seconds = static_cast<double>(now - costs.window_start) / 1e9;
+        const auto rate = [seconds](u64 count) { return static_cast<double>(count) / seconds; };
+        const auto missed = [&](ImageMiss reason) {
+            return rate(costs.image_misses[static_cast<size_t>(reason)]);
+        };
+        LOG_INFO(Render_Vulkan,
+                 "Unlent draw costs per second: {:.0f} draws | images: {:.0f} kept ({:.0f} from an "
+                 "earlier frame), resolved for {:.0f} new handles, {:.0f} earlier frame, {:.0f} "
+                 "tables or views changed, {:.0f} headers changed, {:.0f} uploads, {:.0f} "
+                 "uncacheable | vertex input: {:.0f} recorded, {:.0f} repeats {} | dynamic state: "
+                 "{:.0f} unchanged {}",
+                 rate(costs.draws), rate(costs.image_hits), rate(costs.image_hits_across_frames),
+                 missed(ImageMiss::Handles), missed(ImageMiss::Frame), missed(ImageMiss::Tables),
+                 missed(ImageMiss::Headers), missed(ImageMiss::Upload),
+                 missed(ImageMiss::Uncacheable), rate(costs.inputs_recorded),
+                 rate(costs.inputs_repeated),
+                 UnlentInputDedup() ? "left out" : "recorded again", rate(costs.dynamic_unchanged),
+                 UnlentDynamicSkip() ? "left early" : "walked");
+    }
+    costs = {.window_start = now};
 }
 
 void RasterizerVulkan::HandleTransformFeedback() {
@@ -8183,6 +8218,7 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         }
         return;
     }
+    const bool input_flagged = dirty[Dirty::VertexInput];
     dirty[Dirty::VertexInput] = false;
     for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
         dirty[Dirty::VertexAttribute0 + index] = false;
@@ -8195,6 +8231,23 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
     // into the command again (jpkto/Lichii e7581fa9f6): converting every attribute's format and
     // copying both arrays into the command was ~0.5 ms a frame of Mario Kart World's back.
     const VideoCommon::VertexInputKey key = VertexInputKeyOf(regs, max_attributes, max_bindings);
+    // On GPURender's view a draw that only moved its vertex buffers has VertexBuffers set, and the
+    // command buffer usually has this input already.
+    if (render_engine != nullptr) {
+        if (UnlentInputDedup() || VideoCommon::Nx2Profile::Enabled()) {
+            const u64 epoch = scheduler.RecordingEpoch();
+            if (!input_flagged && recorded_input.Holds(key, epoch)) {
+                ++g_unlent_draw_costs.inputs_repeated;
+                if (UnlentInputDedup()) {
+                    return;
+                }
+            }
+            recorded_input.Record(key, epoch);
+        }
+        ++g_unlent_draw_costs.inputs_recorded;
+    } else if (dynamic_commands == nullptr) {
+        recorded_input.Forget();
+    }
     input_strides = key.strides;
     input_stride_streams = 0;
     for (u32 index = 0; index < max_attributes; ++index) {
