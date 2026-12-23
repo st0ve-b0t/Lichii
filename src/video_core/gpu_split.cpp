@@ -881,22 +881,25 @@ std::optional<u64> GpuSplit::AwaitsLanding(const void* channel, u64 device_addre
                                            u64 passed_entry) {
     const u64 word = device_address & ~u64{3};
     const u64 landed = fenced_landed.load(std::memory_order_acquire);
+    std::optional<u64> own;
     if (const auto it = early_passes.find({channel, word}); it != early_passes.end()) {
         if (landed <= it->second) {
-            return it->second;
+            own = it->second;
+        } else {
+            early_passes.erase(it);
         }
-        early_passes.erase(it);
     }
     if (landed > passed_entry) {
-        return std::nullopt;
+        return own;
     }
     // Every fenced write up to passed_entry lands before what the channel passed on.
     const auto entry = UnlandedEntry(word);
     if (!entry) {
-        return std::nullopt;
+        return own;
     }
-    // A newer write hides which older one counts: then any write latches, as without the wait.
-    return *entry <= passed_entry ? *entry : 0;
+    // A newer write hides which older one counts: then any write from the channel's own latches,
+    // as without the wait.
+    return std::max(own.value_or(0), *entry <= passed_entry ? *entry : 0);
 }
 
 void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
