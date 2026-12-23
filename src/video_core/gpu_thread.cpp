@@ -93,6 +93,12 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
         auto& split = VideoCommon::GpuSplit::Get();
         namespace BackIdleTrace = VideoCommon::BackIdleTrace;
         using FrontState = BackIdleTrace::FrontState;
+        const auto note_command = [&next] {
+            BackIdleTrace::SetFrontState(FrontState::Parse);
+            BackIdleTrace::NoteProgress(std::holds_alternative<SubmitListCommand>(next.data)
+                                            ? BackIdleTrace::Progress::Submission
+                                            : BackIdleTrace::Progress::OtherCommand);
+        };
         while (!stop_token.stop_requested()) {
             Profile::Report();
             split.MaybeStart(system);
@@ -114,7 +120,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 }
                 const bool popped = state.queue.TryPop(next);
                 if (popped) {
-                    BackIdleTrace::SetFrontState(FrontState::Parse);
+                    note_command();
                 }
                 if (resumed || popped) {
                     if (last_wait == WaitEnd::PollTimedOut) {
@@ -180,7 +186,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 Profile::Scope scope{Profile::Zone::Idle};
                 BackIdleTrace::SetFrontState(FrontState::QueueEmpty);
                 state.queue.PopWait(next, stop_token);
-                BackIdleTrace::SetFrontState(FrontState::Parse);
+                note_command();
             }
             if (stop_token.stop_requested()) {
                 break;

@@ -12,6 +12,7 @@
 #include <ranges>
 #include "common/settings.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_wait_stall.h"
@@ -136,6 +137,7 @@ void MasterSemaphore::Refresh() {
                                              std::memory_order_relaxed));
     if (counter > this_tick) {
         Tegra::Nx2PendingWake::Get().OnGpuTick(counter);
+        VideoCommon::BackIdleTrace::NoteGpuDone(counter);
     }
 }
 
@@ -547,6 +549,7 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
         }
         gpu_tick.notify_one();
         Tegra::Nx2PendingWake::Get().OnGpuTick(host_tick);
+        VideoCommon::BackIdleTrace::NoteGpuDone(host_tick);
     }
 }
 

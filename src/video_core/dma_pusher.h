@@ -224,6 +224,9 @@ public:
         return pending_list_tick.has_value();
     }
 
+    /// EDEN_NX2_BACK_IDLE_TRACE: what a suspended channel that can go on waited for.
+    void NoteResumed() const;
+
     void BindSubchannel(Engines::EngineInterface* engine, u32 subchannel_id, Engines::EngineTypes engine_type) {
         subchannels[subchannel_id] = engine;
         subchannel_type[subchannel_id] = engine_type;

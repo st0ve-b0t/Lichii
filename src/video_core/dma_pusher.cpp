@@ -42,6 +42,7 @@
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_cmdpage_diag.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_list_indirect_stats.h"
@@ -360,6 +361,17 @@ bool DmaPusher::CanResumeAcquire() {
     }
     VideoCommon::Count(VideoCommon::g_acquire_stats.acquire_polls);
     return puller.CanResumeAcquire(*this);
+}
+
+void DmaPusher::NoteResumed() const {
+    using VideoCommon::BackIdleTrace::Progress;
+    if (pending_list_tick) {
+        VideoCommon::BackIdleTrace::NoteProgress(Progress::ListCopy);
+        return;
+    }
+    VideoCommon::BackIdleTrace::NoteProgress(
+        Nx2SemaphoreWaiters::Get().Latched(&puller) ? Progress::Release : Progress::Word,
+        puller.PendingAcquireAddress());
 }
 
 void DmaPusher::DispatchCalls() {

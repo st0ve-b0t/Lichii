@@ -29,3 +29,32 @@ TEST_CASE("BackIdleTrace: an idle period splits by the front state in effect", "
     REQUIRE(ns(wrapped, FrontState::Unknown) == 50);
     REQUIRE(ns(wrapped, FrontState::QueueEmpty) == 150);
 }
+
+TEST_CASE("BackIdleTrace: a wait ends by the last thing that came in during it", "[video_core]") {
+    const std::vector<ProgressEvent> events{{90, 0, Progress::Submission},
+                                            {150, 0x1000, Progress::Word},
+                                            {200, 0x2000, Progress::Release},
+                                            {320, 0, Progress::OtherCommand}};
+    const auto end = EndOf(events, 100, 300);
+    REQUIRE(end);
+    REQUIRE(end->kind == Progress::Release);
+    REQUIRE(end->address == 0x2000);
+    REQUIRE(EndOf(events, 100, 200)->kind == Progress::Release);
+    REQUIRE(EndOf(events, 100, 199)->kind == Progress::Word);
+    // Only the front's own work: nothing came in.
+    REQUIRE(!EndOf(events, 201, 319));
+    REQUIRE(!EndOf({}, 0, 100));
+}
+
+TEST_CASE("BackIdleTrace: host GPU time within a wait", "[video_core]") {
+    const auto change = [](u64 ns, bool busy) { return (ns << 1) | (busy ? 1 : 0); };
+    const std::vector<u64> changes{change(50, true), change(120, false), change(200, true),
+                                   change(260, false)};
+    REQUIRE(BusyNs(changes, 100, 300) == 20 + 60);
+    REQUIRE(BusyNs(changes, 0, 40) == 0);
+    REQUIRE(BusyNs(changes, 210, 220) == 10);
+    REQUIRE(BusyNs(changes, 300, 400) == 0);
+    // Before the first change known the state was the opposite of it.
+    REQUIRE(BusyNs(std::span{changes}.subspan(1), 0, 300) == 120 + 60);
+    REQUIRE(BusyNs({}, 0, 100) == 0);
+}

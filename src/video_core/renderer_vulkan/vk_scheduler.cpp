@@ -31,6 +31,7 @@
 #include "common/thread_cpu_clock.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/gpu_pass_table.h"
+#include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/renderer_vulkan/color_compression.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
@@ -1720,6 +1721,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     InvalidateState();
 
     const u64 signal_value = master_semaphore->NextTick();
+    VideoCommon::BackIdleTrace::NoteGpuWork(signal_value);
     Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
         const bool profile = VideoCommon::Nx2Profile::Enabled();
         const u64 end_start = profile ? VideoCommon::Nx2Profile::Now() : 0;
