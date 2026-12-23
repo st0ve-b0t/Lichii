@@ -529,6 +529,9 @@ bool Puller::ResumeAcquire(DmaPusher& dma_pusher) {
     // counting those made the count odd ("suspended") at random, so submit-time snapshots were
     // thrown away for about half of all entries (CommandList::snapshot_suspensions).
     if (pending_acquire) {
+        // The CPU may have written memory before the store this acquire waited for. ReleaseFences,
+        // which would note that, is skipped with EDEN_NX2_RENDER_SOFT_RELEASE_E.
+        VideoCommon::Nx2FastDraw::NoteSync();
         pending_acquire.reset();
         dma_pusher.suspensions.fetch_add(1, std::memory_order_release);
         Nx2SemaphoreWaiters::Get().Remove(this);
