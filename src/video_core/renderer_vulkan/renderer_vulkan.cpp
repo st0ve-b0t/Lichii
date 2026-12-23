@@ -280,6 +280,8 @@ RendererVulkan::~RendererVulkan() {
 #ifdef HAS_FLYHIGH
     frame_gen.DrainFlyHighSubmissions();
 #endif
+    // Submissions still queued on the worker or the submit thread would race with WaitIdle.
+    scheduler.WaitWorker();
     void(device.GetLogical().WaitIdle());
 }
 
