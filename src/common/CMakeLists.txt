@@ -47,6 +47,9 @@ add_library(
     jit_symbols.h
     nx2_sampler.cpp
     nx2_sampler.h
+    nx2_sampler_linux.cpp
+    nx2_unwind.cpp
+    nx2_unwind.h
     dynamic_library.cpp
     dynamic_library.h
     elf.h

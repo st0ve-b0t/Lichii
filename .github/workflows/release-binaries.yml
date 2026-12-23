@@ -586,7 +586,7 @@ jobs:
             strip_n=$(( $(printf '%s' "$PWD" | tr -cd / | wc -c) + 1 ))
             gcc_dir="/usr/lib/gcc/$(gcc -dumpmachine)/$PGO_GCC_MAJOR"
             src_opts="-mllvm -static-func-strip-dirname-prefix=$strip_n"
-            link_flags="-B/usr/lib/llvm-$PGO_LLVM_VERSION/bin -fuse-ld=lld"
+            link_flags="-B/usr/lib/llvm-$PGO_LLVM_VERSION/bin -fuse-ld=lld -Wl,--build-id=sha1"
             if [ '${{ inputs.pgo_train }}' = true ]; then
               src_opts+=" -fprofile-generate -fprofile-update=atomic"
               link_flags+=" -fprofile-generate"
@@ -932,6 +932,16 @@ jobs:
           set -euo pipefail
           test -x build/release/bin/lichii
           test -x build/release/bin/eden-cli
+          # The function names strip removes ship as their own artifact, found by build id
+          # (tools/nx2/symbolize_samples.py).
+          mkdir -p build/release/symbols
+          for program in lichii eden-cli; do
+            if ! readelf -n "build/release/bin/$program" | grep 'Build ID'; then
+              echo "::warning::$program has no build id: its symbols can't be matched to a report"
+            fi
+            objcopy --only-keep-debug \
+              "build/release/bin/$program" "build/release/symbols/$program.debug"
+          done
           strip build/release/bin/lichii build/release/bin/eden-cli
           tools="$RUNNER_TEMP/linuxdeploy"
           mkdir -p "$tools"
@@ -1204,6 +1214,15 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+      - name: Upload Linux symbols
+        if: startsWith(matrix.platform, 'linux')
+        uses: actions/upload-artifact@v7
+        with:
+          name: symbols-${{ matrix.platform }}${{ inputs.pgo_train && '-instrumented' || '' }}-${{ github.sha }}
+          path: build/release/symbols/
+          if-no-files-found: error
+          retention-days: 90
 
       # Zipped with ditto beforehand: the bundle's framework symlinks don't survive artifact zipping.
       - name: Upload macOS app

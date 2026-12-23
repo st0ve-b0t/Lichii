@@ -219,7 +219,8 @@ command. With `index: true`, the adapter runs that command itself. The adapter-o
 (`src/common/nx2_sampler.cpp`, also `EDEN_NX2_SAMPLE` at startup) on demand: it pauses the named
 threads (default `GPU,GPUBack`) about 1000 times a second for `seconds` (default 10) and returns
 the self, self-and-caller and inclusive counts per function. The report and its folded stacks go
-to `samples-<session>-<n>.txt` in the dump directory. Windows only; the threads run slower while
+to `samples-<session>-<n>.txt` in the dump directory. Windows and Linux x86-64
+(`docs/nx2/sampler.md`; on Linux no thread is paused); the threads run slower while
 sampled, so read fps from a run without it. A stack ends at its first frame in generated code,
 shown as `(jit)`: a guest core thread (`CPUCore_*`) shows `(jit)` while it runs guest code and
 the host functions above `(jit)` while the JIT calls out.
