@@ -2437,10 +2437,37 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         split.NotePools(regs.tex_header.Address(), (u64{regs.tex_header.limit} + 1) * 32,
                         regs.tex_sampler.Address(), (u64{regs.tex_sampler.limit} + 1) * 32);
     });
+    ReportBackDrawCosts();
     if (gpu.HasSyncRequests()) {
         gpu.TickWork();
     }
     return true;
+}
+
+void RasterizerVulkan::ReportBackDrawCosts() {
+    namespace Costs = VideoCommon::BackDrawCosts;
+    Costs::Counts& counts = Costs::g_counts;
+    if ((counts.draws & 1023) != 0 || !VideoCommon::Nx2Profile::Enabled()) {
+        return;
+    }
+    const u64 now = VideoCommon::Nx2Profile::Now();
+    if (counts.window_start != 0 && now - counts.window_start < 10'000'000'000ULL) {
+        return;
+    }
+    if (counts.window_start != 0) {
+        const double seconds = static_cast<double>(now - counts.window_start) / 1e9;
+        const auto rate = [seconds](u64 count) { return static_cast<double>(count) / seconds; };
+        LOG_INFO(Render_Vulkan,
+                 "Back draw costs per second: {:.0f} draws, {:.0f} after a sync, {:.0f} Z-pass "
+                 "reports {} | uniforms: {:.0f} copied ({:.1f} MiB), {:.0f} unchanged ({:.1f} MiB) "
+                 "{}",
+                 rate(counts.draws), rate(counts.synced_draws), rate(counts.zpass_reports),
+                 Costs::ZpassKeeps() ? "not counted as one" : "counted as one",
+                 rate(counts.uniforms_copied), rate(counts.uniform_bytes_copied) / 1048576.0,
+                 rate(counts.uniforms_kept), rate(counts.uniform_bytes_kept) / 1048576.0,
+                 Costs::BackUniformKeep() ? "kept" : "copied again");
+    }
+    counts = {.window_start = now};
 }
 
 void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
@@ -4558,7 +4585,10 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
             if (GpuSplit::TracksPendingReports()) {
                 query_cache.NotePendingReport(*cpu_addr);
             }
-            VideoCommon::Nx2FastDraw::NoteSync();
+            ++VideoCommon::BackDrawCosts::g_counts.zpass_reports;
+            if (!VideoCommon::BackDrawCosts::ZpassKeeps()) {
+                VideoCommon::Nx2FastDraw::NoteSync();
+            }
             if (PostRenderOp(GpuSplit::PostedOp::QueryReport, [this, gpu_addr, type, flags, payload,
                                                                subreport, posted] {
                     query_cache.CounterReport(gpu_addr, type, flags, payload, subreport, &posted);

@@ -21,6 +21,12 @@ namespace VideoCommon {
 /// A clean, non-stream-written small uniform buffer bind deferred from GPUBack to GPURender.
 /// Carries only the 16-byte range descriptor (zero payload copy on GPUBack).
 struct DeferredStreamUniform {
+    /// device_addr holds an offset into the inline ring, where the back copied the bytes.
+    static constexpr u64 Inline = u64{1} << 63;
+    /// The bytes of the last inline uniform of this stage and slot (EDEN_NX2_BACK_UNIFORM_KEEP).
+    /// With Inline as well they are there to compare (EDEN_NX2_UBO_KEEP_VERIFY).
+    static constexpr u64 Kept = u64{1} << 62;
+
     u64 device_addr;
     u32 size;
     u16 entry_index;

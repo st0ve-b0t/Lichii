@@ -865,7 +865,8 @@ void BufferCacheRuntime::ExtendRenderUniformsTick(u64 from_tick) noexcept {
 void BufferCacheRuntime::ResolveDeferredUniforms(
     size_t channel_id, std::span<const VideoCommon::DeferredStreamUniform> uniforms,
     std::span<DescriptorUpdateEntry> entries, bool use_descriptor_buffer,
-    Tegra::MaxwellDeviceMemoryManager& device_memory, std::span<const u8> inline_data) {
+    Tegra::MaxwellDeviceMemoryManager& device_memory, std::span<const u8> inline_data,
+    bool graphics) {
     struct RenderUniformRuntime {
         using StreamUniformRef = BufferCacheRuntime::StreamUniformRef;
         StagingBufferPool& pool;
@@ -873,6 +874,7 @@ void BufferCacheRuntime::ResolveDeferredUniforms(
         bool use_descriptor_buffer;
         DescriptorUpdateEntry* target_entry{};
         StreamUniformRef last_ref{};
+        StreamUniformRef bound_ref{}; ///< The allocation of the last bind, made or bound again
 
         [[nodiscard]] u64 CurrentTick() const noexcept {
             return master_semaphore.CurrentTick();
@@ -912,6 +914,7 @@ void BufferCacheRuntime::ResolveDeferredUniforms(
                 .stream_epoch0 = ref.stream_epoch0,
                 .stream_epoch1 = ref.stream_epoch1,
             };
+            bound_ref = last_ref;
             WriteEntry(last_ref, size);
             return ref.mapped_span;
         }
@@ -919,6 +922,7 @@ void BufferCacheRuntime::ResolveDeferredUniforms(
             if (ref.stream_epoch0 != 0) [[likely]] {
                 pool.TouchStreamRange(ref.offset, ref.alloc_size);
             }
+            bound_ref = ref;
             WriteEntry(ref, size);
         }
     };
@@ -937,7 +941,49 @@ void BufferCacheRuntime::ResolveDeferredUniforms(
             last_render_reuse = reuse;
         }
         for (const auto& u : uniforms) {
+            using Deferred = VideoCommon::DeferredStreamUniform;
             render_runtime.target_entry = &entries[u.entry_index];
+            RenderKeptUniform* const kept =
+                graphics && VideoCommon::BackDrawCosts::BackUniformKeep() &&
+                        (u.device_addr & (Deferred::Inline | Deferred::Kept)) != 0
+                    ? &render_kept_uniforms[u.stage][u.slot]
+                    : nullptr;
+            if (kept != nullptr && (u.device_addr & Deferred::Inline) == 0) {
+                ASSERT(kept->bytes.size() >= u.size);
+                if (VideoCommon::uniform_reuse_detail::StreamUniformSlotAlive(
+                        render_runtime, kept->ref, kept->tick)) {
+                    render_runtime.RebindStreamUniform(kept->ref, u.size);
+                    continue;
+                }
+                const u32 size = static_cast<u32>(kept->bytes.size());
+                const std::span<u8> span =
+                    render_runtime.BindMappedUniformBuffer(u.stage, 0, size);
+                std::memcpy(span.data(), kept->bytes.data(), size);
+                kept->ref = render_runtime.LastStreamUniformRef();
+                kept->tick = render_runtime.CurrentTick();
+                render_runtime.WriteEntry(kept->ref, u.size);
+                continue;
+            }
+            SCOPE_EXIT {
+                if (kept == nullptr) {
+                    return;
+                }
+                const u8* const src =
+                    inline_data.data() + static_cast<size_t>(u.device_addr & 0x7FFFFFFFULL);
+                if ((u.device_addr & Deferred::Kept) != 0 &&
+                    (kept->bytes.size() < u.size ||
+                     std::memcmp(kept->bytes.data(), src, u.size) != 0)) {
+                    if (static std::atomic<u32> logged{}; logged.fetch_add(1) < 16) {
+                        LOG_ERROR(Render_Vulkan,
+                                  "Back uniform keep verify: stage {} slot {} ({} bytes) changed "
+                                  "since the draw it was kept from",
+                                  u.stage, u.slot, u.size);
+                    }
+                }
+                kept->bytes.assign(src, src + u.size);
+                kept->ref = render_runtime.bound_ref;
+                kept->tick = render_runtime.CurrentTick();
+            };
             if ((u.device_addr >> 63) != 0) {
                 const u8* const src =
                     inline_data.data() + static_cast<size_t>(u.device_addr & 0x7FFFFFFFULL);

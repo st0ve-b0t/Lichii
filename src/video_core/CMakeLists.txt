@@ -13,6 +13,7 @@ if(LIBVA_FOUND)
 endif()
 
 add_library(video_core STATIC
+    buffer_cache/back_draw_costs.h
     buffer_cache/buffer_base.h
     buffer_cache/buffer_cache_base.h
     buffer_cache/command_arena.h

@@ -40,6 +40,7 @@
 #include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/buffer_cache/uniform_stream_reuse.h"
 #include "video_core/buffer_cache/virtual_range_cache.h"
+#include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/dirty_flags.h"
@@ -53,6 +54,7 @@
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_owed_words.h"
+#include "video_core/nx2_profile.h"
 #include "video_core/rasterizer_download_area.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/types.h"
@@ -1560,6 +1562,7 @@ private:
         }
         UniformKeep& keep = uniform_keep;
         const DAddr write_end = device_addr + size;
+        deferred_keep.Written(device_addr, write_end);
         // Clear overlapping kept slots immediately so mid-draw GPU writes (e.g. transform
         // feedback or an earlier stage's SSBO before a later stage's UBO) invalidate before
         // the next BindHostGraphicsUniformBuffer, without overflowing memory_writes.
@@ -1597,6 +1600,10 @@ private:
         u64 verified{};
         u64 mismatches{};
     } uniform_keep;
+    /// As uniform_keep, for the binds unlent draws leave to GPURender (EDEN_NX2_BACK_UNIFORM_KEEP).
+    /// A rebind of a slot does not end it: Holds compares the range.
+    DeferredUniformKeep deferred_keep;
+    const bool track_deferred_keep = BackDrawCosts::BackUniformKeep() || Nx2Profile::Enabled();
 
     struct EmptyUniformReuse {
         void Reset() noexcept {}

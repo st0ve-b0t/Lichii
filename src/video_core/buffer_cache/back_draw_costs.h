@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdlib>
+#include <utility>
+
+#include "common/common_types.h"
+
+namespace VideoCommon {
+
+namespace BackDrawCosts {
+
+[[nodiscard]] inline bool SwitchOn(const char* name) {
+    const char* const value = std::getenv(name);
+    return value != nullptr && value[0] == '1';
+}
+
+/// EDEN_NX2_ZPASS_KEEPS=1: a posted Z-pass report that is no fence does not end what the back's
+/// draws keep from the draw before (Nx2FastDraw::NoteSync). It reaches guest memory with a later
+/// fence, which notes a sync, and guest writes made after reading it reach later work only through
+/// a submission or an acquire, which note one too.
+[[nodiscard]] inline bool ZpassKeeps() {
+    static const bool on = SwitchOn("EDEN_NX2_ZPASS_KEEPS");
+    return on;
+}
+
+/// EDEN_NX2_BACK_UNIFORM_KEEP=1: an unlent draw does not copy a uniform buffer nothing wrote since
+/// the last draw that copied it for the same slot; GPURender binds the bytes it kept.
+[[nodiscard]] inline bool BackUniformKeep() {
+    static const bool on = SwitchOn("EDEN_NX2_BACK_UNIFORM_KEEP");
+    return on;
+}
+
+/// Written and read by the thread that owns the buffer cache (the back).
+struct Counts {
+    u64 draws{};
+    u64 synced_draws{}; ///< draws with a sync noted since the draw before
+    u64 zpass_reports{};
+    u64 uniforms_copied{};
+    u64 uniform_bytes_copied{};
+    u64 uniforms_kept{}; ///< with the switch off: copied, but unchanged
+    u64 uniform_bytes_kept{};
+    u64 window_start{};
+};
+inline Counts g_counts;
+
+} // namespace BackDrawCosts
+
+/// The uniform buffers GPURender holds the bytes of, by stage and slot: what the last unlent draw
+/// that bound the slot copied for it, while nothing wrote its device memory since. The back's.
+class DeferredUniformKeep {
+public:
+    static constexpr size_t NumStages = 5;
+    static constexpr size_t NumSlots = 18;
+
+    void Clear() noexcept {
+        clean = {};
+    }
+
+    void Copied(size_t stage, u32 index, DAddr address, u32 size) noexcept {
+        clean[stage] |= 1U << index;
+        ranges[stage][index] = {address, size};
+    }
+
+    [[nodiscard]] bool Holds(size_t stage, u32 index, DAddr address, u32 size) const noexcept {
+        const auto [kept_address, kept_size] = ranges[stage][index];
+        return ((clean[stage] >> index) & 1) != 0 && kept_address == address && kept_size >= size;
+    }
+
+    void Written(DAddr begin, DAddr end) noexcept {
+        DropIf(begin, end, [](DAddr, u32) { return true; });
+    }
+
+    /// Drops the ranges that overlap [begin, end) and that `drop` returns true for.
+    template <typename Drop>
+    void DropIf(DAddr begin, DAddr end, Drop&& drop) {
+        for (size_t stage = 0; stage < NumStages; ++stage) {
+            for (u32 mask = clean[stage]; mask != 0; mask &= mask - 1) {
+                const u32 index = static_cast<u32>(std::countr_zero(mask));
+                const auto [address, size] = ranges[stage][index];
+                if (begin < address + size && address < end && drop(address, size)) {
+                    clean[stage] &= ~(1U << index);
+                }
+            }
+        }
+    }
+
+private:
+    std::array<u32, NumStages> clean{};
+    std::array<std::array<std::pair<DAddr, u32>, NumSlots>, NumStages> ranges{};
+};
+
+} // namespace VideoCommon
