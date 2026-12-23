@@ -82,6 +82,42 @@ class Symbolize(unittest.TestCase):
         self.assertTrue(inlined[0][1].endswith(":4"), inlined)
         self.assertTrue(inlined[1][1].endswith(":7"), inlined)
 
+    def test_sampler_reports_get_names_only_from_their_own_build(self):
+        try:
+            symbolize.find_symbolizer()
+        except SystemExit:
+            self.skipTest("llvm-symbolizer is not installed")
+        program, symbols = build(self.root / "a")
+        _, other = build(self.root / "b", "-DOTHER", "-Wl,--defsym=other=1")
+        listing = subprocess.run(["nm", symbols / "lichii.debug"], capture_output=True, text=True,
+                                 check=True).stdout
+        start = next(int(line.split()[0], 16) for line in listing.splitlines() if "Outer" in line)
+        report = self.root / "samples.txt"
+        report.write_text(textwrap.dedent(f'''\
+            === thread "GPU": 5 samples (0 without a stack, 0 walks cut short)
+            -- self (where the thread is)
+                 5 100.0% lichii+{start:#x}
+            -- self by instruction (module+offset)
+                 5 lichii+{start:#x} lichii+{start:#x}
+            -- self <- caller
+                 5 100.0% lichii+{start:#x}  <-  libc.so.6+0x10
+
+            modules, with their build ID, PDB GUID or UUID:
+              libc.so.6 abcd
+              lichii {symbolize.binary_id(program)}
+            '''))
+        Path(f"{report}.folded").write_text(
+            f"GPU;libc.so.6+0x10;lichii+{start:#x} 2\nGPU (waiting);lichii+{start:#x} 3\n")
+        with self.assertRaisesRegex(SystemExit, "another build"):
+            symbolize.name_samples(report, symbolize.load(other, None))
+        symbolize.name_samples(report, symbolize.load(symbols, None))
+        named = Path(f"{report}.named").read_text()
+        self.assertIn("100.0% Outer(int*)\n", named)
+        self.assertRegex(named, rf"5 lichii\+{start:#x} Outer\(int\*\) \(.*:\d+\)")
+        self.assertIn("Outer(int*)  <-  libc.so.6+0x10", named)
+        self.assertEqual(Path(f"{report}.named.folded").read_text(),
+                         "GPU (waiting);Outer(int*) 3\nGPU;libc.so.6+0x10;Outer(int*) 2\n")
+
     def test_stack_frames_after_the_first_are_return_addresses(self):
         crash = "Host crash: unhandled exception at a.dll+0x10 on thread 1; stack: a.dll+0x10 lichii.exe+0x20"
         self.assertEqual(list(symbolize.parse_stack(crash)),
