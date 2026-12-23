@@ -13,6 +13,7 @@ if(LIBVA_FOUND)
 endif()
 
 add_library(video_core STATIC
+    buffer_cache/back_draw_costs.h
     buffer_cache/buffer_base.h
     buffer_cache/buffer_cache_base.h
     buffer_cache/command_arena.h
@@ -102,6 +103,7 @@ add_library(video_core STATIC
     host1x/vic.h
     host1x/vic_geometry.cpp
     host1x/vic_geometry.h
+    late_read_counts.h
     macro.cpp
     macro.h
     macro_memo.h

@@ -357,6 +357,9 @@ private:
     /// GPURender, after an unlent draw: logs g_unlent_draw_costs every 10 s with
     /// EDEN_NX2_GPU_PROFILE.
     void ReportUnlentDrawCosts();
+    /// The back, after an unlent draw: logs BackDrawCosts::g_counts every 10 s with
+    /// EDEN_NX2_GPU_PROFILE.
+    void ReportBackDrawCosts();
 
     using DynamicCommands = std::vector<Common::UniqueFunction<void, const vk::CommandBuffer&>>;
     DynamicCommands* dynamic_commands{};

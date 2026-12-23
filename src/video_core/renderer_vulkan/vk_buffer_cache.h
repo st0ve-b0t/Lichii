@@ -492,7 +492,8 @@ public:
                                  std::span<DescriptorUpdateEntry> entries,
                                  bool use_descriptor_buffer,
                                  Tegra::MaxwellDeviceMemoryManager& device_memory,
-                                 std::span<const u8> inline_data = {});
+                                 std::span<const u8> inline_data = {},
+                                 bool graphics = false);
 
     /// GPURender: 8-slot lock-free GPU page -> host pointer cache for deferred handle reads.
     [[nodiscard]] const u8* LookupRenderGpuPageHost(const Tegra::MemoryManager& mem,
@@ -711,6 +712,16 @@ private:
     static constexpr size_t RenderLargeUniformSlots = 16;
     std::array<RenderLargeUniformSlot, RenderLargeUniformSlots> render_large_uniforms{};
     std::vector<u8> render_large_scratch;
+    /// GPURender: the last inline uniform of each graphics stage and slot, for the binds the back
+    /// sends without bytes (DeferredStreamUniform::Kept).
+    struct RenderKeptUniform {
+        StreamUniformRef ref{};
+        u64 tick{};
+        std::vector<u8> bytes;
+    };
+    std::array<std::array<RenderKeptUniform, VideoCommon::DeferredUniformKeep::NumSlots>,
+               VideoCommon::DeferredUniformKeep::NumStages>
+        render_kept_uniforms{};
     struct RenderPageMemo {
         static constexpr size_t Slots = 8;
         const Tegra::MemoryManager* memory{};

@@ -2336,6 +2336,8 @@ void BufferCache<P>::BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta) {
                        keep.draw_deletions == buffer_deletions &&
                        keep.sync_serial == sync_serial && keep.host_serial == host_serial &&
                        keep.gpu_memory == gpu_memory && keep.channel_id == current_channel_id;
+    ++BackDrawCosts::g_counts.draws;
+    BackDrawCosts::g_counts.synced_draws += keep.sync_serial != sync_serial ? 1 : 0;
     keep.draw_deletions = buffer_deletions;
     keep.gpu_memory = gpu_memory;
     keep.channel_id = current_channel_id;
@@ -2343,6 +2345,11 @@ void BufferCache<P>::BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta) {
     keep.host_serial = host_serial;
     if (!known) {
         keep.clean = {};
+        deferred_keep.Clear();
+    } else {
+        for (u32 write = 0; write < delta->num_device_writes; ++write) {
+            deferred_keep.Written(delta->device_begin[write], delta->device_end[write]);
+        }
     }
     if (known) {
         const bool has_writes = delta->num_device_writes != 0;
@@ -3442,6 +3449,35 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                             !memory_tracker.IsRegionGpuModified(device_addr, size) ||
                             !gpu_modified_ranges.Intersects(device_addr, size)) [[likely]] {
                             if constexpr (requires { runtime.AllocRenderInline(size); }) {
+                                // Unnoticed writes reach a native bank (BindHostGraphicsUniformBuffer).
+                                const bool native_bank = shader_size == 0x10000 && native_tiling;
+                                const bool unchanged =
+                                    track_deferred_keep && !native_bank &&
+                                    deferred_keep.Holds(stage, index, device_addr, size);
+                                auto& costs = BackDrawCosts::g_counts;
+                                costs.uniforms_kept += unchanged ? 1 : 0;
+                                costs.uniform_bytes_kept += unchanged ? size : 0;
+                                const bool keeps = unchanged && BackDrawCosts::BackUniformKeep() &&
+                                                   VideoCommon::UniformStreamReuseEnabled();
+                                if (keeps && !ubo_keep_verify) {
+                                    shader_read_pages.Mark(device_addr, size);
+                                    ++shots;
+                                    TouchBufferOnce(stage_touches[index], binding.buffer_id);
+                                    deferred_mask |= 1u << index;
+                                    if constexpr (HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS) {
+                                        channel_state->uniform_buffer_binding_sizes[stage][0] =
+                                            size;
+                                    }
+                                    deferred_uniforms_out->push_back(
+                                        VideoCommon::DeferredStreamUniform{
+                                            .device_addr = VideoCommon::DeferredStreamUniform::Kept,
+                                            .size = size,
+                                            .entry_index = runtime.ReserveDeferredUniformEntry(),
+                                            .stage = static_cast<u8>(stage),
+                                            .slot = static_cast<u8>(index),
+                                        });
+                                    continue;
+                                }
                                 const auto [dst, ring_off] = runtime.AllocRenderInline(size);
                                 if (dst != nullptr) [[likely]] {
                                     const u32 page_off =
@@ -3466,10 +3502,18 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                                             size;
                                     }
                                     const u16 entry_idx = runtime.ReserveDeferredUniformEntry();
+                                    ++costs.uniforms_copied;
+                                    costs.uniform_bytes_copied += size;
+                                    if (track_deferred_keep) {
+                                        deferred_keep.Copied(stage, index, device_addr, size);
+                                    }
                                     deferred_uniforms_out->push_back(
                                         VideoCommon::DeferredStreamUniform{
                                             .device_addr =
-                                                (u64{1} << 63) | static_cast<u64>(ring_off),
+                                                VideoCommon::DeferredStreamUniform::Inline |
+                                                (keeps ? VideoCommon::DeferredStreamUniform::Kept
+                                                       : u64{0}) |
+                                                static_cast<u64>(ring_off),
                                             .size = size,
                                             .entry_index = entry_idx,
                                             .stage = static_cast<u8>(stage),
@@ -5545,6 +5589,31 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
                       device_addr, size);
         }
     }
+    const u32 bound_size = size;
+    if constexpr (requires { buffer.IsRegionUsed(u64{}, u64{}); }) {
+        // Reads of memory a draw binds page by page protect each page alone. The written pages
+        // after these, uploaded before (else they may never be bound), go with them: a guest write
+        // to one later is noticed and uploaded again. Not where an upload would have to stay
+        // behind GPU work that reads the buffer.
+        if (skip_clean && size != 0 && (BackDrawCosts::UploadRuns() || Nx2Profile::Enabled()) &&
+            memory_tracker.IsRegionCpuModified(device_addr + size - 1, 1)) {
+            const u32 pages = UploadRunPages(
+                device_addr, size, buffer.cpu_addr_cached + buffer.SizeBytes(), [&](DAddr page) {
+                    return memory_tracker.IsRegionEverSynchronized(page, DEVICE_PAGESIZE) &&
+                           memory_tracker.IsRegionCpuModified(page, DEVICE_PAGESIZE) &&
+                           !Tegra::Nx2MayBeGpuWritten(page, DEVICE_PAGESIZE) &&
+                           !buffer.IsRegionUsed(page - buffer.cpu_addr_cached, DEVICE_PAGESIZE);
+                });
+            auto& costs = BackDrawCosts::g_counts;
+            ++costs.uploads;
+            costs.upload_runs += pages != 0 ? 1 : 0;
+            costs.upload_run_pages += pages;
+            if (pages != 0 && BackDrawCosts::UploadRuns()) {
+                size = static_cast<u32>(Common::AlignUp(device_addr + size, DEVICE_PAGESIZE) +
+                                        u64{pages} * DEVICE_PAGESIZE - device_addr);
+            }
+        }
+    }
     const auto for_each_upload_range = [&](auto&& func) -> bool {
         if (skip_clean) {
             return memory_tracker.ForEachDirtyUploadRange(device_addr, size, func);
@@ -5605,6 +5674,9 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
                 }
                 uniform_keep.clean[stage] = clean;
             }
+            deferred_keep.DropIf(page_begin, page_end, [this](DAddr begin, u32 kept_size) {
+                return memory_tracker.IsRegionGpuModified(begin, kept_size);
+            });
         }
         if (total_size_bytes == 0) {
             if (skip_clean && memory_tracker.ExternalCpuDirtySerial() == ext_cpu_serial &&
@@ -5614,7 +5686,7 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
             return true;
         }
         if (track_shader_read) {
-            shader_read_pages.Mark(device_addr, size);
+            shader_read_pages.Mark(device_addr, bound_size);
         }
         const std::span<BufferCopy> copies_span(upload_copies.data(), upload_copies.size());
         UploadMemory(buffer, total_size_bytes, largest_copy, copies_span);

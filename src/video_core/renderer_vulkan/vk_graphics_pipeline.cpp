@@ -1815,7 +1815,7 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
             uniform_resolve_tick = scheduler.CurrentTick();
             buffer_cache.runtime.ResolveDeferredUniforms(
                 half.channel_id, half.stream_uniforms, half.entries, uses_descriptor_buffer,
-                buffer_cache.DeviceMemory(), buffer_cache.runtime.RenderInlineSpan());
+                buffer_cache.DeviceMemory(), buffer_cache.runtime.RenderInlineSpan(), true);
         }
     };
     boost::container::small_vector<u32, 64> local_handles;

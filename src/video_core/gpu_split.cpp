@@ -414,6 +414,7 @@ void GpuSplit::MaybeStart(Core::System& system_) {
         last_pool_tic_slot = last_pool_tsc_slot = ~u32{0};
         if (render_unlend) {
             stamps = std::make_unique<std::atomic<u64>[]>(StampSlots);
+            late_reads = Nx2Profile::Enabled() ? std::make_unique<LateReadCounts>() : nullptr;
             for (auto& post : idle_posts) {
                 post.store(0, std::memory_order_relaxed);
             }
@@ -479,6 +480,7 @@ void GpuSplit::Stop() {
         render_follower->Stop();
         render_thread.join();
         render_follower.reset();
+        late_reads.reset();
         hot_stream_written_pages.reset();
         deferred_read_pkt.reset();
         pending_payload_pkt.reset();
@@ -2771,6 +2773,8 @@ void GpuSplit::ReportAcquire() {
     const u64 drain_queued = take(stats.drain_queued);
     const u64 queued_unknown = take(stats.queued_unknown);
     const u64 queued_unknown_met = take(stats.queued_unknown_met);
+    const u64 queued_mirrored = take(stats.queued_mirrored);
+    const u64 queued_mirrored_met = take(stats.queued_mirrored_met);
     const u64 trigger_not_met = take(stats.trigger_not_met);
     const u64 trigger_not_met_twice = take(stats.trigger_not_met_twice);
     const u64 valve_drains = take(stats.valve_drains);
@@ -2855,9 +2859,9 @@ void GpuSplit::ReportAcquire() {
              "Front waits for the back in 10 s by site: {}; acquire methods not met without a "
              "drain: {} ({} still not met after it, which drain again to release the fences); "
              "drains for a queued release of unknown value (a reduction or a counter) to a word memory "
-             "already meets: {} of {}",
+             "already meets: {} of {}; for one to a mirrored word whose fence has yet to run: {} of {}",
              sites.empty() ? "none" : sites, trigger_not_met, trigger_not_met_twice,
-             queued_unknown_met, queued_unknown);
+             queued_unknown_met, queued_unknown, queued_mirrored_met, queued_mirrored);
     const u64 qmd_valued = take(stats.qmd_valued);
     const u64 qmd_waits = take(stats.qmd_waits);
     const u64 qmd_late = take(stats.qmd_late);

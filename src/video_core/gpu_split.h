@@ -24,6 +24,7 @@
 #include "common/spin_recursive_mutex.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_render_follower.h"
+#include "video_core/late_read_counts.h"
 #include "video_core/page_filter.h"
 #include "video_core/query_cache/types.h"
 
@@ -123,6 +124,9 @@ struct AcquireStats {
     std::atomic<u64> drain_queued{};    ///< ...a queued release to it is unknown or doesn't meet it
     std::atomic<u64> queued_unknown{};  ///< Of drain_queued: its value is unknown (a reduction)
     std::atomic<u64> queued_unknown_met{}; ///< ...and the word in memory already meets the acquire
+    /// Of drain_queued: a release to a mirrored word whose fence has yet to run
+    std::atomic<u64> queued_mirrored{};
+    std::atomic<u64> queued_mirrored_met{}; ///< ...and the word already meets the acquire
     std::atomic<u64> trigger_not_met{};    ///< Acquire methods not met without a drain (NotMet)
     std::atomic<u64> trigger_not_met_twice{}; ///< ...still not met after it: fences drain again
     std::atomic<u64> valve_drains{}; ///< Of drained: polls of an unmet acquire, once per 1 ms
@@ -901,6 +905,9 @@ public:
         if (!on_back_thread || !render_unlend) [[unlikely]] {
             return;
         }
+        if (writer != Writer::Gather && LateReads() != nullptr) [[unlikely]] {
+            CountLateWrite(device_addr, size);
+        }
         const u64 seq = render_follower->Pushed();
         const u64 first_page = device_addr >> 12;
         const u64 last_page = (device_addr + (std::max)(size, u64{1}) - 1) >> 12;
@@ -926,6 +933,20 @@ public:
         } else {
             last_stamp_page = ~u64{0};
         }
+    }
+    /// Null without EDEN_NX2_GPU_PROFILE, and for all but one run of packets in LateReadShare.
+    static constexpr u64 LateReadShare = 8;
+    [[nodiscard]] LateReadCounts* LateReads() noexcept {
+        constexpr u64 RunPackets = 4096;
+        return late_reads && (render_follower->Pushed() / RunPackets) % LateReadShare == 0
+                   ? late_reads.get()
+                   : nullptr;
+    }
+    [[nodiscard]] LateReadCounts* LateReadTotals() noexcept {
+        return late_reads.get();
+    }
+    void CountLateWrite(DAddr device_addr, u64 size) {
+        late_reads->Write(device_addr, size, [this] { return render_follower->Played(); });
     }
     /// GPURender reading guest memory for an unlent draw (image uploads): bytes the back wrote
     /// after it posted the draw are counted (texture reads ahead, must be 0; Fritchii c389ff6cb).
@@ -2087,6 +2108,7 @@ private:
     };
     FastDeltaCounts fast_delta;
     bool soft_release_e{};
+    std::unique_ptr<LateReadCounts> late_reads;
     u64 soft_releases{};
     bool payload_e{};
     struct PayloadCounts {

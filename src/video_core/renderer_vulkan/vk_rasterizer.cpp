@@ -2413,6 +2413,12 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
                 const BufferArena::Collect collect{draw.half.commands};
                 pipeline->ConfigureBack(is_indexed, draw.half, UnlendCapture(), active_delta);
             }
+            if (auto* const late_reads = split.LateReads()) {
+                const u64 packet = split.PushedPacket() + 1;
+                buffer_cache.ForEachGraphicsRange(is_indexed, [&](DAddr begin, u32 size) {
+                    late_reads->Read(begin, size, packet);
+                });
+            }
             unlent_vb_engine = maxwell3d;
             draw.half.ensure_vertex_mask = buffer_cache.EnabledVertexBuffersMask();
             if (program_id == 0x0400486024DEC000ULL &&
@@ -2437,10 +2443,53 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         split.NotePools(regs.tex_header.Address(), (u64{regs.tex_header.limit} + 1) * 32,
                         regs.tex_sampler.Address(), (u64{regs.tex_sampler.limit} + 1) * 32);
     });
+    ReportBackDrawCosts();
     if (gpu.HasSyncRequests()) {
         gpu.TickWork();
     }
     return true;
+}
+
+void RasterizerVulkan::ReportBackDrawCosts() {
+    namespace Costs = VideoCommon::BackDrawCosts;
+    Costs::Counts& counts = Costs::g_counts;
+    if ((counts.draws & 1023) != 0 || !VideoCommon::Nx2Profile::Enabled()) {
+        return;
+    }
+    const u64 now = VideoCommon::Nx2Profile::Now();
+    if (counts.window_start != 0 && now - counts.window_start < 10'000'000'000ULL) {
+        return;
+    }
+    if (counts.window_start != 0) {
+        const double seconds = static_cast<double>(now - counts.window_start) / 1e9;
+        const auto rate = [seconds](u64 count) { return static_cast<double>(count) / seconds; };
+        LOG_INFO(Render_Vulkan,
+                 "Back draw costs per second: {:.0f} draws, {:.0f} after a sync, {:.0f} Z-pass "
+                 "reports {} | uniforms: {:.0f} copied ({:.1f} MiB), {:.0f} unchanged ({:.1f} MiB) "
+                 "{} | uploads: {:.0f}, {:.0f} with written pages after them ({:.0f} pages) {}",
+                 rate(counts.draws), rate(counts.synced_draws), rate(counts.zpass_reports),
+                 Costs::ZpassKeeps() ? "not counted as one" : "counted as one",
+                 rate(counts.uniforms_copied), rate(counts.uniform_bytes_copied) / 1048576.0,
+                 rate(counts.uniforms_kept), rate(counts.uniform_bytes_kept) / 1048576.0,
+                 Costs::BackUniformKeep() ? "kept" : "copied again", rate(counts.uploads),
+                 rate(counts.upload_runs), rate(counts.upload_run_pages),
+                 Costs::UploadRuns() ? "taken along" : "left");
+        constexpr u64 share = VideoCommon::GpuSplit::LateReadShare;
+        auto* const late = VideoCommon::GpuSplit::Get().LateReadTotals();
+        LOG_INFO(Render_Vulkan,
+                 "Back buffer cache needs per second: {:.0f} flush checks, {:.0f} on pages the GPU "
+                 "may have written; {:.0f} macro reads, {:.0f} on such pages | {:.0f} stream "
+                 "writes, {:.0f} over a buffer an unplayed draw reads ({:.0f} large ranges lost; "
+                 "from one run of packets in {})",
+                 rate(counts.flush_checks), rate(counts.flush_checks_gpu_written),
+                 rate(counts.macro_reads), rate(counts.macro_reads_gpu_written),
+                 rate(late ? late->writes * share : 0), rate(late ? late->hits * share : 0),
+                 rate(late ? late->ranges_lost * share : 0), share);
+        if (late != nullptr) {
+            late->writes = late->hits = late->ranges_lost = 0;
+        }
+    }
+    counts = {.window_start = now};
 }
 
 void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
@@ -4522,6 +4571,9 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
             split.MarkGuestWrite();
         } else {
             split.NoteStreamWritten(*cpu_addr, size);
+            if (split.LateReads() != nullptr) {
+                split.CountLateWrite(*cpu_addr, size);
+            }
             split.NotePayloadOnBack(where);
             if (where != GpuSplit::PayloadWrite::OnBack) {
                 split.LendRender([&] {
@@ -4558,7 +4610,10 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
             if (GpuSplit::TracksPendingReports()) {
                 query_cache.NotePendingReport(*cpu_addr);
             }
-            VideoCommon::Nx2FastDraw::NoteSync();
+            ++VideoCommon::BackDrawCosts::g_counts.zpass_reports;
+            if (!VideoCommon::BackDrawCosts::ZpassKeeps()) {
+                VideoCommon::Nx2FastDraw::NoteSync();
+            }
             if (PostRenderOp(GpuSplit::PostedOp::QueryReport, [this, gpu_addr, type, flags, payload,
                                                                subreport, posted] {
                     query_cache.CounterReport(gpu_addr, type, flags, payload, subreport, &posted);
@@ -4961,6 +5016,11 @@ bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheT
         // is lent unless GPURender played every packet and no image was registered there.
         auto& split = GpuSplit::Get();
         if (True(which & CacheType::BufferCache)) {
+            if (VideoCommon::Nx2Profile::Enabled()) {
+                auto& counts = VideoCommon::BackDrawCosts::g_counts;
+                ++counts.flush_checks;
+                counts.flush_checks_gpu_written += Tegra::Nx2MayBeGpuWritten(addr, size) ? 1 : 0;
+            }
             bool modified = buffer_cache_runtime.Nx2Slots().Owes(addr, size);
             if (!modified && (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
                               Tegra::Nx2MayBeGpuWritten(addr, size))) {
