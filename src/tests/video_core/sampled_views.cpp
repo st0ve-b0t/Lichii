@@ -129,3 +129,35 @@ TEST_CASE("A sampled image changes while a newer alias has not been copied in",
     cache.images[sampled].aliased_images.clear();
     CHECK_FALSE(cache.Change({{view}}));
 }
+
+TEST_CASE("Views kept from an earlier frame mark their images used, or are resolved again",
+          "[video_core][texture_cache]") {
+    Cache cache;
+    const ImageId image = cache.AddImage();
+    const std::vector<View> sampled{
+        {VideoCommon::NULL_IMAGE_VIEW_ID}, {cache.AddView(image)}, {ImageViewId{}}};
+    std::vector<ImageBase*> touched;
+    const auto keep = [&] {
+        touched.clear();
+        return VideoCommon::KeepSampledViews(sampled, cache.views, cache.images,
+                                             [&](ImageBase& used) { touched.push_back(&used); });
+    };
+    CHECK(keep());
+    CHECK(touched == std::vector<ImageBase*>{&cache.images[image]});
+
+    // The guest wrote it between the frames.
+    cache.images[image].flags |= ImageFlagBits::CpuModified;
+    CHECK_FALSE(keep());
+    CHECK(touched.empty());
+    cache.images[image].flags &= ~ImageFlagBits::CpuModified;
+
+    // Something rendered to an alias of it.
+    const ImageId alias = cache.AddImage();
+    cache.images[image].aliased_images.push_back({.copies = {}, .id = alias});
+    cache.images[image].modification_tick = 1;
+    cache.images[image].newest_alias_tick = 2;
+    CHECK_FALSE(keep());
+    CHECK(touched.empty());
+    cache.images[image].modification_tick = 2;
+    CHECK(keep());
+}

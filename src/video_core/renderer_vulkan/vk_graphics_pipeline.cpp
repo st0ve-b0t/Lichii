@@ -30,6 +30,7 @@
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binaries.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -1956,6 +1957,7 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
     u64 handle_hash{};
     size_t cache_bucket{};
     RenderImageCacheEntry* hit_entry{};
+    ImageMiss miss = can_cache_images ? ImageMiss::Handles : ImageMiss::Uncacheable;
     if (can_cache_images) {
         const size_t handle_count = handles_span.size();
         u64 h = via_header_index ? 0x9E3779B97F4A7C15ULL : 0x517CC1B727220A95ULL;
@@ -1974,14 +1976,23 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
             const void* const sampler_table = texture_cache.GraphicsSamplerTableKey();
             const u64 sampler_changes = texture_cache.GraphicsSamplerTableChanges();
             const void* const gpu_mem = texture_cache.GpuMemoryKey();
+            const bool across_frames = UnlentImagesAcrossFrames();
             for (auto& slot : render_image_cache->buckets[cache_bucket]) {
                 if (!slot.valid || slot.hash != handle_hash ||
                     slot.via_header_index != via_header_index ||
-                    slot.handles.size() != handle_count || slot.frame_tick != frame_tick ||
-                    slot.removal_serial != removal_serial || slot.scale_epoch != scale_epoch ||
+                    slot.handles.size() != handle_count) {
+                    continue;
+                }
+                const bool earlier_frame = slot.frame_tick != frame_tick;
+                if (earlier_frame && !across_frames) {
+                    miss = ImageMiss::Frame;
+                    continue;
+                }
+                if (slot.removal_serial != removal_serial || slot.scale_epoch != scale_epoch ||
                     slot.image_table != image_table || slot.image_changes != image_changes ||
                     slot.sampler_table != sampler_table ||
                     slot.sampler_changes != sampler_changes || slot.gpu_memory != gpu_mem) {
+                    miss = ImageMiss::Tables;
                     continue;
                 }
                 if (handle_count != 0 &&
@@ -1990,11 +2001,23 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                 }
                 if (!texture_cache.GraphicsImagesMatch(slot.image_snapshot) ||
                     !texture_cache.GraphicsSamplersMatch(slot.sampler_snapshot)) {
+                    miss = ImageMiss::Headers;
                     continue;
                 }
                 const u64 sampling_serial = texture_cache.SamplingChangeSerial();
-                if (slot.sampling_serial != sampling_serial) {
+                if (earlier_frame) {
+                    // The views' slots are the ones resolved then (removal_serial). Their images
+                    // are checked whatever the serial says, and marked used in this frame.
+                    if (!texture_cache.KeepSampledViews(slot.views)) {
+                        miss = ImageMiss::Upload;
+                        continue;
+                    }
+                    slot.frame_tick = frame_tick;
+                    slot.sampling_serial = sampling_serial;
+                    ++g_unlent_draw_costs.image_hits_across_frames;
+                } else if (slot.sampling_serial != sampling_serial) {
                     if (texture_cache.SampledViewsChange(slot.views)) {
+                        miss = ImageMiss::Upload;
                         continue;
                     }
                     slot.sampling_serial = sampling_serial;
@@ -2005,6 +2028,12 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                 break;
             }
         }
+    }
+
+    if (hit_entry != nullptr) {
+        ++g_unlent_draw_costs.image_hits;
+    } else if (num_image_elements != 0) {
+        ++g_unlent_draw_costs.image_misses[static_cast<size_t>(miss)];
     }
 
     RescalingPushConstant rescaling;

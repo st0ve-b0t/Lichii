@@ -38,4 +38,21 @@ template <typename Views, typename ImageViews, typename Images>
     });
 }
 
+/// Whether views resolved in an earlier frame can be sampled as they are. If so, `touch` runs on
+/// every image a new resolve would have prepared, which marks it used in this frame. The caller
+/// checked that no view was removed since.
+template <typename Views, typename ImageViews, typename Images, typename Touch>
+[[nodiscard]] bool KeepSampledViews(const Views& views, const ImageViews& image_views,
+                                    Images& images, Touch&& touch) {
+    if (SampledViewsChange(views, image_views, images)) {
+        return false;
+    }
+    for (const auto& view : views) {
+        if (PreparesImage(image_views, view.id)) {
+            touch(images[image_views[view.id].image_id]);
+        }
+    }
+    return true;
+}
+
 } // namespace VideoCommon
