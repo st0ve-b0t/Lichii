@@ -150,10 +150,16 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_waits{};
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_before_ns{};
     std::array<std::atomic<u64>, static_cast<size_t>(DrainSite::Count)> site_queued_after_ns{};
+    std::atomic<u64> early_passes{}; ///< Acquires NoteEarlyPass told of
+    std::atomic<u64> early_waits{};  ///< Acquires that waited for one of those to land
 };
 inline AcquireStats g_acquire_stats;
 /// Whether g_acquire_stats counts, as of the split's last start.
 inline bool g_acquire_counting{};
+/// An equal or mask acquire met by the last release sent to its word passes before the fence that
+/// writes it ran. Until it did, memory holds an older value: no other acquire of the word may pass
+/// on that (GpuSplit::EarlyPassPending). Set as the split starts, unless EDEN_NX2_ACQUIRE_FENCED=0.
+inline bool g_acquire_fenced{};
 /// EDEN_NX2_ACQUIRE_VERIFY=1: acquires decided without a drain drain anyway and compare.
 inline bool g_acquire_verify{};
 
@@ -1444,6 +1450,12 @@ public:
     void NoteUnnotedReleases() {
         unnoted_releases_landed = EntryTag(last_entry_start) + 1;
     }
+    /// An equal or mask acquire just passed on the fenced release last sent to the word at
+    /// `device_address`, which has not landed.
+    void NoteEarlyPass(u64 device_address);
+    /// Whether the word at `device_address` may still hold what it did before a release that
+    /// NoteEarlyPass told of.
+    [[nodiscard]] bool EarlyPassPending(u64 device_address);
     /// Whether every release NoteUnnotedReleases told of landed.
     [[nodiscard]] bool UnnotedReleasesLanded() const {
         return fenced_landed.load(std::memory_order_acquire) >= unnoted_releases_landed;
@@ -1792,6 +1804,9 @@ private:
     size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
     Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
     size_t mirror_semaphore_writes_limit = 4096;
+    /// By word address, the entry whose fenced writes must have landed (SemaphoreWrite::entry)
+    /// before memory holds what an acquire passed on (NoteEarlyPass).
+    Common::unordered_map<u64, u64> early_passes;
     static constexpr size_t NumTrackedSyncpoints = 192;
     std::array<SemaphoreWrite, NumTrackedSyncpoints> syncpoint_writes{};
     /// After the last entry that may write guest memory anywhere, the caches included

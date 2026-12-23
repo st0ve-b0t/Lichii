@@ -207,6 +207,7 @@ void GpuSplit::MaybeStart(Core::System& system_) {
     g_acquire_counting = g_acquire_verify || Nx2Profile::Enabled() ||
                          std::getenv("EDEN_NX2_ACQUIRE_STATS") != nullptr ||
                          std::getenv("EDEN_NX2_GUEST_THREAD_STATS") != nullptr;
+    g_acquire_fenced = RenderSwitch("EDEN_NX2_ACQUIRE_FENCED");
     ring = std::make_unique<u64[]>(RingWords);
     ++starts; // Before the back starts: its holds name entries with it (EntryTag)
     // EDEN_NX2_RENDER_FOLLOWER: record warm direct draws on GPURender. Off by default; the
@@ -521,6 +522,7 @@ void GpuSplit::Stop() {
     semaphore_writes.reserve(1024);
     semaphore_writes_limit = 1024;
     mirror_semaphore_writes.clear();
+    early_passes.clear();
     mirror_semaphore_writes_limit = 1024;
     syncpoint_writes.fill({});
     last_any_write = 0;
@@ -794,6 +796,45 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedMirrorSemaphoreWri
     }
     return QueuedSemaphoreWrite{it->second.payload, it->second.known, it->second.at_least,
                                 it->second.fenced, it->second.position};
+}
+
+void GpuSplit::NoteEarlyPass(u64 device_address) {
+    const u64 word = device_address & ~u64{3};
+    std::optional<u64> entry;
+    for (const auto* const writes : {&semaphore_writes, &mirror_semaphore_writes}) {
+        const auto it = writes->find(word);
+        if (it != writes->end() && it->second.fenced && !InMemory(it->second)) {
+            entry = std::max(entry.value_or(0), it->second.entry);
+        }
+    }
+    if (!entry) {
+        return; // It landed meanwhile.
+    }
+    if (early_passes.size() >= 4096) {
+        const u64 landed = fenced_landed.load(std::memory_order_acquire);
+        boost::unordered::erase_if(early_passes,
+                                   [landed](const auto& pass) { return landed > pass.second; });
+    }
+    auto [it, inserted] = early_passes.try_emplace(word, *entry);
+    if (!inserted) {
+        it->second = std::max(it->second, *entry);
+    }
+    Count(g_acquire_stats.early_passes);
+}
+
+bool GpuSplit::EarlyPassPending(u64 device_address) {
+    if (early_passes.empty()) {
+        return false;
+    }
+    const auto it = early_passes.find(device_address & ~u64{3});
+    if (it == early_passes.end()) {
+        return false;
+    }
+    if (fenced_landed.load(std::memory_order_acquire) > it->second) {
+        early_passes.erase(it);
+        return false;
+    }
+    return true;
 }
 
 void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
@@ -2579,6 +2620,8 @@ void GpuSplit::ReportAcquire() {
     const u64 trigger_not_met = take(stats.trigger_not_met);
     const u64 trigger_not_met_twice = take(stats.trigger_not_met_twice);
     const u64 valve_drains = take(stats.valve_drains);
+    const u64 passed_early = take(stats.early_passes);
+    const u64 waited_early = take(stats.early_waits);
     const u64 polls = take(stats.polls);
     const u64 acquire_polls = take(stats.acquire_polls);
     const u64 list_polls = take(stats.list_polls);
@@ -2594,8 +2637,9 @@ void GpuSplit::ReportAcquire() {
     const u64 back_sleeps = take(stats.back_sleeps);
     const double spin_ms = static_cast<double>(take(stats.back_spin_ns)) / 1e6;
     LOG_INFO(HW_GPU,
-             "Acquires: {} passed without a drain ({} by a queued release), {} resumed by a "
-             "latch, {} drained ({} by the 1 ms valve; {} equal or mask (of them on a word queued "
+             "Acquires: {} passed without a drain ({} by a queued release; {} equal or mask before "
+             "its fence ran, {} waited for one of those to land), {} resumed by a latch, {} "
+             "drained ({} by the 1 ms valve; {} equal or mask (of them on a word queued "
              "work may still change: {} read elsewhere, {} released an unknown value, {} with "
              "other writes queued, {} with unnoted releases, {} released by a fence yet to "
              "run), {} by the settings, {} unmapped or GPU-written word, {} queued release "
@@ -2603,10 +2647,10 @@ void GpuSplit::ReportAcquire() {
              "without a drain in 10 s; polls: {} of acquires, {} of GPU-written list copies; "
              "back: {} waits for work, {} slept, {:.1f} ms spinning; {} early publishes, {} idle "
              "hooks asked by polls",
-             passed, by_queued, latched, drained, valve_drains, drain_operation, unsettled[0],
-             unsettled[1], unsettled[2], unsettled[3], unsettled[4], drain_settings, drain_word,
-             drain_queued, polls, acquire_polls, list_polls, back_waits, back_sleeps, spin_ms,
-             early_publishes, settles);
+             passed, by_queued, passed_early, waited_early, latched, drained, valve_drains,
+             drain_operation, unsettled[0], unsettled[1], unsettled[2], unsettled[3], unsettled[4],
+             drain_settings, drain_word, drain_queued, polls, acquire_polls, list_polls, back_waits,
+             back_sleeps, spin_ms, early_publishes, settles);
     LOG_INFO(HW_GPU,
              "GPU thread waits for suspended channels in 10 s: {} in hardware, {} in the OS, {} "
              "ended by a wake, {} by a store to a semaphore word; channels that moved without "
