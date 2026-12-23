@@ -25,6 +25,7 @@
 #include "common/dkb_cpu_trace.h"
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
+#include "video_core/gpu_pass_table.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
@@ -33,6 +34,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
+#include "video_core/texture_cache/formatter.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -181,6 +183,18 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
                     .pipelineStatistics = 0,
                 });
                 trace_site_items.resize(TraceMaxSites + 1);
+            }
+            if (VideoCommon::GpuPassTable::Enabled()) {
+                pass_table_pool = device.GetLogical().CreateQueryPool({
+                    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                    .queryCount = PassTableMaxStamps,
+                    .pipelineStatistics = 0,
+                });
+                pass_table_stamps.reserve(PassTableMaxStamps);
+                LOG_INFO(Render_Vulkan, "GPU pass table on: samples about 4 frames a second");
             }
         } catch (const vk::Exception& error) {
             LOG_WARNING(Render_Vulkan, "DKB gpu_timestamp unavailable: {}", error.what());
@@ -376,7 +390,7 @@ void Scheduler::WaitWorker() {
 
 Scheduler::FrameMark Scheduler::NextFrameMark() {
     JoinRecorders();
-    if (Common::DkbFrameTrace::Enabled()) {
+    if (Common::DkbFrameTrace::Enabled() || VideoCommon::GpuPassTable::Enabled()) {
         return FrameMark::Both;
     }
     u32 marks = gpu_busy_marks.load(std::memory_order_relaxed);
@@ -512,7 +526,8 @@ void Scheduler::FlushUploads(std::source_location location) {
 }
 
 void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
-                                    const VkClearValue* clear_values, u32 clear_value_count) {
+                                    const VkClearValue* clear_values, u32 clear_value_count,
+                                    u32 color_clear_mask, bool depth_stencil_clear) {
     if (VideoCommon::Nx2Profile::Enabled()) {
         g_profile_renderpasses.fetch_add(1, std::memory_order_relaxed);
     }
@@ -544,6 +559,30 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
         values[i] = clear_values[i];
     }
     const bool after_compute = std::exchange(compute_writes_pending, false);
+    if (pass_table_pool) {
+        const RenderPassKey& base = framebuffer->RenderPassKeyBase();
+        Record([this, key = VideoCommon::GpuPassTable::Key{
+                          .kind = VideoCommon::GpuPassTable::Kind::RenderPass,
+                          .width = render_area.width,
+                          .height = render_area.height,
+                          .color_formats = base.color_formats,
+                          .depth_format = base.depth_format,
+                          .samples = static_cast<u32>(base.samples),
+                          .color_clear_mask = color_clear_mask,
+                          .color_discard_mask =
+                              framebuffer->DiscardsMsaaColor() ? color_clear_mask : 0U,
+                          .depth_clear = depth_stencil_clear,
+                          .depth_discard =
+                              depth_stencil_clear && framebuffer->DiscardsMsaaDepthStencil(),
+                      }](vk::CommandBuffer cmdbuf) {
+            if (!trace_gpu_recording) {
+                return;
+            }
+            PassTableStamp(cmdbuf, {});
+            pass_table_pass = key;
+            pass_table_draws = 0;
+        });
+    }
     Record([renderpass, framebuffer_handle, render_area, values, clear_value_count,
             after_compute](vk::CommandBuffer cmdbuf) {
         const VkRenderPassBeginInfo renderpass_bi{
@@ -605,7 +644,8 @@ void Scheduler::RealizeDeferredClear() {
     const VkRenderPass renderpass = dc.framebuffer->RenderPassVariant(
         dc.color_clear_mask, dc.depth_stencil, color_discard_mask, depth_stencil_discard);
     EndRenderPass();
-    BeginRenderPassImpl(dc.framebuffer, renderpass, clear_values.data(), count);
+    BeginRenderPassImpl(dc.framebuffer, renderpass, clear_values.data(), count,
+                        dc.color_clear_mask, dc.depth_stencil);
 }
 
 bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
@@ -997,6 +1037,129 @@ void Scheduler::ReportPassTimes(const std::vector<u64>& submission_begin,
     }
 }
 
+void Scheduler::PassTableStamp(vk::CommandBuffer cmdbuf,
+                               const VideoCommon::GpuPassTable::Key& key) {
+    const u32 query = static_cast<u32>(pass_table_stamps.size());
+    if (query == PassTableMaxStamps) {
+        return;
+    }
+    pass_table_stamps.push_back({
+        .key = key,
+        .submission = trace_gpu_count,
+        .draws = std::exchange(pass_table_draws, 0),
+    });
+    cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *pass_table_pool, query);
+}
+
+void Scheduler::ReportPassTable(const std::vector<u64>& submission_begin,
+                                const std::vector<u64>& submission_end) {
+    namespace PassTable = VideoCommon::GpuPassTable;
+    if (!pass_table_pool || submission_begin.empty()) {
+        return;
+    }
+    struct Result {
+        u64 timestamp;
+        u64 available;
+    };
+    std::vector<Result> results(pass_table_stamps.size());
+    if (!results.empty() &&
+        device.GetLogical().GetQueryResults(
+            *pass_table_pool, 0, static_cast<u32>(results.size()), results.size() * sizeof(Result),
+            results.data(), sizeof(Result),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS) {
+        return;
+    }
+    const auto ticks = [this, first = submission_begin.front()](u64 timestamp) {
+        return Common::DkbFrameTrace::TimestampDelta(first, timestamp, trace_timestamp_bits);
+    };
+    std::vector<PassTable::Stamp> stamps;
+    stamps.reserve(results.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i].available != 0) {
+            stamps.push_back(pass_table_stamps[i]);
+            stamps.back().ticks = ticks(results[i].timestamp);
+        }
+    }
+    std::vector<std::pair<u64, u64>> submissions;
+    submissions.reserve(submission_begin.size());
+    for (size_t i = 0; i < submission_begin.size(); ++i) {
+        submissions.emplace_back(ticks(submission_begin[i]), ticks(submission_end[i]));
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (pass_table.Frames() == 0) {
+        pass_table_start = now;
+    }
+    pass_table.AddFrame(stamps, submissions, trace_timestamp_period / 1e6);
+    pass_table_full_frames += pass_table_stamps.size() == PassTableMaxStamps ? 1 : 0;
+    if (now - pass_table_start < std::chrono::seconds{10}) {
+        return;
+    }
+
+    const double frames = pass_table.Frames();
+    const double total_ms = pass_table.TotalMs();
+    const auto rows = pass_table.Sorted();
+    u64 passes{};
+    u64 dispatches{};
+    double pass_ms{};
+    double dispatch_ms{};
+    for (const auto& [key, row] : rows) {
+        if (key.kind == PassTable::Kind::RenderPass) {
+            passes += row.count;
+            pass_ms += row.ms;
+        } else if (key.kind == PassTable::Kind::Dispatch) {
+            dispatches += row.count;
+            dispatch_ms += row.ms;
+        }
+    }
+    LOG_INFO(Render_Vulkan,
+             "GPU pass table: {} frames, {:.3f} ms/frame: {:.1f} render passes {:.3f} ms, {:.1f} "
+             "dispatches {:.3f} ms, the rest {:.3f} ms; {} rows, {} frames out of timestamps",
+             pass_table.Frames(), total_ms / frames, static_cast<double>(passes) / frames,
+             pass_ms / frames, static_cast<double>(dispatches) / frames, dispatch_ms / frames,
+             (total_ms - pass_ms - dispatch_ms) / frames, rows.size(), pass_table_full_frames);
+    // L/C: loaded or cleared, S/D: stored or discarded.
+    const auto attachment = [](VideoCore::Surface::PixelFormat format, bool clear, bool discard) {
+        return fmt::format(" {}:{}{}", format, clear ? 'C' : 'L', discard ? 'D' : 'S');
+    };
+    for (size_t i = 0; i < rows.size() && i < 40; ++i) {
+        const auto& [key, row] = rows[i];
+        std::string what;
+        switch (key.kind) {
+        case PassTable::Kind::Between:
+            what = "between: copies, barriers and host passes";
+            break;
+        case PassTable::Kind::SubmissionEnd:
+            what = "after the last pass or dispatch of a submission";
+            break;
+        case PassTable::Kind::Dispatch:
+            what = key.width == 0
+                       ? fmt::format("dispatch {:016x} indirect", key.shader)
+                       : fmt::format("dispatch {:016x} {}x{}x{}", key.shader, key.width,
+                                     key.height, key.depth);
+            break;
+        case PassTable::Kind::RenderPass:
+            what = fmt::format("pass {}x{} x{}", key.width, key.height, key.samples);
+            for (u32 slot = 0; slot < key.color_formats.size(); ++slot) {
+                if (key.color_formats[slot] != VideoCore::Surface::PixelFormat::Invalid) {
+                    what += attachment(key.color_formats[slot],
+                                       ((key.color_clear_mask >> slot) & 1) != 0,
+                                       ((key.color_discard_mask >> slot) & 1) != 0);
+                }
+            }
+            if (key.depth_format != VideoCore::Surface::PixelFormat::Invalid) {
+                what += attachment(key.depth_format, key.depth_clear, key.depth_discard);
+            }
+            break;
+        }
+        LOG_INFO(Render_Vulkan, "GPU pass table {:7.3f} ms {:4.1f}% {:6.1f}x {:7.1f} draws | {}",
+                 row.ms / frames, total_ms > 0.0 ? row.ms * 100.0 / total_ms : 0.0,
+                 static_cast<double>(row.count) / frames, static_cast<double>(row.draws) / frames,
+                 what);
+    }
+    pass_table.Clear();
+    pass_table_full_frames = 0;
+}
+
 void Scheduler::ReportWorkTimes() {
     const u32 count = trace_work_count;
     trace_work_count = 0;
@@ -1288,6 +1451,7 @@ void Scheduler::TraceGpuSubmission() {
             }
             ReportSiteTimes(submission_begin, submission_end);
             ReportPassTimes(submission_begin, submission_end);
+            ReportPassTable(submission_begin, submission_end);
         }
         trace_site_count = 0;
         trace_pass_count = 0;
@@ -1295,7 +1459,8 @@ void Scheduler::TraceGpuSubmission() {
         trace_gpu_count = 0;
         trace_gpu_skipped = 0;
         trace_gpu_pending = false;
-        trace_gpu_rate.next = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+        trace_gpu_rate.next = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds{pass_table_pool ? 250 : 1000};
     }
     if (!trace_gpu_sampling || trace_gpu_count == TraceMaxSubmissions) {
         return;
@@ -1314,6 +1479,14 @@ void Scheduler::TraceGpuSubmission() {
         trace_cmdbuf.ResetQueryPool(*trace_pass_pool, 0, TraceMaxPasses);
         trace_pass_count = 0;
         trace_pass = {};
+    }
+    if (pass_table_pool) {
+        if (trace_gpu_count == 0) {
+            trace_cmdbuf.ResetQueryPool(*pass_table_pool, 0, PassTableMaxStamps);
+            pass_table_stamps.clear();
+        }
+        pass_table_pass.reset();
+        pass_table_draws = 0;
     }
     trace_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *trace_query_pool,
                                 trace_gpu_count * 2);
@@ -1515,6 +1688,10 @@ void Scheduler::EndRenderPass()
             }
             TracePassEnd(cmdbuf, render_area);
             cmdbuf.EndRenderPass();
+            if (trace_gpu_recording && pass_table_pass) {
+                PassTableStamp(cmdbuf, *pass_table_pass);
+                pass_table_pass.reset();
+            }
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
                                    0, nullptr, nullptr, vk::Span(barriers.data(), num_images));

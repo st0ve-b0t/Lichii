@@ -27,6 +27,7 @@
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
+#include "video_core/gpu_pass_table.h"
 #include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
@@ -130,6 +131,18 @@ public:
     template <typename Func>
     void TraceGpuWork(vk::CommandBuffer cmdbuf, u64 hash, u64 fragment_hash,
                       std::array<u32, 3> size, Func&& work) {
+        if (trace_gpu_recording && pass_table_pool) {
+            PassTableWork(cmdbuf, hash, size, [&] {
+                TraceEachGpuWork(cmdbuf, hash, fragment_hash, size, work);
+            });
+            return;
+        }
+        TraceEachGpuWork(cmdbuf, hash, fragment_hash, size, work);
+    }
+
+    template <typename Func>
+    void TraceEachGpuWork(vk::CommandBuffer cmdbuf, u64 hash, u64 fragment_hash,
+                          std::array<u32, 3> size, Func&& work) {
         if (!trace_gpu_recording || !trace_work_pool || trace_work_count == TraceMaxWork) {
             work();
             return;
@@ -755,8 +768,10 @@ private:
     /// Whether a draw to `framebuffer` continues the active render pass instead of beginning one.
     [[nodiscard]] bool ContinuesActivePass(const Framebuffer* framebuffer) const;
 
+    /// `color_clear_mask` and `depth_stencil_clear` only describe `renderpass` to the pass table.
     void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
-                             const VkClearValue* clear_values, u32 clear_value_count);
+                             const VkClearValue* clear_values, u32 clear_value_count,
+                             u32 color_clear_mask = 0, bool depth_stencil_clear = false);
 
     /// If a deferred clear is pending.
     void RealizeDeferredClear();
@@ -787,6 +802,28 @@ private:
     /// MoltenVK samples timestamps only at Metal encoder boundaries, so this is the finest split
     /// it gives.
     void ReportPassTimes(const std::vector<u64>& submission_begin,
+                         const std::vector<u64>& submission_end);
+
+    /// EDEN_NX2_GPU_PASS_TABLE, worker thread: counts a draw of the open render pass, or stamps a
+    /// dispatch before (what ran since the last stamp) and after.
+    template <typename Func>
+    void PassTableWork(vk::CommandBuffer cmdbuf, u64 hash, std::array<u32, 3> size, Func&& work) {
+        if (pass_table_pass) {
+            ++pass_table_draws;
+            work();
+            return;
+        }
+        PassTableStamp(cmdbuf, {});
+        work();
+        PassTableStamp(cmdbuf, {.kind = VideoCommon::GpuPassTable::Kind::Dispatch,
+                                .width = size[0],
+                                .height = size[1],
+                                .depth = size[2],
+                                .shader = hash});
+    }
+    void PassTableStamp(vk::CommandBuffer cmdbuf, const VideoCommon::GpuPassTable::Key& key);
+    /// Adds the sampled frame to the table and logs the table every 10 s.
+    void ReportPassTable(const std::vector<u64>& submission_begin,
                          const std::vector<u64>& submission_end);
 
     u64 SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore);
@@ -879,6 +916,15 @@ private:
     std::vector<PassTrace> trace_pass_tails;
     PassTrace trace_pass;
     u32 trace_pass_count{};
+    static constexpr u32 PassTableMaxStamps = 8192;
+    vk::QueryPool pass_table_pool;
+    std::vector<VideoCommon::GpuPassTable::Stamp> pass_table_stamps;
+    /// The render pass open in a sampled submission.
+    std::optional<VideoCommon::GpuPassTable::Key> pass_table_pass;
+    u32 pass_table_draws{};
+    u32 pass_table_full_frames{};
+    VideoCommon::GpuPassTable::Table pass_table;
+    std::chrono::steady_clock::time_point pass_table_start{};
     Common::DkbFrameTrace::RateLimit trace_gpu_rate;
     u64 trace_gpu_tick{};
     u64 trace_frame_end{};

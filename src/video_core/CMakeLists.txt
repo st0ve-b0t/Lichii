@@ -111,6 +111,7 @@ add_library(video_core STATIC
     front_qmd.h
     gpu.cpp
     gpu.h
+    gpu_pass_table.h
     gpu_timestamp.h
     gpu_split.cpp
     gpu_split.h
