@@ -834,7 +834,12 @@ void GpuSplit::NoteChannelWord(const void* channel, u64 word, u64 entry) {
 
 void GpuSplit::NoteChannelRelease(const void* channel, u64 device_address) {
     const u64 word = device_address & ~u64{3};
-    if (const auto entry = UnlandedEntry(word)) {
+    const auto write = semaphore_writes.find(word);
+    if (write == semaphore_writes.end() || !write->second.known) {
+        // It lands as the back runs it, and an older fenced write may still land over it: waiting
+        // for that one could miss it for good.
+        early_passes.erase({channel, word});
+    } else if (const auto entry = UnlandedEntry(word)) {
         NoteChannelWord(channel, word, *entry);
     }
 }
@@ -883,11 +888,14 @@ std::optional<u64> GpuSplit::AwaitsLanding(const void* channel, u64 device_addre
     const u64 landed = fenced_landed.load(std::memory_order_acquire);
     std::optional<u64> own;
     if (const auto it = early_passes.find({channel, word}); it != early_passes.end()) {
-        if (landed <= it->second) {
-            own = it->second;
-        } else {
+        const auto last = semaphore_writes.find(word);
+        if (landed > it->second) {
             early_passes.erase(it);
+        } else if (last == semaphore_writes.end() || last->second.known) {
+            own = it->second;
         }
+        // Else a newer write may be there before the channel's own lands over it: waiting for that
+        // one could miss the newer for good.
     }
     if (landed > passed_entry) {
         return own;
