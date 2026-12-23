@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "common/common_types.h"
+// X11 (through vulkan.h) defines Success, which NvResult (included by surface.h) uses as a name.
+#undef Success
 #include "video_core/surface.h"
 
 // EDEN_NX2_GPU_PASS_TABLE=1: the host GPU time of a frame by render pass and dispatch, averaged
