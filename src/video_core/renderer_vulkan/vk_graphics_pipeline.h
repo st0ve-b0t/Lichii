@@ -763,6 +763,7 @@ private:
         u64 frame_tick{};
         u64 removal_serial{};
         u64 scale_epoch{};
+        bool rescaling_targets{}; ///< TextureCache::IsRescaling as the rescaling words were made
         u64 sampling_serial{};
         const void* image_table{};
         u64 image_changes{};

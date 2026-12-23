@@ -1988,6 +1988,11 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                     miss = ImageMiss::Frame;
                     continue;
                 }
+                // The rescaling words follow the render targets, which ScaleEpoch doesn't cover.
+                if (across_frames && slot.rescaling_targets != texture_cache.IsRescaling()) {
+                    miss = ImageMiss::Tables;
+                    continue;
+                }
                 if (slot.removal_serial != removal_serial || slot.scale_epoch != scale_epoch ||
                     slot.image_table != image_table || slot.image_changes != image_changes ||
                     slot.sampler_table != sampler_table ||
@@ -2218,6 +2223,7 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                     target->frame_tick = texture_cache.FrameTick();
                     target->removal_serial = bound_view_serial;
                     target->scale_epoch = texture_cache.ScaleEpoch();
+                    target->rescaling_targets = texture_cache.IsRescaling();
                     target->sampling_serial = texture_cache.SamplingChangeSerial();
                     target->image_table = texture_cache.GraphicsImageTableKey();
                     target->image_changes = texture_cache.GraphicsImageTableChanges();
