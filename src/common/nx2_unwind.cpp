@@ -709,6 +709,16 @@ int AddModule(dl_phdr_info* info, size_t, void* context) {
     module.path = info->dlpi_name != nullptr ? info->dlpi_name : "";
     module.bias = info->dlpi_addr;
     module.begin = ~uint64_t{0};
+    // Headers can name ranges the loader didn't map (tools that rewrite a library leave some).
+    const auto is_loaded = [&](uint64_t begin, uint64_t end) {
+        return std::any_of(info->dlpi_phdr, info->dlpi_phdr + info->dlpi_phnum,
+                           [&](const ElfW(Phdr)& load) {
+                               const uint64_t start = info->dlpi_addr + load.p_vaddr;
+                               return load.p_type == PT_LOAD && (load.p_flags & PF_R) != 0 &&
+                                      begin >= start && begin <= end &&
+                                      end <= start + load.p_filesz;
+                           });
+    };
     for (size_t i = 0; i < info->dlpi_phnum; ++i) {
         const ElfW(Phdr)& header = info->dlpi_phdr[i];
         const uint64_t begin = info->dlpi_addr + header.p_vaddr;
@@ -719,10 +729,10 @@ int AddModule(dl_phdr_info* info, size_t, void* context) {
             if ((header.p_flags & PF_X) != 0) {
                 module.text.emplace_back(begin, end);
             }
-        } else if (header.p_type == PT_GNU_EH_FRAME) {
+        } else if (header.p_type == PT_GNU_EH_FRAME && is_loaded(begin, end)) {
             module.eh_frame_hdr = reinterpret_cast<const unsigned char*>(begin);
             module.eh_frame_hdr_size = header.p_memsz;
-        } else if (header.p_type == PT_NOTE) {
+        } else if (header.p_type == PT_NOTE && is_loaded(begin, end)) {
             const auto align = [&](uint64_t size) {
                 const uint64_t to = header.p_align == 8 ? 8 : 4;
                 return (size + to - 1) & ~(to - 1);
