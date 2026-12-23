@@ -2808,7 +2808,7 @@ void GpuSplit::ReportAcquire() {
         if (order_open) {
             CountOrderTime();
         }
-        const auto ordered = [&stats, &take](OrderedWrite write) {
+        const auto ordered = [&take](OrderedWrite write) {
             return static_cast<double>(take(stats.ordered[static_cast<size_t>(write)])) / 10.0;
         };
         LOG_INFO(HW_GPU,
