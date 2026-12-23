@@ -2026,7 +2026,8 @@ private:
     /// The entries with fence operations that have yet to run, oldest first. The back takes
     /// holds; any thread releases them (the fencing thread, a fence manager dropping its
     /// operations). The front only reads fenced_landed.
-    std::mutex fenced_mutex;
+    /// Held for nanoseconds by the back and GPURender for every report: it spins before it sleeps.
+    Common::SpinRecursiveMutex fenced_mutex;
     std::deque<HeldEntry> fenced_entries;
     u64 fenced_sealed{}; ///< EntryTag of the position the back last published as consumed
     /// The first held entry with a tag of at least `tag`, with fenced_mutex held.
