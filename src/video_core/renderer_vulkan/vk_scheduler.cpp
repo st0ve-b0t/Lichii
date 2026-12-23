@@ -46,6 +46,8 @@
 
 namespace Vulkan {
 
+static_assert(VideoCommon::GpuPassTable::NoFormat == VideoCore::Surface::PixelFormat::Invalid);
+
 namespace {
 std::atomic<u64> g_profile_submits{};
 std::atomic<u64> g_profile_renderpasses{};

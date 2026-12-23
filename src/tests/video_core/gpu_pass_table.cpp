@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "video_core/gpu_pass_table.h"
+#include "video_core/surface.h"
 
 namespace {
 using namespace VideoCommon::GpuPassTable;
