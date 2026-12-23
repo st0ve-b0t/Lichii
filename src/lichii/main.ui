@@ -441,9 +441,6 @@
    </property>
   </action>
   <action name="action_Report_Bug">
-   <property name="enabled">
-    <bool>false</bool>
-   </property>
    <property name="text">
     <string>&amp;Report a Bug...</string>
    </property>

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
@@ -45,7 +45,6 @@ struct Stack {
 struct Module {
     std::string name; ///< file name without its directory
     std::string path; ///< what to open for its symbols; empty for the vdso
-    std::string build_id;
     uint64_t bias = 0; ///< address - bias = the address in the ELF file
     uint64_t begin = 0;
     uint64_t end = 0;

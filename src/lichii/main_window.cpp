@@ -45,7 +45,7 @@
 #include "install_dialog.h"
 
 #include "bootmanager.h"
-#include "lichii/bug_report_dialog.h"
+#include "lichii/bug_reporter.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/search_field.h"
 #include "lichii/mod_store/mod_store_dialog.h"
@@ -236,6 +236,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "common/memory_detect.h"
 #include "common/nextendo.h"
 #include "common/nextendo_switch2.h"
+#include "common/nx2_activity.h"
 #include "common/npln_patch_catalog.h"
 #include "common/scm_rev.h"
 #include "common/scope_exit.h"
@@ -947,6 +948,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 }
 
 MainWindow::~MainWindow() {
+    delete bug_reporter;
     if (nup_cancel) {
         nup_cancel->store(true);
     }
@@ -1342,6 +1344,8 @@ QString ControllerKeys(std::string_view action) {
 
 void MainWindow::InitializeWidgets() {
     render_window = new GRenderWindow(this, input_subsystem);
+    bug_reporter = new BugReporter(*QtCommon::system, render_window, this);
+    connect(this, &MainWindow::EmulationStopping, bug_reporter, &BugReporter::StopCapture);
     render_window->hide();
 
     auto* content = new QWidget(ui->centralwidget);
@@ -1937,6 +1941,18 @@ void MainWindow::InitializeWidgets() {
                              {ingame_menu_action, "In-game Menu"},
                              {ui->action_Show_Status_Bar, "Toggle Status Bar"}});
     running_title_bar->AddMenu(tr("View"), view_menu);
+    auto* help_menu = new Spotlight::Menu(this);
+    // Its own entry, so the label can say what happens to the logs without renaming the action in
+    // the menu bar and Big Picture.
+    auto* report_entry = help_menu->addAction(
+        Spotlight::Icon(u"bug", Spotlight::Color::MenuInk, 16),
+        bug_reporter->CanSend() ? tr("Report a Bug and Send Logs...")
+                                : tr("Report a Bug and Save Logs..."),
+        ui->action_Report_Bug, &QAction::trigger);
+    connect(ui->action_Report_Bug, &QAction::enabledChanged, report_entry, &QAction::setEnabled);
+    help_menu->addAction(ui->action_About);
+    show_hotkeys(help_menu, {{report_entry, "Report a Bug"}});
+    running_title_bar->AddMenu(tr("Help"), help_menu);
     show_hotkeys(ui->menu_Emulation, {{ui->action_Pause, "Continue/Pause Emulation"},
                                       {ui->action_Stop, "Stop Emulation"},
                                       {ui->action_Restart, "Restart Emulation"}});
@@ -2784,7 +2800,6 @@ void MainWindow::UpdateMenuState() {
     }
 
     ui->action_Capture_Screenshot->setEnabled(emulation_running && !is_paused);
-    ui->action_Report_Bug->setEnabled(emulation_running && !is_paused);
 
     if (emulation_running && is_paused) {
         ui->action_Pause->setText(tr("&Continue"));
@@ -3871,9 +3886,6 @@ void MainWindow::OnEmulationStopped() {
     if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
         return;
     }
-    if (bug_report_dialog) {
-        bug_report_dialog->StopCapture();
-    }
     UndoSessionSpeedChanges();
     shutdown_timer.stop();
     emu_terminate_timer.stop();
@@ -4002,9 +4014,6 @@ void MainWindow::ShutdownGame(const QString& next) {
         shutdown_game_in_progress = false;
     };
 
-    if (bug_report_dialog) {
-        bug_report_dialog->StopCapture();
-    }
     // TODO(crueter): make this common as well (frontend_common?)
     play_time_manager->Stop();
     OnShutdownBegin();
@@ -7865,13 +7874,9 @@ void MainWindow::OnCaptureScreenshot() {
 }
 
 void MainWindow::OnReportBug() {
-    if (bug_report_dialog || QtCommon::emu_thread == nullptr || !QtCommon::emu_thread->IsRunning()) {
-        return;
+    if (!shutdown_game_in_progress) {
+        bug_reporter->Open();
     }
-    BugReportDialog dialog(*QtCommon::system, this);
-    bug_report_dialog = &dialog;
-    dialog.exec();
-    bug_report_dialog = nullptr;
 }
 
 void MainWindow::KeepNextendoSessionAlive() {
@@ -8250,6 +8255,7 @@ void MainWindow::UpdateStatusBar() {
         return;
     }
 
+    Common::Nx2Activity::CheckForSleep();
     UpdateOnlineSpeedLock();
     tas_action->setText(Settings::values.tas_enable.GetValue() ? GetTasStateDescription()
                                                                : QString{});
@@ -9007,6 +9013,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     if (QtCommon::emu_thread != nullptr)
         ShutdownGame();
 
+    bug_reporter->Close();
     render_window->close();
     multiplayer_state->Close();
     QtCommon::system->HIDCore().UnloadInputDevices();

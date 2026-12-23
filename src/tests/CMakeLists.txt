@@ -70,6 +70,8 @@ add_executable(tests
     core/nx2_debug_server.cpp
     core/nx2_zip.cpp
     core/nx2_bug_bundle_order.cpp
+    core/nx2_report_parts.cpp
+    core/nx2_report_text.cpp
     core/nx2_frames_ahead.cpp
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
@@ -333,6 +335,7 @@ add_executable(tests
     common/fixed_string_buffer.cpp
     common/fs_iterate.cpp
     common/fs_utf8_path.cpp
+    frontend_common/bug_report_upload.cpp
     frontend_common/install_keys.cpp
     frontend_common/play_time.cpp
     common/game_presets.cpp

@@ -63,6 +63,7 @@ These options control executables and build flavors.
 - `ENABLE_UPDATE_CHECKER` (OFF) Enable update checking functionality
   - `LICHII_BUILD_TAG` (empty) Published `build-N` tag. Builds without it never check for updates.
   - `LICHII_BUILD_PLATFORM` (empty) Release asset platform and variant, such as `linux-x86_64-pgo`. CI sets this from its build matrix.
+- `LICHII_BUG_REPORT_URL` (empty) Server that **Report a Bug** sends to, such as `https://bugs.example.org`. Empty builds only save the ZIP on the PC. Only `https` addresses count, and `http://127.0.0.1` for tests. See [bug-bundle.md](nx2/bug-bundle.md#sending)
 - `LICHII_DISABLE_LLVM` (OFF) Do not attempt to link to the LLVM demangler
   - Really only useful for CI or distribution builds
 

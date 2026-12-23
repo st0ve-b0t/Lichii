@@ -3474,7 +3474,17 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
     std::scoped_lock lock{texture_cache.mutex};
     texture_cache_runtime.EndDepthFeedback();
     texture_cache.UpdateRenderTargets(true, layer_count);
-    const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
+    const Framebuffer* framebuffer = texture_cache.GetFramebuffer();
+    // An unrelated attachment can shrink the Vulkan render area. Fast Fusion leaves a
+    // 128x128 cubemap depth target bound when it clears the full-size lighting target.
+    const auto& targets = texture_cache.GetRenderTargets();
+    const u32 slot = regs.clear_surface.RT;
+    if (use_color && !use_depth && !use_stencil && slot < targets.color_buffer_ids.size() &&
+        targets.color_buffer_ids[slot] &&
+        (framebuffer->RenderArea().width < targets.size.width ||
+         framebuffer->RenderArea().height < targets.size.height)) {
+        framebuffer = texture_cache.GetColorClearFramebuffer(slot);
+    }
     if (frame_dump.Capturing()) {
         FrameDumpPass(framebuffer);
     }
@@ -4554,6 +4564,15 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
         const bool wide = True(flags & VideoCommon::QueryPropertiesFlags::HasTimeout);
         const bool mirrored = True(flags & VideoCommon::QueryPropertiesFlags::Nx2Mirror);
         const u64 size = wide ? 16 : 4;
+        const u64 timestamp = wide ? gpu.GetTicks() : 0;
+        if (query_cache.DefersTimestamp(wide, mirrored)) {
+            // Marked here so an inline write posted behind this release invalidates it. The next
+            // posted sync collects the timestamp's buffer, as for a Z-pass report's.
+            query_cache.page_filter.Mark(*cpu_addr, size);
+            if (GpuSplit::QuerySyncOnBack()) {
+                samples_slots.push_back(*cpu_addr);
+            }
+        }
         auto& split = GpuSplit::Get();
         VideoCommon::Nx2FastDraw::NoteSync();
         const bool read_dl = VideoCore::ReadDownloadsMayCover(*cpu_addr, size);
@@ -4565,8 +4584,9 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
             !buffer_cache.IsRegionShaderRead(*cpu_addr, size)) {
             split.NotePendingPayloadWrite(*cpu_addr, size);
             PostRenderOp(GpuSplit::PostedOp::PayloadWrite,
-                         [this, gpu_addr, addr = *cpu_addr, payload, wide, mirrored] {
-                             query_cache.WriteImmediate(gpu_addr, addr, payload, wide, mirrored);
+                         [this, gpu_addr, addr = *cpu_addr, payload, wide, mirrored, timestamp] {
+                             query_cache.WriteImmediate(gpu_addr, addr, payload, wide, mirrored,
+                                                        timestamp);
                          });
             split.MarkGuestWrite();
         } else {
@@ -4577,10 +4597,11 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
             split.NotePayloadOnBack(where);
             if (where != GpuSplit::PayloadWrite::OnBack) {
                 split.LendRender([&] {
-                    query_cache.WriteImmediate(gpu_addr, *cpu_addr, payload, wide, mirrored);
+                    query_cache.WriteImmediate(gpu_addr, *cpu_addr, payload, wide, mirrored,
+                                               timestamp);
                 });
             } else {
-                query_cache.WriteImmediate(gpu_addr, *cpu_addr, payload, wide, mirrored);
+                query_cache.WriteImmediate(gpu_addr, *cpu_addr, payload, wide, mirrored, timestamp);
             }
         }
         back_payload_sync.push_back({*cpu_addr, payload, wide ? u64{8} : u64{4}});

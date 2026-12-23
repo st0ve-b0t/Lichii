@@ -64,7 +64,7 @@ class GImageInfo;
 class GRenderWindow;
 class LoadingScreen;
 class OverlayDialog;
-class BugReportDialog;
+class BugReporter;
 class ControllerDialog;
 class QLabel;
 class MultiplayerState;
@@ -674,7 +674,7 @@ private:
     // A forced pull that has to wait for the game to stop or for the running pull.
     bool nextendo_profile_force{};
     Spotlight::StoppingOverlay* shutdown_dialog{};
-    BugReportDialog* bug_report_dialog{};
+    BugReporter* bug_reporter{};
     PerformanceOverlay* perf_overlay = nullptr;
 #ifdef HAS_RESHADE
     ConfigurePostProcessing* post_processing_dialog = nullptr;

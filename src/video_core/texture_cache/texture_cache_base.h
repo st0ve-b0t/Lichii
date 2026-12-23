@@ -169,6 +169,7 @@ public:
 template <class P>
 class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelInfo> {
     friend struct TextureCacheTestAccess;
+    friend struct FramebufferTestAccess;
 
     /// Address shift for caching images into a hash table
     static constexpr u64 LICHII_PAGEBITS = 20;
@@ -527,6 +528,17 @@ public:
     /// Find a framebuffer with the currently bound render targets
     /// UpdateRenderTargets should be called before this
     Framebuffer* GetFramebuffer(u8 color_slots = 0xff);
+
+    /// Keep the draw framebuffer and its fast lookup intact across a color-only clear.
+    /// An image has one resolve target, so a draw framebuffer that resolves clears itself:
+    /// a second one of another size would retire the resolve view the draw still uses.
+    Framebuffer* GetColorClearFramebuffer(u32 slot) {
+        if (Framebuffer* const draw = GetFramebuffer(); draw->ResolvesColor()) {
+            return draw;
+        }
+        const auto id = GetFramebufferId(render_targets.ForColorClear(slot));
+        return &slot_framebuffers[id];
+    }
 
     [[nodiscard]] u64 RenderTargetsSerial() const noexcept {
         return render_targets_serial;

@@ -55,6 +55,13 @@ add_library(core STATIC
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp
     debugger/nx2_debug_tools.h
+    debugger/nx2_report_parts.cpp
+    debugger/nx2_report_parts.h
+    debugger/nx2_report_text.cpp
+    debugger/nx2_report_text.h
+    debugger/nx2_session_use.cpp
+    debugger/nx2_session_use.h
+    debugger/nx2_timed_part.h
     debugger/nx2_zip.cpp
     debugger/nx2_zip.h
     device_memory.cpp

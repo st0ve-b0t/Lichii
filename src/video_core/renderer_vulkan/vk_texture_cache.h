@@ -362,11 +362,20 @@ public:
     DescriptorPool& descriptor_pool;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 
+    // Render-sized motion scratch, shared by DLSS and FSR 3.1.
+    struct ReducedMotion {
+        vk::Image image;
+        vk::ImageView view;
+        std::array<u32, 2> size{};
+    } reduced_motion;
+    bool ReduceMotion(ImageView& motion, std::array<u32, 2> size);
+
     /// FSR 3.1 in place of a DLSS evaluation (TemporalUpscale), created on first use.
     bool UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale, bool preserve_native);
+                         std::array<f32, 2> motion_scale, bool preserve_native,
+                         bool output_motion);
     std::unique_ptr<Fsr3Upscaler> fsr3_upscaler;
     bool fsr3_unsupported{};
     /// The backend that last drew a DLSS replacement and why, so each change is logged once.
@@ -393,7 +402,8 @@ public:
     bool UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale, bool reset, bool preserve_native);
+                         std::array<f32, 2> motion_scale, bool reset, bool preserve_native,
+                         bool output_motion);
     std::unique_ptr<StreamlineDlssUpscaler> dlss_upscaler;
     bool dlss_unsupported{};
 #endif
@@ -636,6 +646,11 @@ public:
     /// matches what pipelines were built for.
     [[nodiscard]] bool MissesAttachment() const noexcept {
         return misses_attachment;
+    }
+
+    /// Its render pass resolves the MSAA color attachments (tilers).
+    [[nodiscard]] bool ResolvesColor() const noexcept {
+        return render_pass_key.resolve_color;
     }
 
     [[nodiscard]] bool DiscardsMsaaColor() const noexcept {

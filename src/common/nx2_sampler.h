@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 
 namespace Nx2Sampler {
@@ -19,5 +20,13 @@ void StartFromEnvironment();
 /// Samples the named threads for `seconds` now (blocking), writes the report to `out` (and
 /// the folded stacks to `out`.folded) and returns the report.
 std::string Sample(const char* names, double seconds, const std::string& out);
+
+/// Every host thread's name, id and distinct call stacks over `samples` looks `interval_ms` apart,
+/// a frame per line as module+offset (for llvm-symbolizer with the build's symbols) and its exported
+/// name. For a hang: a thread blocked in host code shows the same stack in every sample. Windows
+/// pauses each thread only to read its registers; Linux and macOS pause none. `unnamed`, when set,
+/// gets the report without names first, as looking names up can block on the module loader.
+std::string StackSnapshot(unsigned samples, unsigned interval_ms,
+                          const std::function<void(const std::string&)>& unnamed = {});
 
 } // namespace Nx2Sampler

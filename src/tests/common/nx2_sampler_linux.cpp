@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <atomic>
@@ -16,9 +16,6 @@
 #include "common/nx2_sampler.h"
 #include "common/thread.h"
 #include "tests/common/temp_dir.h"
-
-// tools/nx2/sampler_probe.cpp checks shares of time and more kinds of threads; these are the parts
-// that hold on a loaded machine too.
 
 TEST_CASE("Nx2Sampler ends a stack walk at generated code", "[common][nx2_sampler]") {
     // void Spin(const unsigned char* stop), with a guest value in rbp and no unwind data.

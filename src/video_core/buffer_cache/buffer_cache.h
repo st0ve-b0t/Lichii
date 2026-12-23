@@ -2662,7 +2662,8 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
     const auto& cbufs = launch_desc.const_buffer_config;
     GPUVAddr ssbo_addr = cbufs[cbuf_index].Address() + cbuf_offset;
     if (is_bindless_cbuf) {
-        const u64 raw_desc = gpu_memory->Read<u64>(ssbo_addr);
+        const auto saved = kepler_compute->ReplayConstant<u64>(ssbo_addr);
+        const u64 raw_desc = saved ? *saved : gpu_memory->Read<u64>(ssbo_addr);
         const GPUVAddr decoded_addr = (raw_desc & 0x00001fffffffffffULL) << 4;
         const u64 decoded_size = ((raw_desc >> 45) & 0x3ffffULL) << 4;
         channel_state->native_compute_storage_buffers &= ~(u64{1} << ssbo_index);
@@ -2685,18 +2686,22 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
     GPUVAddr holder{};
     const bool table_pointer = indirect_offset != ~0U;
     if (table_pointer) {
-        holder = gpu_memory->Read<u64>(ssbo_addr);
+        const auto saved = kepler_compute->ReplayConstant<u64>(ssbo_addr);
+        holder = saved ? *saved : gpu_memory->Read<u64>(ssbo_addr);
         ssbo_addr = holder + indirect_offset;
     }
     const bool native_pointer = kepler_compute->IsNativeMode();
     channel_state->native_compute_storage_buffers =
         (channel_state->native_compute_storage_buffers & ~(u64{1} << ssbo_index)) |
         (u64{native_pointer ? 1U : 0U} << ssbo_index);
+    const auto saved_addr = kepler_compute->ReplayConstant<u64>(ssbo_addr);
+    const auto saved_size = saved_addr ? kepler_compute->ReplayConstant<u64>(ssbo_addr + 8)
+                                      : std::nullopt;
     Binding binding =
         table_pointer && holder == 0
             ? NULL_BINDING
             : StorageBufferBinding(ssbo_addr, cbuf_index, is_written, native_pointer,
-                                   table_pointer, true);
+                                   table_pointer, true, false, saved_addr, saved_size);
     const Binding& prev = channel_state->compute_storage_buffers[ssbo_index];
     if (prev.buffer_id && prev.buffer_id != NULL_BUFFER_ID &&
         prev.device_addr == binding.device_addr && prev.size == binding.size &&
@@ -2723,7 +2728,8 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
             const auto grid = ComputeWriteGrid(*kepler_compute);
             if (const auto extent = Shader::ResolveStorageWriteExtent(write_extent, block, grid)) {
                 // The extent counts from the pointer, the binding from the pointer aligned down.
-                const GPUVAddr pointer = gpu_memory->Read<u64>(ssbo_addr);
+                const GPUVAddr pointer =
+                    saved_addr ? *saved_addr : gpu_memory->Read<u64>(ssbo_addr);
                 const u64 pad = pointer >= binding.gpu_addr ? pointer - binding.gpu_addr : 0;
                 mark = std::min<u64>(binding.size, pad + *extent);
                 exact_mark = true;
@@ -4213,6 +4219,12 @@ void BufferCache<P>::BindHostComputeUniformBuffers() {
         Buffer& buffer = slot_buffers[binding.buffer_id];
         const u32 size =
             (std::min)(binding.size, (*channel_state->compute_uniform_buffer_sizes)[index]);
+        const auto saved = kepler_compute->ReplayUniform(index);
+        if (size && saved.size() >= size) [[unlikely]] {
+            auto dst = runtime.BindMappedUniformBuffer(0, binding_index, size);
+            std::memcpy(dst.data(), saved.data(), size);
+            return;
+        }
         const bool has_host_buffer = binding.buffer_id != NULL_BUFFER_ID;
         const u32 offset = has_host_buffer ? buffer.Offset(binding.device_addr) : 0;
         const bool needs_alignment_stream = [&]() {

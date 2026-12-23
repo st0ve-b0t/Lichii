@@ -571,8 +571,8 @@ public:
     void NoteReportLandedUntracked() {
         reports_landed_untracked.fetch_add(1, std::memory_order_relaxed);
     }
-    /// GPURender: the payload streamer synced values outside a lent call (must be 0): that
-    /// enters the back's buffer cache.
+    /// GPURender: the payload streamer synced values outside a lent call without
+    /// EDEN_NX2_RENDER_QUERY_SYNC_E (must be 0): that enters the back's buffer cache.
     void NoteGuestSyncUnlent() {
         guest_syncs_unlent.fetch_add(1, std::memory_order_relaxed);
     }

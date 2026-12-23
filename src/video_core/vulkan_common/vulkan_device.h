@@ -227,6 +227,10 @@ VK_DEFINE_HANDLE(VmaPool)
     FEATURE_NAME(bit16_storage, uniformAndStorageBuffer16BitAccess)                                \
     FEATURE_NAME(bit8_storage, uniformAndStorageBuffer8BitAccess)
 
+namespace VideoCommon {
+struct FramebufferTestAccess;
+}
+
 namespace Vulkan {
 
 class NsightAftermathTracker;
@@ -278,6 +282,8 @@ enum class NvidiaArchitecture {
 
 /// Handles data specific to a physical device.
 class Device {
+    friend struct VideoCommon::FramebufferTestAccess;
+
 public:
     explicit Device(VkInstance instance, vk::PhysicalDevice physical, VkSurfaceKHR surface,
                     const vk::InstanceDispatch& dld);

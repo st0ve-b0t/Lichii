@@ -10,6 +10,7 @@
 #include <thread>
 
 #include <ranges>
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_back_idle_trace.h"
@@ -136,6 +137,7 @@ void MasterSemaphore::Refresh() {
     } while (!gpu_tick.compare_exchange_weak(this_tick, counter, std::memory_order_release,
                                              std::memory_order_relaxed));
     if (counter > this_tick) {
+        Common::Nx2Activity::NoteGpuTick(counter);
         Tegra::Nx2PendingWake::Get().OnGpuTick(counter);
         VideoCommon::BackIdleTrace::NoteGpuDone(counter);
     }
@@ -149,6 +151,7 @@ void MasterSemaphore::Wait(u64 tick) {
         }
 
         const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::GpuWait};
+        const Common::Nx2Activity::WorkScope waiting{Common::Nx2Activity::Work::GpuWait, tick};
         u64 last_tick = gpu_tick.load(std::memory_order_relaxed);
         while (gpu_tick.load(std::memory_order_acquire) < tick) {
             gpu_tick.wait(last_tick, std::memory_order_acquire);
@@ -172,6 +175,7 @@ void MasterSemaphore::Wait(u64 tick) {
     // Wait in slices: a driver that kills the channel may neither signal the timeline nor
     // return VK_ERROR_DEVICE_LOST from the wait (NVIDIA 580 after Xid 69 on Pascal, #2396).
     const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::GpuWait};
+    const Common::Nx2Activity::WorkScope waiting{Common::Nx2Activity::Work::GpuWait, tick};
     try {
         u64 last_known = KnownGpuTick();
         auto last_progress = std::chrono::steady_clock::now();
@@ -304,6 +308,7 @@ VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, VkCommandBuffer
         }
         accepted_ns.store(now, std::memory_order_relaxed);
         accepted_tick.store(host_tick, std::memory_order_release);
+        Common::Nx2Activity::NoteSubmit(host_tick, signal_semaphore != VK_NULL_HANDLE);
         if (signal_semaphore) {
             present_ns.store(now, std::memory_order_relaxed);
             present_tick.store(host_tick, std::memory_order_relaxed);
@@ -546,6 +551,7 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
             std::scoped_lock lock{free_mutex};
             free_queue.push_front(std::move(fence));
             gpu_tick.store(host_tick, std::memory_order_release);
+            Common::Nx2Activity::NoteGpuTick(host_tick);
         }
         gpu_tick.notify_one();
         Tegra::Nx2PendingWake::Get().OnGpuTick(host_tick);

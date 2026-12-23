@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -793,6 +794,8 @@ IDXGIAdapter3* FindDxgiAdapter(const Device& device) {
     }
     LUID luid{};
     std::memcpy(&luid, id.deviceLUID, sizeof(luid));
+    static std::mutex mutex;
+    std::scoped_lock lock{mutex};
     static LUID cached_luid{};
     static IDXGIAdapter3* cached{};
     if (cached != nullptr && cached_luid.LowPart == luid.LowPart &&
@@ -826,13 +829,13 @@ IDXGIAdapter3* FindDxgiAdapter(const Device& device) {
 } // Anonymous namespace
 #endif
 
-void LogMemoryTrace(const Device& device) {
+std::vector<std::string> DescribeMemory(const Device& device) {
+    std::vector<std::string> lines;
     const Common::ProcessMemoryUsage process = Common::GetProcessMemoryUsage();
-    LOG_INFO(Render_Vulkan,
-             "Memory trace: process commit {} MiB, working set {} MiB (private {} MiB), system "
-             "commit {} of {} MiB",
-             process.commit >> 20, process.working_set >> 20, process.private_working_set >> 20,
-             process.system_commit >> 20, process.system_commit_limit >> 20);
+    lines.push_back(fmt::format(
+        "process commit {} MiB, working set {} MiB (private {} MiB), system commit {} of {} MiB",
+        process.commit >> 20, process.working_set >> 20, process.private_working_set >> 20,
+        process.system_commit >> 20, process.system_commit_limit >> 20));
 #ifdef _WIN32
     // This process's use of the card's memory (local) and of system memory for the GPU
     // (non-local: host memory types, and what the OS moved out of video memory).
@@ -843,10 +846,9 @@ void LogMemoryTrace(const Device& device) {
         SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
         SUCCEEDED(
             adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local))) {
-        LOG_INFO(Render_Vulkan,
-                 "Memory trace: DXGI local {} of {} MiB, non-local {} of {} MiB",
-                 local.CurrentUsage >> 20, local.Budget >> 20, non_local.CurrentUsage >> 20,
-                 non_local.Budget >> 20);
+        lines.push_back(fmt::format("DXGI local {} of {} MiB, non-local {} of {} MiB",
+                                    local.CurrentUsage >> 20, local.Budget >> 20,
+                                    non_local.CurrentUsage >> 20, non_local.Budget >> 20));
     }
 #endif
     const VmaAllocator allocator = device.GetAllocator();
@@ -866,7 +868,7 @@ void LogMemoryTrace(const Device& device) {
                        budget.statistics.allocationBytes >> 20,
                        budget.statistics.blockBytes >> 20);
     }
-    LOG_INFO(Render_Vulkan, "Memory trace: heaps {}", heaps);
+    lines.push_back("heaps " + heaps);
     VmaTotalStatistics stats{};
     vmaCalculateStatistics(allocator, &stats);
     std::string types;
@@ -880,7 +882,14 @@ void LogMemoryTrace(const Device& device) {
                        static_cast<u32>(properties->memoryTypes[type].propertyFlags),
                        s.allocationCount, s.allocationBytes >> 20, s.blockBytes >> 20);
     }
-    LOG_INFO(Render_Vulkan, "Memory trace: types {}", types);
+    lines.push_back("types " + types);
+    return lines;
+}
+
+void LogMemoryTrace(const Device& device) {
+    for (const std::string& line : DescribeMemory(device)) {
+        LOG_INFO(Render_Vulkan, "Memory trace: {}", line);
+    }
 }
 
 void LogMemoryStatistics(const Device& device) {
