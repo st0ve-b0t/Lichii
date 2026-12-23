@@ -15,6 +15,10 @@
 #include <thread>
 #include <utility>
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
 #include <boost/container/small_vector.hpp>
 #include <fmt/format.h>
 
@@ -24,6 +28,7 @@
 #include "common/settings.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/thread.h"
+#include "common/thread_cpu_clock.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
@@ -65,6 +70,81 @@ void CountRenderPassEnd(const char* file, u32 line) {
     CountProfileSite("Render pass ends", file, line);
 }
 
+/// What a submission costs, part by part (GPU profile).
+struct SubmitParts {
+    std::atomic<u64> count{};
+    std::atomic<u64> with_uploads{};
+    std::atomic<u64> with_semaphores{}; ///< Signals or waits for a binary semaphore (presents)
+    std::atomic<u64> end_ns{};          ///< Upload barrier and vkEndCommandBuffer
+    std::atomic<u64> begin_ns{};        ///< Next command buffer: pool commit and begin
+    std::atomic<u64> lock_ns{};         ///< Waiting for submit_mutex (presents, sparse binds)
+    std::atomic<u64> lock_max_ns{};
+    std::atomic<u64> driver_ns{};       ///< vkQueueSubmit2, wall time
+    std::atomic<u64> driver_max_ns{};
+    std::atomic<u64> driver_cpu_ns{};   ///< Of driver_ns: this thread ran, the rest it slept
+    std::atomic<u64> driver_sleeps{};   ///< Voluntary context switches in vkQueueSubmit2
+    std::array<std::atomic<u64>, 5> driver_calls{}; ///< By duration, see DriverCallLimitsUs
+};
+SubmitParts g_submit_parts;
+constexpr std::array<u64, 4> DriverCallLimitsUs{50, 100, 200, 500};
+
+void AddMax(std::atomic<u64>& total, std::atomic<u64>& maximum, u64 ns) {
+    total.fetch_add(ns, std::memory_order_relaxed);
+    u64 seen = maximum.load(std::memory_order_relaxed);
+    while (seen < ns && !maximum.compare_exchange_weak(seen, ns, std::memory_order_relaxed)) {
+    }
+}
+
+u64 ThreadSleeps() {
+#ifdef __linux__
+    rusage usage{};
+    if (getrusage(RUSAGE_THREAD, &usage) == 0) {
+        return static_cast<u64>(usage.ru_nvcsw);
+    }
+#endif
+    return 0;
+}
+
+void CountDriverCall(u64 ns, u64 cpu_ns, u64 sleeps) {
+    auto& parts = g_submit_parts;
+    AddMax(parts.driver_ns, parts.driver_max_ns, ns);
+    parts.driver_cpu_ns.fetch_add(cpu_ns, std::memory_order_relaxed);
+    parts.driver_sleeps.fetch_add(sleeps, std::memory_order_relaxed);
+    size_t bucket = 0;
+    while (bucket < DriverCallLimitsUs.size() && ns >= DriverCallLimitsUs[bucket] * 1000) {
+        ++bucket;
+    }
+    parts.driver_calls[bucket].fetch_add(1, std::memory_order_relaxed);
+}
+
+void ReportSubmitParts(double seconds) {
+    auto& parts = g_submit_parts;
+    const auto rate = [seconds](std::atomic<u64>& value) {
+        return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / seconds;
+    };
+    const auto ms = [&rate](std::atomic<u64>& ns) { return rate(ns) / 1e6; };
+    const auto max_ms = [](std::atomic<u64>& ns) {
+        return static_cast<double>(ns.exchange(0, std::memory_order_relaxed)) / 1e6;
+    };
+    const double count = rate(parts.count);
+    if (count == 0.0) {
+        return;
+    }
+    const double driver_ms = ms(parts.driver_ns);
+    LOG_INFO(Render_Vulkan,
+             "Vulkan submit parts per second: {:.0f} submits ({:.0f} with uploads, {:.0f} with "
+             "binary semaphores) | end {:.2f} ms | queue lock wait {:.2f} ms (max {:.2f}) | "
+             "driver call {:.2f} ms (max {:.2f}), {:.0f} us each, {:.2f} ms on CPU, {:.0f} sleeps "
+             "| calls <50us {:.0f}, <100us {:.0f}, <200us {:.0f}, <500us {:.0f}, longer {:.0f} | "
+             "next command buffer {:.2f} ms | {} device memory blocks",
+             count, rate(parts.with_uploads), rate(parts.with_semaphores), ms(parts.end_ns),
+             ms(parts.lock_ns), max_ms(parts.lock_max_ns), driver_ms, max_ms(parts.driver_max_ns),
+             driver_ms * 1000.0 / count, ms(parts.driver_cpu_ns), rate(parts.driver_sleeps),
+             rate(parts.driver_calls[0]), rate(parts.driver_calls[1]), rate(parts.driver_calls[2]),
+             rate(parts.driver_calls[3]), rate(parts.driver_calls[4]), ms(parts.begin_ns),
+             Device::LiveMemoryBlocks());
+}
+
 void ReportSubmitCounts() {
     const u64 now = VideoCommon::Nx2Profile::Now();
     u64 start = g_profile_window_start.load(std::memory_order_relaxed);
@@ -85,6 +165,7 @@ void ReportSubmitCounts() {
              static_cast<double>(g_profile_renderpasses.exchange(0)) / seconds,
              static_cast<double>(g_profile_finishes.exchange(0)) / seconds,
              static_cast<double>(g_profile_finish_ns.exchange(0)) / 1e6 / seconds);
+    ReportSubmitParts(seconds);
     MasterSemaphore::ReportWaitSamples(seconds);
     std::map<std::string_view, std::map<std::string, u64>> kinds;
     {
@@ -798,7 +879,13 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
 
             // If the chunk was a submission, reallocate the command buffer.
             if (has_submit) {
+                const bool profile = VideoCommon::Nx2Profile::Enabled();
+                const u64 start = profile ? VideoCommon::Nx2Profile::Now() : 0;
                 AllocateWorkerCommandBuffer();
+                if (profile) {
+                    g_submit_parts.begin_ns.fetch_add(VideoCommon::Nx2Profile::Now() - start,
+                                                      std::memory_order_relaxed);
+                }
             }
         }
 
@@ -1320,6 +1407,44 @@ void Scheduler::TraceGpuSubmission() {
     trace_gpu_recording = true;
 }
 
+void Scheduler::SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_cmdbuf,
+                              VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 tick) {
+    const bool profile = VideoCommon::Nx2Profile::Enabled();
+    const u64 lock_start = profile ? VideoCommon::Nx2Profile::Now() : 0;
+    std::scoped_lock lock{submit_mutex};
+    u64 call_start{};
+    u64 cpu_start{};
+    u64 sleeps_start{};
+    if (profile) {
+        AddMax(g_submit_parts.lock_ns, g_submit_parts.lock_max_ns,
+               VideoCommon::Nx2Profile::Now() - lock_start);
+        sleeps_start = ThreadSleeps();
+        cpu_start = Common::CurrentThreadCpuTimeNs().value_or(0);
+        call_start = VideoCommon::Nx2Profile::Now();
+    }
+    const VkResult result = master_semaphore->SubmitQueue(cmdbuf, upload_cmdbuf, signal_semaphore,
+                                                          wait_semaphore, tick);
+    if (profile) {
+        const u64 call_end = VideoCommon::Nx2Profile::Now();
+        const u64 cpu_end = Common::CurrentThreadCpuTimeNs().value_or(0);
+        CountDriverCall(call_end - call_start, cpu_end - cpu_start,
+                        ThreadSleeps() - sleeps_start);
+    }
+    switch (result) {
+    case VK_SUCCESS:
+        // Log successful queue submission
+        if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
+            GPU::Logging::GPULogger::GetInstance().LogVulkanCall("vkQueueSubmit", "", VK_SUCCESS);
+        }
+        break;
+    case VK_ERROR_DEVICE_LOST:
+        device.ReportLoss();
+    default:
+        vk::Check(result);
+        break;
+    }
+}
+
 u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
     if (uploads_pending) {
         // Keep the copies in the tick that protects their staging regions and buffer lifetimes.
@@ -1334,6 +1459,8 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
 
     const u64 signal_value = master_semaphore->NextTick();
     Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
+        const bool profile = VideoCommon::Nx2Profile::Enabled();
+        const u64 end_start = profile ? VideoCommon::Nx2Profile::Now() : 0;
         VkCommandBuffer upload_handle = VK_NULL_HANDLE;
         if (upload_cmdbuf_active) {
             if (upload_cmdbuf_has_writes) {
@@ -1372,28 +1499,22 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             trace_pass = {};
         }
         cmdbuf.End();
+        if (profile) {
+            auto& parts = g_submit_parts;
+            parts.end_ns.fetch_add(VideoCommon::Nx2Profile::Now() - end_start,
+                                   std::memory_order_relaxed);
+            parts.count.fetch_add(1, std::memory_order_relaxed);
+            parts.with_uploads.fetch_add(upload_handle != VK_NULL_HANDLE ? 1 : 0,
+                                         std::memory_order_relaxed);
+            parts.with_semaphores.fetch_add(signal_semaphore || wait_semaphore ? 1 : 0,
+                                            std::memory_order_relaxed);
+        }
 
         if (on_submit) {
             on_submit();
         }
 
-        std::scoped_lock lock{submit_mutex};
-        switch (const VkResult result = master_semaphore->SubmitQueue(
-                    cmdbuf, upload_handle, signal_semaphore, wait_semaphore, signal_value)) {
-        case VK_SUCCESS:
-            // Log successful queue submission
-            if (GPU::Logging::IsActive() &&
-                Settings::values.gpu_log_vulkan_calls.GetValue()) {
-                GPU::Logging::GPULogger::GetInstance().LogVulkanCall(
-                    "vkQueueSubmit", "", VK_SUCCESS);
-            }
-            break;
-        case VK_ERROR_DEVICE_LOST:
-            device.ReportLoss();
-        default:
-            vk::Check(result);
-            break;
-        }
+        SubmitToQueue(cmdbuf, upload_handle, signal_semaphore, wait_semaphore, signal_value);
         if (trace_frame_end != 0) {
             if (trace_gpu_sampling) {
                 trace_gpu_pending = true;

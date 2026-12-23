@@ -465,6 +465,7 @@ u64 AllocatedUsage(VkDeviceSize driver_usage, const VmaBudget& vma_budget) {
 // VMA's device memory calls, timed for EDEN_NX2_STUTTER_TRACE.
 PFN_vkAllocateMemory g_vma_allocate_memory{};
 PFN_vkFreeMemory g_vma_free_memory{};
+std::atomic<s64> g_live_memory_blocks{};
 
 VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
                                                    const VkMemoryAllocateInfo* allocate_info,
@@ -473,11 +474,18 @@ VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
     using namespace VideoCommon::StutterTrace;
     if (!Enabled() || t_thread != static_cast<size_t>(Thread::Back)) {
         const SiteScope site{Site::MemoryAllocate};
-        return g_vma_allocate_memory(device, allocate_info, allocator, memory);
+        const VkResult result = g_vma_allocate_memory(device, allocate_info, allocator, memory);
+        if (result == VK_SUCCESS) {
+            g_live_memory_blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+        return result;
     }
     const auto start = std::chrono::steady_clock::now();
     const u64 start_ticks = SiteScope::Now();
     const VkResult result = g_vma_allocate_memory(device, allocate_info, allocator, memory);
+    if (result == VK_SUCCESS) {
+        g_live_memory_blocks.fetch_add(1, std::memory_order_relaxed);
+    }
     const u64 end_ticks = SiteScope::Now();
     const auto elapsed = std::chrono::steady_clock::now() - start;
     AddSite(Site::MemoryAllocate, start_ticks, end_ticks);
@@ -501,6 +509,7 @@ VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memor
     using namespace VideoCommon::StutterTrace;
     const SiteScope site{Site::MemoryFree};
     g_vma_free_memory(device, memory, allocator);
+    g_live_memory_blocks.fetch_sub(1, std::memory_order_relaxed);
 }
 
 } // Anonymous namespace
@@ -514,6 +523,10 @@ VkFlags AllocatorCreateFlags(bool memory_budget, bool buffer_device_address) {
         flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     }
     return flags;
+}
+
+s64 Device::LiveMemoryBlocks() {
+    return g_live_memory_blocks.load(std::memory_order_relaxed);
 }
 
 void Device::RemoveExtension(bool& extension, const std::string& extension_name) {

@@ -764,6 +764,9 @@ private:
     void WorkerThread(std::stop_token stop_token);
 
     void AllocateWorkerCommandBuffer();
+    /// Hands ended command buffers to the graphics queue under submit_mutex.
+    void SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_cmdbuf,
+                       VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 tick);
     vk::CommandBuffer EnsureUploadCommandBuffer(bool has_writes);
 
     void TraceGpuSubmission();
