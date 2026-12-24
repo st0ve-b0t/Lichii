@@ -48,6 +48,7 @@
 #include "common/settings_enums.h"
 #include "core/core.h"
 #include "frontend_common/bug_report_upload.h"
+#include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/configure_applets.h"
 #include "lichii/configuration/configure_audio.h"
@@ -1916,7 +1917,7 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
     reports.resize(std::min<size_t>(reports.size(), 10));
     AdvancedSection sent_reports{tr("Sent bug reports"),
                                  tr("Mention an ID if you ask about a report"),
-                                 {},
+                                 {QString::fromLatin1(BugReportPrivacyDialog::SettingsKey)},
                                  tr("Logging")};
     for (const auto& report : reports) {
         sent_reports.items.append(QString::fromStdString(report.id));
@@ -1989,6 +1990,7 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
                                       tr("Log folder"), {},
                                       SettingsPage::BindButton(open, tr("Open")));
     }
+    BugReportPrivacyDialog::AddSettingsRow(*settings_page, diagnostics);
     for (const auto& report : reports) {
         const QString id = QString::fromStdString(report.id);
         const auto seconds = std::chrono::system_clock::to_time_t(report.sent);

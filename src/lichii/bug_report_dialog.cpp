@@ -14,6 +14,7 @@
 #include <QVBoxLayout>
 
 #include "lichii/bug_report_dialog.h"
+#include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/spotlight/game_overlay_scale.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -43,6 +44,14 @@ QLabel* MakeLabel(const QString& text, const QFont& font, const QColor& color) {
     label->setFont(font);
     Spotlight::SetTextColor(label, color);
     return label;
+}
+
+QLabel* MakeLink(const QString& text) {
+    auto* const link = new QLabel(QStringLiteral("<a href=\"open\" style=\"color:%1\">%2</a>")
+                                      .arg(Color::Accent().name(), text.toHtmlEscaped()));
+    link->setFont(Spotlight::Font(13));
+    link->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
+    return link;
 }
 
 /// The style sheet gives a plain QWidget the window's background.
@@ -153,17 +162,21 @@ BugReportDialog::BugReportDialog(Options options_, QWidget* area_, QWidget* pare
                       Color::TextSoft());
     about->setWordWrap(true);
     column->addWidget(about);
+    auto* const links = new QHBoxLayout;
+    links->setContentsMargins(0, 6, 0, 0);
+    links->setSpacing(16);
     if (options.can_send) {
-        auto* const save =
-            new QLabel(QStringLiteral("<a href=\"save\" style=\"color:%1\">%2</a>")
-                           .arg(Color::Accent().name(),
-                                tr("Save a smaller ZIP to share yourself").toHtmlEscaped()));
-        save->setFont(Spotlight::Font(13));
-        save->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
-        save->setContentsMargins(0, 6, 0, 0);
-        column->addWidget(save);
+        auto* const save = MakeLink(tr("Save a smaller ZIP to share yourself"));
+        save->setWordWrap(true);
+        links->addWidget(save, 1);
         connect(save, &QLabel::linkActivated, this, [this] { Submit(false); });
     }
+    auto* const privacy = MakeLink(tr("Privacy"));
+    privacy->setObjectName(QStringLiteral("BugReportPrivacyLink"));
+    links->addWidget(privacy);
+    links->addStretch();
+    column->addLayout(links);
+    connect(privacy, &QLabel::linkActivated, this, [this] { BugReportPrivacyDialog::Open(this); });
 
     server_message = MakeLabel({}, Spotlight::Font(13), Color::Warning());
     server_message->setWordWrap(true);

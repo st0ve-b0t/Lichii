@@ -175,6 +175,9 @@ jobs:
       # Baked into the binaries: the update checker compares release tags against it.
       LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
       LICHII_BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
+      # Report a Bug sends to this server. Only published stable and nightly builds get it; forks
+      # and test runs leave it empty, and then a report is only saved on the PC.
+      LICHII_BUG_REPORT_URL: ${{ inputs.publish_release && github.ref == 'refs/heads/nx2' && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content
@@ -573,6 +576,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG"
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL"
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL"
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES"
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }}
             -DUSE_DISCORD_PRESENCE=ON
@@ -691,6 +695,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=ON \
@@ -734,6 +739,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=ON \

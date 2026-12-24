@@ -3,6 +3,9 @@
 
 add_executable(qt_settings_tests
     settings.cpp
+    ../../lichii/bug_report_dialog.cpp
+    ../../lichii/bug_report_privacy.qrc
+    ../../lichii/bug_report_privacy_dialog.cpp
     ../../lichii/configuration/configuration_shared.cpp
     ../../lichii/configuration/shared_widget.cpp
     ../../lichii/game/search_field.cpp
