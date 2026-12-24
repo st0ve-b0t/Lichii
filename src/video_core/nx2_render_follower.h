@@ -21,6 +21,7 @@
 
 #include "common/assert.h"
 #include "common/common_types.h"
+#include "common/crash_record.h"
 #include "common/scope_exit.h"
 
 namespace VideoCommon {
@@ -129,6 +130,7 @@ public:
                                 return played.load(std::memory_order_acquire) >= number;
                             }) == Waited::Parked;
         if (lent_error) {
+            Common::CrashRecord::SetOutOfMemory(lent_out_of_memory);
             std::rethrow_exception(std::exchange(lent_error, nullptr));
         }
         return parked;
@@ -184,6 +186,8 @@ public:
                     header.play(argument);
                 } catch (...) {
                     lent_error = std::current_exception();
+                    // The thread that gets the error handles it from here on.
+                    lent_out_of_memory = Common::CrashRecord::SetOutOfMemory(false);
                 }
             }
             read_at += header.bytes;
@@ -432,6 +436,7 @@ private:
     u64 lent{};
     u64 out_of_order{};
     std::exception_ptr lent_error;
+    bool lent_out_of_memory{};
     std::atomic<u64> freed{};
     std::atomic<u64> played{};
 

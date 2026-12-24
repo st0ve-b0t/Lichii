@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <fstream>
 #include <functional>
@@ -11,6 +12,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -65,6 +67,15 @@ public:
                         if (report.id.empty()) {
                             report.id = fmt::format("LR-7K3M-{:04}", ++created);
                             report.bytes = summary["file"]["bytes"];
+                        }
+                        Show(report, response);
+                    }));
+        server.Post("/v1/auto-reports", route([this](const auto& request, auto& response) {
+                        last_summary = json::parse(request.body);
+                        auto& report = reports[request.get_header_value("Authorization")];
+                        if (report.id.empty()) {
+                            report.id = fmt::format("LR-7K3M-{:04}", ++created);
+                            report.received = true;
                         }
                         Show(report, response);
                     }));
@@ -219,7 +230,10 @@ struct Setup {
     }
 
     BugReports::Queue::Options Options(const std::string& url) const {
-        return {.server = url, .directory = directory / "queue", .first_retry = 5ms};
+        return {.server = url,
+                .directory = directory / "queue",
+                .automatic = true,
+                .first_retry = 5ms};
     }
 
     json Summary() const {
@@ -610,3 +624,160 @@ TEST_CASE("A cancel that can't be saved is not undone by a save already running"
     REQUIRE(std::filesystem::exists(setup.zip));
 }
 #endif
+
+namespace {
+
+BugReports::AutomaticReport Crash(const std::string& code = "SIGSEGV",
+                                  const std::string& day = "2026-12-24") {
+    return {.title = "Lychee Kart",
+            .body = {{"kind", "crash"},
+                     {"day", day},
+                     {"build", {{"tag", "build-999"}}},
+                     {"game", {{"program_id", "0400C3F00006E000"}}},
+                     {"failure", {{"code", code}}}}};
+}
+
+} // Anonymous namespace
+
+TEST_CASE("An automatic report is sent once a day and can be deleted",
+          "[frontend_common][report_upload]") {
+    const Setup setup;
+    FakeServer server;
+    Updates updates;
+    const auto options = setup.Options(server.Url());
+    BugReports::Queue queue{options, updates.Listener()};
+    REQUIRE_FALSE(queue.WasReported(Crash()));
+    const auto name = queue.AddAutomatic(Crash());
+    REQUIRE_FALSE(name.has_extension());
+    const auto sent = updates.Wait(State::Sent);
+    REQUIRE(sent);
+    REQUIRE(sent->zip == name);
+    REQUIRE(server.last_summary == Crash().body);
+
+    REQUIRE(queue.WasReported(Crash()));
+    REQUIRE_FALSE(queue.WasReported(Crash("SIGABRT")));
+    REQUIRE_FALSE(queue.WasReported(Crash("SIGSEGV", "2026-12-25")));
+
+    const auto reports = BugReports::SentReports(options.directory);
+    REQUIRE(reports.size() == 1);
+    REQUIRE(reports[0].game == "Lychee Kart");
+    REQUIRE(reports[0].automatic == Crash().body);
+    REQUIRE(BugReports::DeleteSentReport(server.Url(), options.directory, sent->id));
+    REQUIRE(server.reports.empty());
+    REQUIRE(BugReports::SentReports(options.directory).empty());
+}
+
+TEST_CASE("An automatic report waits from its first failure", "[frontend_common][report_upload]") {
+    const Setup setup;
+    FakeServer server;
+    server.fail = [failed = false](const httplib::Request&, httplib::Response& response) mutable {
+        if (std::exchange(failed, true)) {
+            return false;
+        }
+        FakeServer::Refuse(response, 503, "not_accepting");
+        return true;
+    };
+    Updates updates;
+    BugReports::Queue queue{setup.Options(server.Url()), updates.Listener()};
+    const auto name = queue.AddAutomatic(Crash());
+    REQUIRE(updates.Wait(State::Sent));
+    const auto waiting = updates.Wait(State::Waiting);
+    REQUIRE(waiting);
+    REQUIRE(waiting->zip == name);
+    REQUIRE(waiting->problem == Problem::Busy);
+}
+
+TEST_CASE("A sent report stays listed when the server can't delete it",
+          "[frontend_common][report_upload]") {
+    const Setup setup;
+    FakeServer server;
+    Updates updates;
+    const auto options = setup.Options(server.Url());
+    BugReports::Queue queue{options, updates.Listener()};
+    queue.AddAutomatic(Crash());
+    const auto sent = updates.Wait(State::Sent);
+    REQUIRE(sent);
+    {
+        std::scoped_lock lock{server.mutex};
+        server.fail = [](const httplib::Request&, httplib::Response& response) {
+            FakeServer::Refuse(response, 503, "not_accepting");
+            return true;
+        };
+    }
+    REQUIRE_FALSE(BugReports::DeleteSentReport(server.Url(), options.directory, sent->id));
+    REQUIRE(BugReports::SentReports(options.directory).size() == 1);
+}
+
+TEST_CASE("Nothing is sent after a no", "[frontend_common][report_upload]") {
+    const Setup setup;
+    FakeServer server;
+    auto options = setup.Options(server.Url());
+    server.fail = [](const httplib::Request&, httplib::Response& response) {
+        FakeServer::Refuse(response, 503, "not_accepting");
+        return true;
+    };
+    const auto takes_nothing = [&server] {
+        {
+            std::scoped_lock lock{server.mutex};
+            server.calls.clear();
+            server.fail = nullptr;
+        }
+        std::this_thread::sleep_for(200ms);
+        std::scoped_lock lock{server.mutex};
+        return server.calls.empty() && server.reports.empty();
+    };
+    SECTION("to one report") {
+        Updates updates;
+        BugReports::Queue queue{options, updates.Listener()};
+        queue.Cancel(queue.AddAutomatic(Crash()));
+        REQUIRE(updates.Wait(State::Cancelled));
+        REQUIRE(takes_nothing());
+    }
+    SECTION("to all of them while they wait") {
+        Updates updates;
+        BugReports::Queue queue{options, updates.Listener()};
+        queue.AddAutomatic(Crash());
+        queue.CancelAutomatic();
+        REQUIRE(updates.Wait(State::Cancelled));
+        REQUIRE(takes_nothing());
+    }
+    SECTION("that came before the next start") {
+        {
+            BugReports::Queue queue{options, {}};
+            queue.AddAutomatic(Crash());
+        }
+        options.automatic = false;
+        BugReports::Queue queue{options, {}};
+        REQUIRE(takes_nothing());
+    }
+    REQUIRE(std::filesystem::is_empty(options.directory));
+}
+
+TEST_CASE("A no while an automatic report is on its way deletes it",
+          "[frontend_common][report_upload]") {
+    const Setup setup;
+    FakeServer server;
+    Updates updates;
+    std::optional<BugReports::Queue> queue;
+    std::atomic<bool> arrived{};
+    std::atomic<bool> cancelled{};
+    server.fail = [&](const httplib::Request& request, httplib::Response&) {
+        if (request.path == "/v1/auto-reports") {
+            arrived = true;
+            while (!cancelled) {
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        return false;
+    };
+    queue.emplace(setup.Options(server.Url()), updates.Listener());
+    queue->AddAutomatic(Crash());
+    while (!arrived) {
+        std::this_thread::sleep_for(1ms);
+    }
+    queue->CancelAutomatic();
+    cancelled = true;
+    REQUIRE(server.WaitCount("DELETE /v1/reports/LR-7K3M-0001", 1));
+    queue.reset();
+    REQUIRE(server.reports.empty());
+}

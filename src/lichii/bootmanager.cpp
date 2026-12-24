@@ -139,6 +139,8 @@ void GRenderWindow::Exit() {
 }
 
 GRenderWindow::~GRenderWindow() {
+    // The emulated controllers, console and devices hold callbacks in the engines.
+    QtCommon::system->HIDCore().UnloadInputDevices();
     input_subsystem->Shutdown();
 }
 

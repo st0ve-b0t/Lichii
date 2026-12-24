@@ -105,16 +105,16 @@ inline constexpr std::array ab_launch_only{
                                      "it decides how images are created, and they stay that way"},
 };
 
-/// EDEN_NX2_AB_CYCLE=1. Grouped by what they save, so that each gets enough slices in one run.
-/// "mesh" does nothing unless Mesh shaders is Compute Fallback.
+/// EDEN_NX2_AB_CYCLE=1. Grouped by what they save, so that each gets enough slices in one run: in
+/// 9 minutes about +/-1.2% each for four settings, +/-1.5% for six. KEEP_GPU_PINS, PIN_BACK_ONLY
+/// and the READBACK switches are for a plan that names them: measured in Ocarina of Time on a Steam
+/// Machine, they made it slower or changed nothing. "mesh" does nothing unless Mesh shaders is
+/// Compute Fallback.
 inline constexpr const char* default_ab_plan =
-    "work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
+    "mesh: UNLENT_MESH_EMULATION, work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
     "draws: UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
-    "mesh: UNLENT_MESH_EMULATION, readback: READBACK_EXACT + READBACK_SUBMIT, "
-    "pins: KEEP_GPU_PINS, pins-back: KEEP_GPU_PINS + PIN_BACK_ONLY, "
-    "all: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + UNLENT_IMAGES_ACROSS_FRAMES + "
-    "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + UNLENT_MESH_EMULATION + READBACK_EXACT + "
-    "READBACK_SUBMIT + KEEP_GPU_PINS";
+    "all: UNLENT_MESH_EMULATION + ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
+    "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

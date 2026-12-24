@@ -21,6 +21,7 @@
 
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
+#include "common/container/unordered_set.h"
 #include "common/spin_recursive_mutex.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_fast_draw.h"
@@ -71,7 +72,7 @@ enum class DrainSite : u32 {
 /// Why the front can't tell what an equal or mask acquire's word holds once the back ran what was
 /// sent (GpuSplit::SettledWordAt), counted with the acquires.
 enum class AcquireUnsettled : u32 {
-    Elsewhere, ///< Acquires read it from the syncpoint shim or the mirror shadow
+    Elsewhere, ///< Acquires read it from the syncpoint shim
     Unknown,   ///< The last release noted there has an unknown value or a lower bound
     Writes,    ///< The back has yet to run another write sent there, or one after the note
     Unnoted,   ///< A release the front did not note may land yet
@@ -96,7 +97,7 @@ enum class QmdBase : u32 {
     ExactMemory, ///< Memory: every write sent there landed
     LowerBound,  ///< At least that: a write sent there may still land over memory
     Unknown,
-    Diverted, ///< Unknown: the syncpoint shim, or a word mirrored releases go beside
+    Diverted, ///< Unknown: the syncpoint shim
     Count,
 };
 
@@ -125,9 +126,6 @@ struct AcquireStats {
     std::atomic<u64> drain_queued{};    ///< ...a queued release to it is unknown or doesn't meet it
     std::atomic<u64> queued_unknown{};  ///< Of drain_queued: its value is unknown (a reduction)
     std::atomic<u64> queued_unknown_met{}; ///< ...and the word in memory already meets the acquire
-    /// Of drain_queued: a release to a mirrored word whose fence has yet to run
-    std::atomic<u64> queued_mirrored{};
-    std::atomic<u64> queued_mirrored_met{}; ///< ...and the word already meets the acquire
     std::atomic<u64> trigger_not_met{};    ///< Acquire methods not met without a drain (NotMet)
     std::atomic<u64> trigger_not_met_twice{}; ///< ...still not met after it: fences drain again
     std::atomic<u64> valve_drains{}; ///< Of drained: polls of an unmet acquire, once per 1 ms
@@ -172,8 +170,9 @@ struct AcquireStats {
     std::atomic<u64> order_held{};    ///< Of `ordered`, with g_acquire_order_early: had to wait
     /// AcquiresByStream: acquires met by the last release sent, by what they did without it
     std::atomic<u64> stream_passes{}; ///< All of them, counted always and never reset
-    std::atomic<u64> stream_drains{}; ///< ...drained: the word's value in memory was unknown
-    std::atomic<u64> stream_waits{};  ///< ...waited for the release's fence
+    std::atomic<u64> stream_mixed{};  ///< Decided as without it: the word got both kinds of release
+    std::atomic<u64> stream_superseded{}; ///< Releases kept from landing over a newer one
+    std::atomic<u64> stream_reductions{}; ///< Reductions that waited for a release passed on
     std::atomic<u64> stream_short{};  ///< Not met by it: they wait for a later one, undrained
     std::atomic<u64> stream_checks{}; ///< Releases passed on whose word was read once they landed
     std::atomic<u64> stream_wrong{};  ///< ...and held less than the acquire passed on
@@ -1020,6 +1019,10 @@ public:
             instance.NoteOwner(false, where, site);
         }
     }
+    /// The uses RenderOwned and JoinRender counted on the back since the split started.
+    [[nodiscard]] u64 RenderObjectUsesOnBack() const noexcept {
+        return owner_on_e.load(std::memory_order_relaxed);
+    }
     /// Entry points of the back's objects (the buffer cache, the pipeline lookup): a use on
     /// GPURender outside a lent call is counted (owner on R, must be 0).
     static void BackOwned(const char* where,
@@ -1485,20 +1488,60 @@ public:
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
         u64 device_address) const;
     /// What the GPU has at a semaphore word once it ran everything sent so far: the last release
-    /// sent there, mirrored ones included, while memory may not hold it yet. None where that
-    /// release has no known value, or where the back has yet to run another write that may reach
-    /// the word after it.
+    /// sent there, while memory may not hold it yet. None where that release has no known value
+    /// (as a mirrored one, another queue's counter), where the back has yet to run another write
+    /// that may reach the word after it, and for good once the word got both kinds of release:
+    /// those that land with their fence and those that land as the back runs them. An older one of
+    /// the first kind may land over a newer one of the second, and the guest may have seen, and
+    /// reset, the newer one already.
     struct StreamWord {
         u32 payload;
         bool at_least;
         bool unlanded; ///< A fence operation has yet to write the word
-        bool obscured; ///< An older fenced write may still land over it in memory
         u64 position;  ///< The back ran the release by then (Ran)
         u64 entry;     ///< Once this landed, memory is past the release
     };
     [[nodiscard]] std::optional<StreamWord> StreamWordAt(const Tegra::MemoryManager& memory,
                                                          GPUVAddr address,
                                                          u64 device_address) const;
+    /// Any thread: makes a release's write of the word at `device_address`, sent with `entry`
+    /// (RunningEntry). With AcquiresByStream `write(true)` instead once a release sent later wrote
+    /// there: an older one that lands with its fence must not put its value back, on which a
+    /// channel would wait for the newer one for good.
+    template <typename Write>
+    void LandRelease(u64 device_address, u64 entry, Write&& write) {
+        if (entry == ~u64{0} || !AcquiresByStream()) {
+            write(false);
+            return;
+        }
+        std::scoped_lock lock{landing_mutex};
+        if (last_landed.size() >= 4096) {
+            ForgetLanded();
+        }
+        u64& last = last_landed[device_address & ~u64{3}];
+        const bool older = last > entry;
+        if (older) {
+            Count(g_acquire_stats.stream_superseded);
+        }
+        last = std::max(last, entry);
+        write(older);
+    }
+    /// Whether the word got both kinds of release (StreamWordAt).
+    [[nodiscard]] bool MixedReleases(u64 device_address) const {
+        return mixed_words.size() > MaxMixedWords ||
+               mixed_words.contains(device_address & ~u64{3});
+    }
+    /// AcquiresByStream: a greater-or-equal acquire passed on the fenced release last sent to the
+    /// word, and later writes do not wait for it. A reduction or maximum of the word does
+    /// (OrderReduction): it combines with what memory holds, which would be from before.
+    void NoteUnorderedPass(u64 device_address);
+    /// Front: whether a reduction of the word sent now waits so. It then lands as fenced writes do.
+    [[nodiscard]] bool ReductionWaits(u64 device_address) const {
+        const auto it = unordered_passes.find(device_address & ~u64{3});
+        return it != unordered_passes.end() && PassUnlanded(it->second);
+    }
+    /// Back: OrderOnBack for a reduction or maximum of the word.
+    [[nodiscard]] u64 OrderReduction(u64 device_address);
     /// Whether a write sent now with Landing::Ordered runs after the last release sent to the word
     /// landed: a reduction then combines with that release's value.
     [[nodiscard]] bool OrderedAfterRelease(u64 device_address) const;
@@ -1514,11 +1557,6 @@ public:
     /// While acquires count: reads `word` once `entry` landed, and counts it as wrong if it is
     /// below `value`, which an acquire passed on.
     void CheckStreamPass(u64 device_address, u32* word, u32 value, u64 entry);
-    /// Records a mirrored semaphore release into `device_address` (used to settle diverted words
-    /// without draining when Nx2MirrorShadow holds mirrored values).
-    void NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known, Landing landing);
-    [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedMirrorSemaphoreWriteAt(
-        u64 device_address) const;
     /// Records a queued syncpoint increment for `id` (syncpoint shim reads settle without draining
     /// while no increment for that id is in flight).
     void NoteSyncpointIncrement(u32 id, Landing landing);
@@ -1684,7 +1722,7 @@ public:
     /// The entry just sent (Writes::Noted) writes [address, address + size) of `memory`.
     void NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// The same for a release to [address, address + size) whose words are each noted with
-    /// NoteSemaphoreWrite / NoteMirrorSemaphoreWrite. Placed apart from other writes so one
+    /// NoteSemaphoreWrite. Placed apart from other writes so one
     /// release leaves neighboring words in the same granule clear (OtherWritesTarget). Readers
     /// wait for both.
     void NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
@@ -1957,6 +1995,8 @@ private:
     u64 synced_writer_position{};
     u64 queued_sync_release{}; ///< NoteSync: the queued release that met the last acquire
     u64 last_entry_start{}; ///< Where the last entry sent starts
+    static constexpr u8 KindFenced = 1;
+    static constexpr u8 KindAtOnce = 2;
     struct SemaphoreWrite {
         u64 position; ///< write_position once it was sent
         /// Where `fenced`: the entry (EntryTag) whose fenced writes must have landed
@@ -1966,10 +2006,7 @@ private:
         bool at_least;
         bool fenced;
         bool ordered; ///< Landing::Ordered, and nothing sent before may land over it
-        /// The release itself, which LandUnder keeps (StreamWordAt)
-        u64 sent_entry;
-        bool sent_known;
-        bool sent_at_least;
+        u8 kinds; ///< KindFenced and KindAtOnce, of this and the writes before it to the word
 
         /// A fenced write sent before may land after this one: until both did, the word holds
         /// either.
@@ -1990,8 +2027,6 @@ private:
     /// The front's NoteSemaphoreWrite, by word address.
     Common::unordered_map<u64, SemaphoreWrite> semaphore_writes;
     size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
-    Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
-    size_t mirror_semaphore_writes_limit = 4096;
     /// By channel and word address, the entry whose fenced writes must have landed
     /// (SemaphoreWrite::entry) before memory holds what the channel released there or passed on.
     Common::unordered_map<std::pair<const void*, u64>, u64> early_passes;
@@ -2000,6 +2035,14 @@ private:
     [[nodiscard]] std::optional<u64> UnlandedEntry(u64 word) const;
     /// The entry the writes after an early pass on `word` have to follow, if any.
     [[nodiscard]] std::optional<u64> OrderAfterPass(u64 word) const;
+    /// Words that got both kinds (StreamWordAt). Past the limit no acquire is decided by stream.
+    static constexpr size_t MaxMixedWords = 4096;
+    Common::unordered_set<u64> mixed_words;
+    Common::unordered_map<u64, u64> unordered_passes; ///< NoteUnorderedPass: entry by word
+    Common::unordered_map<u64, u64> back_unordered_passes; ///< The back's, as of its entry
+    std::mutex landing_mutex;
+    Common::unordered_map<u64, u64> last_landed; ///< LandRelease: the newest entry, by word
+    void ForgetLanded();
     u64 last_pass_entry{}; ///< The newest entry an acquire passed on before it landed
     struct StreamCheck {
         u64 device_address;

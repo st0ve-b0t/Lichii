@@ -78,6 +78,7 @@ void EmuThread::run() {
     while (!stop_token.stop_requested()) {
         std::unique_lock lk{m_should_run_mutex};
         if (m_should_run) {
+            Common::Nx2Activity::SetPhase(Common::Nx2Activity::Phase::Running);
             Common::Nx2Activity::AddEvent("The game runs");
             QtCommon::system->Run();
             m_stopped.Reset();
@@ -95,6 +96,7 @@ void EmuThread::run() {
                 lk.lock();
             }
         } else {
+            Common::Nx2Activity::SetPhase(Common::Nx2Activity::Phase::Paused);
             QtCommon::system->Pause();
             Common::Nx2Activity::AddEvent("The game is paused");
             m_stopped.Set();
@@ -105,6 +107,7 @@ void EmuThread::run() {
         }
     }
 
+    Common::Nx2Activity::SetPhase(Common::Nx2Activity::Phase::None);
     Common::Nx2Activity::AddEvent("The game stops");
     // Shutdown the main emulated process
     QtCommon::system->DetachDebugger();

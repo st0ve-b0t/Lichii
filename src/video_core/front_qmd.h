@@ -647,13 +647,18 @@ private:
         const auto device = memory.Device(address);
         // Plain and four-word releases are fence-flagged reports; reductions and maxima run in
         // SignalFence operations (KeplerCompute::ProcessNativeMethod).
-        const auto landing = split.OrderedLanding(
-            reduction || maximum ? GpuSplit::FenceLanding() : GpuSplit::Landing::Fenced);
+        const bool combines = reduction || maximum;
+        const bool waits = combines && device && split.ReductionWaits(*device);
+        const auto landing =
+            waits ? GpuSplit::Landing::Fenced
+                  : split.OrderedLanding(combines ? GpuSplit::FenceLanding()
+                                                  : GpuSplit::Landing::Fenced);
         // The word a reduction or a maximum combines the payload with, before this write.
         Base base{0, QmdBase::Unknown};
-        if (device && (reduction || maximum)) {
-            const bool follows = AcquiresByStream() && landing == GpuSplit::Landing::Ordered &&
-                                 split.OrderedAfterRelease(*device);
+        if (device && combines) {
+            const bool follows =
+                waits || (AcquiresByStream() && landing == GpuSplit::Landing::Ordered &&
+                          split.OrderedAfterRelease(*device));
             base = WordAt(split, memory, address, *device, landing == GpuSplit::Landing::Fenced,
                           follows);
         }
@@ -733,8 +738,7 @@ private:
     [[nodiscard]] Base WordAt(const GpuSplit& split, const Memory& memory, GPUVAddr address,
                               u64 device, bool fenced, bool follows = false) const {
         // The back reads the syncpoint shim from the syncpoints.
-        if (memory.InSyncpointShim(address, sizeof(u32)) ||
-            Tegra::Nx2MirrorShadow::Get().Diverts(device)) {
+        if (memory.InSyncpointShim(address, sizeof(u32))) {
             return {0, QmdBase::Diverted};
         }
         const u64 target = memory.OtherWritesTarget(split, address);

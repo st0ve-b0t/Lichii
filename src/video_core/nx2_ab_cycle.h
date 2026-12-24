@@ -18,14 +18,19 @@
 #include "video_core/nx2_profile.h"
 
 // EDEN_NX2_AB_CYCLE: compares switches within one run, while the player stands still. It rotates
-// through configurations (sets of switches) in slices of a few seconds, every third slice with
+// through configurations (sets of switches) in slices of about two seconds, every third slice with
 // none of them (the baseline), and compares each slice with the baseline slices around it, so that
-// neither a slow drift nor the spread between launches counts.
+// neither a slow drift nor the spread between launches counts. A run on a Steam Machine (Ocarina of
+// Time, 5 s slices) set the numbers: frame times stay alike for a few seconds and then wander, and
+// a few times in ten minutes something else slows the game down for ten seconds. Short slices and
+// trimmed means take both out. Slices of one length meet the scene's own rhythm (one that repeats
+// every 4 to 5 s made settings that do nothing look better in a quarter of the runs), so each is up
+// to a quarter longer or shorter.
 //   EDEN_NX2_AB_CYCLE=1             the default list (Vulkan::default_ab_plan)
 //   EDEN_NX2_AB_CYCLE=A,B+C,x:D+E   configurations by switch name (EDEN_NX2_ may be left out),
 //                                   "+" joins switches, "x:" names a configuration
 //   EDEN_NX2_AB_CYCLE_DELAY         seconds before it looks for a steady scene (20)
-//   EDEN_NX2_AB_CYCLE_SLICE         seconds a slice (5, the first one of them not measured)
+//   EDEN_NX2_AB_CYCLE_SLICE         seconds a slice on average (2, half a second not measured)
 //   EDEN_NX2_AB_CYCLE_MINUTES       when it says that the test is done (9); it goes on after that
 //   EDEN_NX2_AB_CYCLE_MIN_DRAWS     draws a frame below which it doesn't start (1000: menus)
 // A switch set in the environment as well is on in every slice, the baseline's included.
@@ -71,6 +76,8 @@ public:
     /// The slice of `configuration` did not count: it comes again behind a baseline slice, unless
     /// it was such a second try.
     void Again(size_t configuration);
+    /// How long the next slice is, as a part of the usual length: 0.75 to 1.25.
+    [[nodiscard]] double Length();
 
 private:
     [[nodiscard]] u64 Random();
@@ -104,21 +111,24 @@ struct Slice {
     [[nodiscard]] double MeanMs() const;
 };
 
-/// Marks a slice spoiled by what it shows alone. `quarter_draws`: draws a frame in each quarter.
-void CheckSlice(Slice& slice, std::span<const double> quarter_draws);
+/// Marks a slice spoiled by what it shows alone. `part_draws`: draws a frame in each part of it.
+void CheckSlice(Slice& slice, std::span<const double> part_draws);
 /// Marks the slices whose draws a frame are off the median of the rest.
 void CheckScenes(std::span<Slice> slices);
 
-/// A mean difference from the baseline over the pairs, with its Student t interval.
+/// The difference from the baseline over the pairs: the mean without the largest and the smallest
+/// fifth, with its interval (Yuen's, Student's t on the winsorized variance).
 struct Difference {
     size_t pairs{};
     double mean{};
+    double plain{}; ///< the mean of all pairs
     double half95{}; ///< half the 95% interval
     double p{1.0};   ///< of a difference this large by chance
 };
 /// `shared`: how much larger the variance of the mean is than that of as many independent
 /// differences, for those that share a baseline slice.
-[[nodiscard]] Difference MeanDifference(std::span<const double> differences, double shared = 1.0);
+[[nodiscard]] Difference TrimmedDifference(std::span<const double> differences,
+                                           double shared = 1.0);
 /// Two-sided p value of Student's t.
 [[nodiscard]] double StudentP(double t, double degrees);
 /// The t whose two-sided p value is `p`.
@@ -140,8 +150,8 @@ struct Result {
     std::optional<Difference> busy;  ///< the back's work against the baseline, ms a frame
 };
 /// By configuration. Each good slice is compared with the good baseline slices before and after
-/// it, within `reach` seconds, weighted by how near they are: a steady drift cancels out. Slices
-/// between the same two make one pair.
+/// it, within `reach` seconds, weighted by how near they are: a steady drift cancels out. One
+/// without both is not compared. Slices between the same two make one pair.
 [[nodiscard]] std::vector<Result> Analyse(std::span<const Slice> slices, size_t configurations,
                                           double reach);
 
@@ -161,8 +171,8 @@ struct Placement {
 
 struct Options {
     double delay{20.0};
-    double slice{5.0};
-    double warmup{1.0};
+    double slice{2.0};
+    double warmup{0.5};
     double minutes{9.0};
     double min_draws{1000.0};
 };
@@ -195,6 +205,9 @@ public:
 
     /// Logs what there is so far, with verdicts when it is the `final` look at it.
     void Report(std::string_view title, bool final);
+    /// The final report when the game closes. Leaves out the last slices: reaching for the
+    /// controller, a notification and the way to the menu slow the game down.
+    void Close();
 
 private:
     enum class State : u8 { Waiting, Running };
@@ -204,6 +217,7 @@ private:
     /// Ends the slice, returns whether the scene is still the same.
     [[nodiscard]] bool EndSlice();
     [[nodiscard]] u32 Begin(size_t configuration, const Sample& sample);
+    void LogSlices();
     [[nodiscard]] std::vector<u64> ReadWork() const;
     void ReportWork();
     void ReportPlacement();
@@ -224,12 +238,16 @@ private:
     /// Running: the slice, from the end of its warm-up
     size_t configuration{};
     u64 slice_start_ns{};
+    double slice_seconds{};
+    u64 last_ns{};
     bool measuring{};
     std::vector<Sample> samples;
     std::vector<Slice> slices;
     double measured{};  ///< seconds of slices since this scene's start
     double reported{};
     bool done{};
+    double done_at{};
+    size_t logged_slices{};
     double scene_draws{};
 
     std::vector<u64> work_start;

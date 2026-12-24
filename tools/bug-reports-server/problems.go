@@ -18,6 +18,7 @@ const (
 	byPreviousLog = "previous_log"
 	byState       = "state"
 	byPerson      = "person"
+	byAutomatic   = "automatic"
 )
 
 // match is why a report belongs to a problem: the same game and the same failure.
@@ -27,16 +28,17 @@ type match struct {
 }
 
 var (
-	ownModule    = regexp.MustCompile(`(?i)^lichii\.exe$`)
-	sharedModule = regexp.MustCompile(`(?i)^(ntdll|kernel32|kernelbase|ucrtbase|msvcrt|vcruntime\w+|msvcp\w+)\.dll\+`)
+	ownModule    = regexp.MustCompile(`(?i)^lichii(\.exe)?$`)
+	sharedModule = regexp.MustCompile(`(?i)^((ntdll|kernel32|kernelbase|ucrtbase|msvcrt|vcruntime\w+|msvcp\w+)\.dll|(libc|libstdc\+\+|libgcc_s)\.so[.0-9]*)\+`)
 )
 
 // handlerFrames is how many of Lichii's own frames belong to its crash handler when it reports a fail-fast.
 const handlerFrames = 2
 
 // fingerprint is the same for reports of one failure in one game. Every abort() and every C++ exception ends in the
-// same system code, so those also need Lichii's own part of the stack. It is empty when that part is missing.
-func (b *breakage) fingerprint(program string) string {
+// same system code, so those also need Lichii's own part of the stack. It is empty when that part is missing. The first
+// handlers frames of a fail-fast are Lichii's crash handler itself.
+func (b *breakage) fingerprint(program string, handlers int) string {
 	print := program + "|" + b.Kind + "|" + b.Key
 	failFast := b.Kind == "crash" && !strings.Contains(b.Key, "+0x")
 	if !failFast && !sharedModule.MatchString(b.Key) {
@@ -48,7 +50,7 @@ func (b *breakage) fingerprint(program string) string {
 			own = append(own, f.Offset)
 		}
 	}
-	if len(own) == 0 || (failFast && len(own) <= handlerFrames) {
+	if len(own) == 0 || (failFast && len(own) <= handlers) {
 		return ""
 	}
 	return print + "|" + strings.Join(own, " ")
@@ -59,7 +61,7 @@ func (b *breakage) fingerprint(program string) string {
 // report with none of these stays on its own until a person groups it.
 func matchReport(program, state string, sum summary) *match {
 	fromLog := func(b *breakage, by string) *match {
-		print := b.fingerprint(program)
+		print := b.fingerprint(program, handlerFrames)
 		if print == "" {
 			return nil
 		}
@@ -117,6 +119,11 @@ func (s *server) place(ctx context.Context, tx *sql.Tx, id string, sum summary) 
 	if found == nil || placed != "" {
 		return nil
 	}
+	return s.join(ctx, tx, id, tag, found)
+}
+
+// join puts a report in the problem of its fingerprint, and makes that problem for the first one.
+func (s *server) join(ctx context.Context, tx *sql.Tx, id, tag string, found *match) error {
 	var problem int64
 	err := tx.QueryRowContext(ctx, "SELECT problem_id FROM rules WHERE fingerprint=?", found.fingerprint).Scan(&problem)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -238,6 +245,14 @@ func (b build) released() bool { return b.Channel == "stable" || b.Channel == "n
 // buildList is every known build, oldest first.
 type buildList []build
 
+// unpublishedTag keeps a test of a nightly apart from the published nightly of the same commit, whose tag it has too.
+func unpublishedTag(tag string) string {
+	if commit, found := strings.CutPrefix(tag, "nightly-"); found {
+		return "dev-" + commit
+	}
+	return tag
+}
+
 func (l buildList) find(tag string) (build, bool) {
 	if i := slices.IndexFunc(l, func(b build) bool { return b.Tag == tag }); i >= 0 {
 		return l[i], true
@@ -330,10 +345,13 @@ func (l buildList) reaches(tag, fixedIn string, fixedAt int64) bool {
 	if tag == fixedIn {
 		return true
 	}
+	from, known := l.find(tag)
+	if from.Channel == "dev" {
+		return false
+	}
 	if a, b := stableNumber(tag), stableNumber(fixedIn); a > 0 && b > 0 {
 		return a > b
 	}
-	from, known := l.find(tag)
 	if !known || !from.released() || from.DateFrom != dateRelease {
 		return false
 	}
@@ -369,8 +387,10 @@ func gpuVendor(name string) string {
 // latestFailure is the newest log failure in a problem, with the report it came from.
 type latestFailure struct {
 	ReportID string `json:"report_id"`
-	// Session is current or previous: which of the report's two logs has the line.
+	// Session is current or previous: which of the report's two logs has the line. An automatic report has no log, and it is automatic.
 	Session string `json:"session"`
+	// BuildID picks the build's symbols when a commit was built more than once. Only an automatic report has it.
+	BuildID string `json:"build_id"`
 	// Build and OS say which symbols the offsets belong to. Build is empty when a previous session's log doesn't name it.
 	Build string `json:"build"`
 	OS    string `json:"os"`
@@ -392,13 +412,16 @@ func (s *server) latestFailure(ctx context.Context, problem int64) (*latestFailu
 		Breakage *breakage `json:"failure"`
 	}
 	var sum struct {
-		Log         *digest `json:"log"`
-		PreviousLog *digest `json:"previous_log"`
+		Log         *digest          `json:"log"`
+		PreviousLog *digest          `json:"previous_log"`
+		Automatic   *automaticDigest `json:"automatic"`
 	}
 	if err := json.Unmarshal([]byte(raw), &sum); err != nil {
 		return nil, err
 	}
 	switch {
+	case sum.Automatic != nil && sum.Automatic.Breakage != nil:
+		found.Session, found.BuildID, found.breakage = byAutomatic, sum.Automatic.BuildID, sum.Automatic.Breakage
 	case sum.Log != nil && sum.Log.Breakage != nil:
 		found.Session, found.breakage = "current", sum.Log.Breakage
 	case sum.PreviousLog != nil && sum.PreviousLog.Breakage != nil:

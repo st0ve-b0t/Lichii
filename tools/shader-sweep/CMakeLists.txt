@@ -68,6 +68,8 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                     $<TARGET_FILE:shader-sweep> --v2
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
+else()
+    target_sources(shader-sweep PRIVATE ${REPOSITORY_ROOT}/src/video_core/nx2_refused_shaders.cpp)
 endif()
 
 add_executable(nup-shader-export

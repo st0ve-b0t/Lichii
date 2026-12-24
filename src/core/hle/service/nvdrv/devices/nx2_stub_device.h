@@ -287,7 +287,7 @@ public:
     void AddListener(const void* owner, Listener listener, UnmapListener unmap_listener,
                      ReleaseListener release_listener = {}, SparseListener sparse_listener = {},
                      BackListener back_listener = {}, TileListener tile_listener = {},
-                     Listener alias_listener = {}) {
+                     Listener alias_listener = {}, std::optional<size_t> asid = {}) {
         // The replay of existing mappings runs outside `mutex`, like every other listener call:
         // the listener (an address space's Nx2Map) queues blocking GPU-thread work, and the GPU
         // thread's back reaches the registry from BackSparseWrite; under the mutex the replay
@@ -304,7 +304,7 @@ public:
                 owner, Listeners{std::move(listener), std::move(unmap_listener),
                                  std::move(release_listener), std::move(sparse_listener),
                                  std::move(back_listener), std::move(tile_listener),
-                                 std::move(alias_listener)});
+                                 std::move(alias_listener), asid});
             // Registered before the replay runs, so RemoveListener (which erases under the same
             // mutex and waits for in-flight calls) also protects the new owner during it.
             const auto& registered = listeners.at(owner);
@@ -336,11 +336,20 @@ public:
             std::scoped_lock lk{mutex};
             listeners.erase(owner);
         }
-        // The notifications run outside `mutex`: wait for any copied listener call of this owner
-        // (or another) still in flight or waiting for its turn before returning, so the owner's
-        // destructor, which calls this, cannot destroy the object a callback captures.
-        std::unique_lock lk{notify_mutex};
-        notify_cv.wait(lk, [this] { return active_notifications == 0; });
+        WaitForCalls();
+    }
+
+    // The process's session closes: its address spaces hear of no more mappings (a library applet
+    // leaves its own open when it exits), and its ranges are no longer shared, as its ASID can be
+    // reused.
+    void CloseProcess(size_t asid) {
+        {
+            std::scoped_lock lk{mutex};
+            std::erase_if(listeners, [asid](const auto& entry) { return entry.second.asid == asid; });
+        }
+        WaitForCalls();
+        std::scoped_lock lk{device_mutex};
+        std::erase_if(shared_ranges, [asid](const auto& entry) { return entry.first.asid == asid; });
     }
 
     // A new emulation session starts: forget the previous game's mappings and device ranges (its
@@ -385,12 +394,6 @@ public:
         }
         shared_ranges.erase(it);
         return true;
-    }
-
-    // The process's session closed and its ASID can be reused: stop sharing its ranges.
-    void ForgetDeviceRanges(size_t asid) {
-        std::scoped_lock lk{device_mutex};
-        std::erase_if(shared_ranges, [asid](const auto& entry) { return entry.first.asid == asid; });
     }
 
     // Device (SMMU) address of a CPU range an address space mapped; used to present images.
@@ -487,7 +490,16 @@ private:
         BackListener back;
         TileListener tile;
         Listener alias;
+        std::optional<size_t> asid; ///< Of the process it maps for; see CloseProcess
     };
+
+    // The notifications run outside `mutex`: after erasing a listener, waits for any copied call of
+    // it (or another) still in flight or waiting for its turn, so the caller can destroy what the
+    // callbacks capture.
+    void WaitForCalls() {
+        std::unique_lock lk{notify_mutex};
+        notify_cv.wait(lk, [this] { return active_notifications == 0; });
+    }
 
     // Drops [gpu_address, +size) from the recorded mappings, keeping the parts outside it.
     void TrimMappings(u64 gpu_address, u64 size) {

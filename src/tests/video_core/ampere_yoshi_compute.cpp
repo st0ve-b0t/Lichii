@@ -75,8 +75,14 @@ TEST_CASE("Yoshi captured SURED preserves its dimension and descriptor", "[amper
         instruction.words[1] = (instruction.words[1] & 0x1fffffffU) | (dimension << 29);
         REQUIRE_FALSE(LowerToMaxwell(std::array{instruction, Exit}));
     }
+    auto signed_word = Reduction;
+    signed_word.words[2] |= 0x200;
+    const auto lowered = LowerToMaxwell(std::array{signed_word, Exit});
+    INFO(lowered.error);
+    REQUIRE(lowered);
+    CHECK(lowered.instructions[0] == 0xeb48002200170506ULL);
     auto unsupported = Reduction;
-    unsupported.words[2] |= 0x200;
+    unsupported.words[2] |= 0x400;
     REQUIRE_FALSE(LowerToMaxwell(std::array{unsupported, Exit}));
 }
 

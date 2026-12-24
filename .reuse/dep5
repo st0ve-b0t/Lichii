@@ -206,6 +206,12 @@ Files: dist/qt_themes/lichii/spotlight/svg/*
 Copyright: 2023 Phosphor Icons
 License: MIT
 
+Files: src/core/file_sys/system_archive/data/noto_sans_*.ttf
+       dist/licenses/noto-sans-cjk/OFL.txt
+Copyright: 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+License: OFL-1.1
+Comment: Cut down from Noto Sans JP, SC, TC and KR by tools/nx2/make_shared_fonts.py
+
 Files: dist/qt_themes/lichii/spotlight/fonts/Lexend-*.ttf
        tools/bug-reports-server/web/fonts/Lexend-*.woff2
 Copyright: 2018 The Lexend Project Authors (https://github.com/googlefonts/lexend)

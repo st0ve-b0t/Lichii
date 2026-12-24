@@ -446,25 +446,38 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         u8* const op_pointer = impl->device_memory.template GetPointer<u8>(op_cpu_addr);
         u8* const op_pointer_timestamp =
             impl->device_memory.template GetPointer<u8>(op_cpu_addr + 8);
-        auto& shadow = Tegra::Nx2MirrorShadow::Get();
+        auto& direct_words = Tegra::Nx2DirectReleaseWords::Get();
+        if (op_mirrored && direct_words.Contains(op_addr)) {
+            // The word got a direct release since the puller sent this one.
+            impl->Unregister(op_location);
+            return;
+        }
         if (op_pointer == nullptr) {
             // Unmapped since the report: nothing to write.
-        } else if (op_mirrored && shadow.Diverts(op_cpu_addr)) {
-            u32 guest;
-            std::memcpy(&guest, op_pointer, sizeof(guest));
-            shadow.Set(op_cpu_addr, static_cast<u32>(query_base->value), guest);
         } else if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
             const u64 timestamp = op.timestamp_captured ? op.timestamp : impl->gpu.GetTicks();
             if (op_pointer_timestamp != nullptr) {
                 std::memcpy(op_pointer_timestamp, &timestamp, sizeof(timestamp));
             }
-            std::memcpy(op_pointer, &query_base->value, sizeof(query_base->value));
+            VideoCommon::GpuSplit::Get().LandRelease(
+                op_cpu_addr, query_base->release_entry, [&](bool superseded) {
+                    // The newer release may be of the first word only.
+                    const size_t skip = superseded ? sizeof(u32) : 0;
+                    std::memcpy(op_pointer + skip,
+                                reinterpret_cast<const u8*>(&query_base->value) + skip,
+                                sizeof(query_base->value) - skip);
+                });
         } else {
-            u32 value = static_cast<u32>(query_base->value);
-            std::memcpy(op_pointer, &value, sizeof(value));
+            VideoCommon::GpuSplit::Get().LandRelease(
+                op_cpu_addr, query_base->release_entry, [&](bool superseded) {
+                    if (!superseded) {
+                        const u32 value = static_cast<u32>(query_base->value);
+                        std::memcpy(op_pointer, &value, sizeof(value));
+                    }
+                });
         }
         if (!op_mirrored && op_counter_type == QueryType::Payload) {
-            shadow.NoteDirectRelease(op_cpu_addr, op_addr);
+            direct_words.Note(op_addr);
         }
         Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
             op_cpu_addr, static_cast<u32>(query_base->value), query_base->release_entry);
@@ -541,25 +554,29 @@ void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 p
         }
     }
     u8* const pointer = impl->device_memory.template GetPointer<u8>(cpu_addr);
-    auto& shadow = Tegra::Nx2MirrorShadow::Get();
+    auto& direct_words = Tegra::Nx2DirectReleaseWords::Get();
+    if (mirrored && direct_words.Contains(addr)) {
+        // The word got a direct release since the puller sent this one.
+        return;
+    }
     if (pointer == nullptr) {
         // Unmapped: nothing to write.
-    } else if (mirrored && shadow.Diverts(cpu_addr)) {
-        u32 guest;
-        std::memcpy(&guest, pointer, sizeof(guest));
-        shadow.Set(cpu_addr, payload, guest);
     } else if (has_timestamp) {
         const u64 value = static_cast<u64>(payload);
         if (u8* const pointer_timestamp =
                 impl->device_memory.template GetPointer<u8>(cpu_addr + 8)) {
             std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
         }
-        std::memcpy(pointer, &value, sizeof(value));
+        VideoCommon::GpuSplit& split = VideoCommon::GpuSplit::Get();
+        split.LandRelease(cpu_addr, split.RunningEntry(),
+                          [&](bool) { std::memcpy(pointer, &value, sizeof(value)); });
     } else {
-        std::memcpy(pointer, &payload, sizeof(payload));
+        VideoCommon::GpuSplit& split = VideoCommon::GpuSplit::Get();
+        split.LandRelease(cpu_addr, split.RunningEntry(),
+                          [&](bool) { std::memcpy(pointer, &payload, sizeof(payload)); });
     }
     if (!mirrored) {
-        shadow.NoteDirectRelease(cpu_addr, addr);
+        direct_words.Note(addr);
     }
     Tegra::Nx2SemaphoreWaiters::Get().OnWrite(cpu_addr, payload);
     if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {

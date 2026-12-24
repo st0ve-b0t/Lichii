@@ -987,6 +987,7 @@ SystemResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::stri
     const auto result = impl->Load(*this, emu_window, filepath, params);
     if (result != SystemResultStatus::Success) {
         impl->game_online_play.reset();
+        Common::Nx2Activity::SetPhase(Common::Nx2Activity::Phase::None);
         Common::Nx2Activity::AddEvent(
             fmt::format("Loading failed: result {}", static_cast<u32>(result)));
         return result;

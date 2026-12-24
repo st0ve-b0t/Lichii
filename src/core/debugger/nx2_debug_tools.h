@@ -94,9 +94,10 @@ struct InputStep {
 [[nodiscard]] std::optional<HID::InjectedInput> InputAt(std::span<const InputStep> steps, u64 start,
                                                        u64 now);
 /// Guest-present intervals within [begin_ns, end_ns], using only retained ring timestamps;
-/// intervals_ms lists the last recent_limit of them.
+/// intervals_ms lists the last recent_limit of them. presents_ns gets the timestamps, oldest first.
 [[nodiscard]] nlohmann::json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns,
-                                          double refresh_hz, size_t recent_limit = 120);
+                                            double refresh_hz, size_t recent_limit = 120,
+                                            std::vector<s64>* presents_ns = nullptr);
 
 /// A PNG and its size.
 struct Png {

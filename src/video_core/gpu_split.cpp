@@ -545,15 +545,20 @@ void GpuSplit::Stop() {
     semaphore_writes.clear();
     semaphore_writes.reserve(1024);
     semaphore_writes_limit = 1024;
-    mirror_semaphore_writes.clear();
     early_passes.clear();
     last_pass_entry = 0;
     stream_checks.clear();
+    mixed_words.clear();
+    unordered_passes.clear();
+    back_unordered_passes.clear();
+    {
+        std::scoped_lock lock{landing_mutex};
+        last_landed.clear();
+    }
     order_open = false;
     order_entry = 0;
     ordered_done = 0;
     back_order_entry = 0;
-    mirror_semaphore_writes_limit = 1024;
     syncpoint_writes.fill({});
     last_any_write = 0;
     last_shim_write = 0;
@@ -737,19 +742,18 @@ void GpuSplit::NoteSemaphoreWrite(u64 device_address, u32 payload, bool known, b
         .known = known,
         .at_least = at_least,
         .fenced = landing != Landing::AtRun,
-        .ordered = landing == Landing::Ordered,        .sent_entry = EntryTag(last_entry_start),
-        .sent_known = known,
-        .sent_at_least = at_least,
+        .ordered = landing == Landing::Ordered,
+        .kinds = landing == Landing::Fenced ? KindFenced : KindAtOnce,
     };
     const u64 word = device_address & ~u64{3};
-    if (const auto mit = mirror_semaphore_writes.find(word);
-        mit != mirror_semaphore_writes.end() && MayLandOver(mit->second, landing)) {
-        write.LandUnder(mit->second);
-    }
     auto [it, inserted] = semaphore_writes.try_emplace(word, write);
     if (!inserted) {
+        write.kinds |= it->second.kinds;
         if (MayLandOver(it->second, landing)) {
             write.LandUnder(it->second);
+        }
+        if (write.kinds == (KindFenced | KindAtOnce) && it->second.kinds != write.kinds) {
+            mixed_words.insert(word);
         }
         it->second = write;
     }
@@ -765,78 +769,26 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedSemaphoreWriteAt(
                                 it->second.fenced, it->second.position};
 }
 
-void GpuSplit::NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known,
-                                        Landing landing) {
-    if (device_address % sizeof(u32) != 0) {
-        const u64 word = device_address & ~u64{3};
-        NoteMirrorSemaphoreWrite(word, 0, false, landing);
-        NoteMirrorSemaphoreWrite(word + sizeof(u32), 0, false, landing);
-        return;
-    }
-    if (mirror_semaphore_writes.size() >= mirror_semaphore_writes_limit) {
-        const u64 front_pos = FrontPosition(std::memory_order_acquire);
-        const u64 landed = fenced_landed.load(std::memory_order_acquire);
-        boost::unordered::erase_if(mirror_semaphore_writes, [front_pos, landed](const auto& entry) {
-            const SemaphoreWrite& w = entry.second;
-            return w.position <= front_pos && (!w.fenced || landed > w.entry);
-        });
-        mirror_semaphore_writes_limit =
-            std::max<size_t>(4096, mirror_semaphore_writes.size() * 2);
-    }
-    SemaphoreWrite write{
-        .position = write_position,
-        .entry = EntryTag(last_entry_start),
-        .payload = payload,
-        .known = known,
-        .at_least = false,
-        .fenced = landing != Landing::AtRun,
-        .ordered = landing == Landing::Ordered,        .sent_entry = EntryTag(last_entry_start),
-        .sent_known = known,
-        .sent_at_least = false,
-    };
-    const u64 word = device_address & ~u64{3};
-    if (const auto sit = semaphore_writes.find(word);
-        sit != semaphore_writes.end() && MayLandOver(sit->second, landing)) {
-        write.LandUnder(sit->second);
-    }
-    auto [it, inserted] = mirror_semaphore_writes.try_emplace(word, write);
-    if (!inserted) {
-        if (MayLandOver(it->second, landing)) {
-            write.LandUnder(it->second);
-        }
-        it->second = write;
-    }
-}
-
-std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedMirrorSemaphoreWriteAt(
-    u64 device_address) const {
-    const auto it = mirror_semaphore_writes.find(device_address & ~u64{3});
-    if (it == mirror_semaphore_writes.end() || InMemory(it->second)) {
-        return std::nullopt;
-    }
-    return QueuedSemaphoreWrite{it->second.payload, it->second.known, it->second.at_least,
-                                it->second.fenced, it->second.position};
-}
-
 std::optional<GpuSplit::StreamWord> GpuSplit::StreamWordAt(const Tegra::MemoryManager& memory,
                                                            GPUVAddr address,
                                                            u64 device_address) const {
     if (device_address % sizeof(u32) != 0 || memory.OverlapsSyncpointShim(address, sizeof(u32))) {
         return std::nullopt;
     }
-    // Of one entry the mirrored note names the value: NoteUnknownWrites hides it from the other.
-    const SemaphoreWrite* last = nullptr;
-    for (const auto* const writes : {&mirror_semaphore_writes, &semaphore_writes}) {
-        const auto it = writes->find(device_address);
-        if (it != writes->end() && (last == nullptr || it->second.position > last->position)) {
-            last = &it->second;
-        }
-    }
-    if (last == nullptr || !last->sent_known || InMemory(*last)) {
+    const auto it = semaphore_writes.find(device_address);
+    if (it == semaphore_writes.end() || InMemory(it->second)) {
         return std::nullopt;
     }
+    if (MixedReleases(device_address)) {
+        Count(g_acquire_stats.stream_mixed);
+        return std::nullopt;
+    }
+    if (!it->second.known) {
+        return std::nullopt;
+    }
+    const SemaphoreWrite* const last = &it->second;
     // A release the front did not note, sent after it, may be to the word.
-    if (!UnnotedReleasesLanded() && unnoted_releases_landed > last->sent_entry) {
+    if (!UnnotedReleasesLanded() && unnoted_releases_landed > last->entry) {
         return std::nullopt;
     }
     // Other writes sent after it, as SettledWordAt takes them.
@@ -849,12 +801,56 @@ std::optional<GpuSplit::StreamWord> GpuSplit::StreamWordAt(const Tegra::MemoryMa
     }
     return StreamWord{
         .payload = last->payload,
-        .at_least = last->sent_at_least,
+        .at_least = last->at_least,
         .unlanded = last->fenced,
-        .obscured = !last->known,
         .position = last->position,
         .entry = last->entry,
     };
+}
+
+void GpuSplit::ForgetLanded() {
+    // No release up to here is still to land.
+    const u64 landed = fenced_landed.load(std::memory_order_acquire);
+    boost::unordered::erase_if(last_landed,
+                               [landed](const auto& word) { return word.second < landed; });
+}
+
+void GpuSplit::NoteUnorderedPass(u64 device_address) {
+    const u64 word = device_address & ~u64{3};
+    const auto entry = UnlandedEntry(word);
+    if (!entry) {
+        return;
+    }
+    if (unordered_passes.size() >= 1024) {
+        boost::unordered::erase_if(unordered_passes,
+                                   [this](const auto& pass) { return !PassUnlanded(pass.second); });
+    }
+    if (u64& last = unordered_passes[word]; std::exchange(last, *entry) == *entry) {
+        return;
+    }
+    Defer(
+        [this, word, last = *entry] {
+            if (back_unordered_passes.size() >= 1024) {
+                boost::unordered::erase_if(back_unordered_passes, [this](const auto& pass) {
+                    return !PassUnlanded(pass.second);
+                });
+            }
+            back_unordered_passes[word] = last;
+        },
+        FastDrawNeutral, Writes::Noted);
+}
+
+u64 GpuSplit::OrderReduction(u64 device_address) {
+    const u64 ordered = OrderOnBack(OrderedWrite::Compute);
+    if (!OnBackThread() || back_unordered_passes.empty()) {
+        return ordered;
+    }
+    const auto it = back_unordered_passes.find(device_address & ~u64{3});
+    if (it == back_unordered_passes.end() || !PassUnlanded(it->second)) {
+        return ordered;
+    }
+    Count(g_acquire_stats.stream_reductions);
+    return std::max(ordered, it->second);
 }
 
 bool GpuSplit::OrderedAfterRelease(u64 device_address) const {
@@ -876,9 +872,7 @@ void GpuSplit::RunStreamChecks() {
         if (landed <= check.entry) {
             return false;
         }
-        const u32 guest = Common::AtomicRef<u32>{*check.word}.load(std::memory_order_relaxed);
-        const u32 now =
-            Tegra::Nx2MirrorShadow::Get().Read(check.device_address, guest).value_or(guest);
+        const u32 now = Common::AtomicRef<u32>{*check.word}.load(std::memory_order_relaxed);
         Count(g_acquire_stats.stream_checks);
         if (now < check.value) {
             Count(g_acquire_stats.stream_wrong);
@@ -888,14 +882,11 @@ void GpuSplit::RunStreamChecks() {
 }
 
 std::optional<u64> GpuSplit::UnlandedEntry(u64 word) const {
-    std::optional<u64> entry;
-    for (const auto* const writes : {&semaphore_writes, &mirror_semaphore_writes}) {
-        const auto it = writes->find(word);
-        if (it != writes->end() && it->second.fenced && !InMemory(it->second)) {
-            entry = std::max(entry.value_or(0), it->second.entry);
-        }
+    const auto it = semaphore_writes.find(word);
+    if (it == semaphore_writes.end() || !it->second.fenced || InMemory(it->second)) {
+        return std::nullopt;
     }
-    return entry;
+    return it->second.entry;
 }
 
 void GpuSplit::NoteChannelWord(const void* channel, u64 word, u64 entry) {
@@ -923,15 +914,12 @@ void GpuSplit::NoteChannelRelease(const void* channel, u64 device_address) {
 std::optional<u64> GpuSplit::OrderAfterPass(u64 word) const {
     // What lands by itself is every fenced write there. An ordered one runs before every write
     // ordered after it anyway, so passing on it asks for nothing more.
-    std::optional<u64> entry;
-    for (const auto* const writes : {&semaphore_writes, &mirror_semaphore_writes}) {
-        const auto it = writes->find(word);
-        if (it != writes->end() && it->second.fenced && !it->second.ordered &&
-            !InMemory(it->second)) {
-            entry = std::max(entry.value_or(0), it->second.entry);
-        }
+    const auto it = semaphore_writes.find(word);
+    if (it == semaphore_writes.end() || !it->second.fenced || it->second.ordered ||
+        InMemory(it->second)) {
+        return std::nullopt;
     }
-    return entry;
+    return it->second.entry;
 }
 
 u64 GpuSplit::NoteEarlyPass(const void* channel, u64 device_address, bool order) {
@@ -941,9 +929,7 @@ u64 GpuSplit::NoteEarlyPass(const void* channel, u64 device_address, bool order)
         return 0; // It landed meanwhile.
     }
     NoteChannelWord(channel, word, *entry);
-    if (AcquiresByStream()) {
-        last_pass_entry = std::max(last_pass_entry, *entry);
-    }
+    last_pass_entry = std::max(last_pass_entry, *entry);
     const auto after = OrderAfterPass(word);
     if (order) {
         Count(g_acquire_stats.early_passes);
@@ -1028,9 +1014,8 @@ void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
         .known = false,
         .at_least = false,
         .fenced = landing != Landing::AtRun,
-        .ordered = landing == Landing::Ordered,        .sent_entry = EntryTag(last_entry_start),
-        .sent_known = false,
-        .sent_at_least = false,
+        .ordered = landing == Landing::Ordered,
+        .kinds = 0,
     };
     SemaphoreWrite& slot = syncpoint_writes[id];
     if (!write.fenced && slot.fenced && !InMemory(slot)) {
@@ -1061,8 +1046,6 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
         }
         return SettledWord{memory.Read<u32>(address), std::nullopt};
     }
-    auto& shadow = Tegra::Nx2MirrorShadow::Get();
-    const bool diverted = shadow.Diverts(device_address);
     if (!UnnotedReleasesLanded()) {
         why = AcquireUnsettled::Unnoted;
         return std::nullopt;
@@ -1075,23 +1058,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
     const bool queue_semaphore_page = Tegra::Nx2InSemaphoreFirstPage(address);
     const u64 any_target =
         queue_semaphore_page ? other_target : (std::min)(last_any_write, write_position);
-    auto queued = QueuedSemaphoreWriteAt(device_address);
-    if (diverted) {
-        if (const auto mirrored = QueuedMirrorSemaphoreWriteAt(device_address)) {
-            if (!queued) {
-                queued = mirrored;
-            } else {
-                const bool mirror_newer = mirrored->position >= queued->position;
-                const auto& earlier = mirror_newer ? *queued : *mirrored;
-                auto merged = mirror_newer ? *mirrored : *queued;
-                if (!merged.fenced && earlier.fenced) {
-                    merged.known = false;
-                    merged.fenced = true;
-                }
-                queued = merged;
-            }
-        }
-    }
+    const auto queued = QueuedSemaphoreWriteAt(device_address);
     if (queued && (!queued->known || queued->at_least)) {
         why = AcquireUnsettled::Unknown;
         return std::nullopt;
@@ -1116,7 +1083,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
                 } else {
                     const u32 guest = memory.Read<u32>(address);
                     if (!Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
-                        *current_word = shadow.Read(device_address, guest).value_or(guest);
+                        *current_word = guest;
                     }
                 }
             }
@@ -1128,7 +1095,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
             } else {
                 const u32 guest = memory.Read<u32>(address);
                 if (!Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
-                    *cache_only_value = shadow.Read(device_address, guest).value_or(guest);
+                    *cache_only_value = guest;
                 }
             }
         }
@@ -1146,7 +1113,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
             if (current_word != nullptr) {
                 const u32 guest = memory.Read<u32>(address);
                 if (!Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
-                    *current_word = shadow.Read(device_address, guest).value_or(guest);
+                    *current_word = guest;
                 }
             }
             why = AcquireUnsettled::Fenced;
@@ -1159,7 +1126,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
         why = AcquireUnsettled::Writes;
         return std::nullopt;
     }
-    return SettledWord{shadow.Read(device_address, guest).value_or(guest), std::nullopt};
+    return SettledWord{guest, std::nullopt};
 }
 
 GpuSplit::FencedHold GpuSplit::TrackFencedWrite() {
@@ -2873,8 +2840,6 @@ void GpuSplit::ReportAcquire() {
     const u64 drain_queued = take(stats.drain_queued);
     const u64 queued_unknown = take(stats.queued_unknown);
     const u64 queued_unknown_met = take(stats.queued_unknown_met);
-    const u64 queued_mirrored = take(stats.queued_mirrored);
-    const u64 queued_mirrored_met = take(stats.queued_mirrored_met);
     const u64 trigger_not_met = take(stats.trigger_not_met);
     const u64 trigger_not_met_twice = take(stats.trigger_not_met_twice);
     const u64 valve_drains = take(stats.valve_drains);
@@ -2911,16 +2876,23 @@ void GpuSplit::ReportAcquire() {
     RunStreamChecks();
     const u64 stream_checked = take(stats.stream_checks);
     const u64 stream_wrong = take(stats.stream_wrong);
-    const u64 stream_drains = take(stats.stream_drains);
-    const u64 stream_waits = take(stats.stream_waits);
+    const u64 stream_mixed = take(stats.stream_mixed);
+    const u64 stream_reductions = take(stats.stream_reductions);
+    static u64 passes_before = 0;
+    const u64 stream_passes = stats.stream_passes.load(std::memory_order_relaxed);
+    const u64 stream_passed = stream_passes - std::exchange(passes_before, stream_passes);
     const u64 stream_short = take(stats.stream_short);
     if (AcquiresByStream() || stream_checked != 0) {
         LOG_INFO(HW_GPU,
-                 "Stream acquires in 10 s: {} passed that drained before, {} that waited for a "
-                 "fence, {} wait for a later release undrained; {} words read once the release "
+                 "Stream acquires in 10 s: {} equal or mask passed before the release's fence, {} "
+                 "wait for a later release undrained, {} left alone on {} words with both kinds of "
+                 "release; {} reductions waited for a release passed on, {} older releases kept off a "
+                 "newer one; {} words read once it "
                  "landed, {} of them held less than passed on (0, or few where the guest CPU "
                  "resets a word)",
-                 stream_drains, stream_waits, stream_short, stream_checked, stream_wrong);
+                 stream_passed, stream_short, stream_mixed, mixed_words.size(), stream_reductions,
+                 take(stats.stream_superseded),
+                 stream_checked, stream_wrong);
     }
     const u64 list_waits = take(stats.list_waits);
     const u64 list_wait_ns = take(stats.list_wait_ns);
@@ -2982,9 +2954,9 @@ void GpuSplit::ReportAcquire() {
              "Front waits for the back in 10 s by site: {}; acquire methods not met without a "
              "drain: {} ({} still not met after it, which drain again to release the fences); "
              "drains for a queued release of unknown value (a reduction or a counter) to a word memory "
-             "already meets: {} of {}; for one to a mirrored word whose fence has yet to run: {} of {}",
+             "already meets: {} of {}",
              sites.empty() ? "none" : sites, trigger_not_met, trigger_not_met_twice,
-             queued_unknown_met, queued_unknown, queued_mirrored_met, queued_mirrored);
+             queued_unknown_met, queued_unknown);
     const u64 qmd_valued = take(stats.qmd_valued);
     const u64 qmd_waits = take(stats.qmd_waits);
     const u64 qmd_late = take(stats.qmd_late);
@@ -3007,7 +2979,7 @@ void GpuSplit::ReportAcquire() {
         "queued: {}; {} takeovers; table lost: {} mappings, {} GPU-written or unmapped QMD, "
         "{} QMD written after the signal, {} release into a QMD read, {} too many waiting; QMD "
         "reduction bases: {} exact from a queued note, {} exact from memory, {} lower bound, "
-        "{} unknown ({} of them the syncpoint shim or a word mirrored releases go beside)",
+        "{} unknown ({} of them the syncpoint shim)",
         qmd_valued, qmd_waits, qmd_late, qmd_unvalued, qmd_inline_reads, qmd_patched_reads,
         qmd_takeovers, qmd_losses[0], qmd_losses[1], qmd_losses[2], qmd_losses[3], qmd_losses[4],
         bases[0], bases[1], bases[2], bases[3] + bases[4], bases[4]);

@@ -80,6 +80,13 @@ class LicensesFragment : Fragment() {
                 R.string.license_ffmpeg_text
             ),
             License(
+                R.string.license_noto_sans_cjk,
+                R.string.license_noto_sans_cjk_description,
+                R.string.license_noto_sans_cjk_link,
+                R.string.license_noto_sans_cjk_copyright,
+                R.string.license_noto_sans_cjk_text
+            ),
+            License(
                 R.string.license_opus,
                 R.string.license_opus_description,
                 R.string.license_opus_link,

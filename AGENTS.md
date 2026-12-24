@@ -26,14 +26,14 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 04005B902517C000 | Kirby Air Riders Global Test Ride |
 | 040057C02159A000 | Nintendo Switch 2 Welcome Tour |
 | 040004F027560000 | Orbitals Global Friends Pass |
-| 0400380020056000 | Raiders |
+| 0400380020056000 | Splatoon Raiders |
 | 0400D1D02399A000 | The Duskbloods network test |
 | 0400486024DEC000 | The Legend of Zelda: Ocarina of Time |
 | 0400245021D2C000 | Yoshi and the Mysterious Book |
 | 0400DDB020648000 | Cyberpunk 2077: Ultimate Edition |
 | 04009570209F8000 | Hogwarts Legacy |
 | 0100606026F12000 | Final Fantasy Resonance |
-| 0100B8A026F14000 | Final Fantasy Resonance (1.0.1) |
+| 0100B8A026F14000 | Final Fantasy Resonance (Asian release) |
 | 010038B015560000 | Final Fantasy Tactics - The Ivalice Chronicles (Switch 1) |
 | 01007E301AA90000 | Professor Layton and the New World of Steam (Switch 1) |
 | 0100EA80032EA000 | New Super Mario Bros. U Deluxe (Switch 1) |
@@ -43,7 +43,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0100152000022000 | Mario Kart 8 Deluxe (Switch 1) |
 | 0400152000022000 | Mario Kart 8 Deluxe - Nintendo Switch 2 Edition |
 | 040032B023CA4000 | Orbitals |
-| 0400921025B32000 | Sonic Frontiers (Switch 2 Edition) |
+| 0400921025B32000 | Sonic Frontiers Definitive Edition |
 | 04003F40232DE000 | Hyrule Warriors: Age of Imprisonment |
 | 010015100B514000 | Super Mario Bros. Wonder (Switch 1) |
 | 040015100B514001 | Super Mario Bros. Wonder - Nintendo Switch 2 Edition + Meetup in Bellabel Park |
@@ -67,6 +67,11 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 01003C700009C000 | Splatoon 2 (JP) |
 | 0100C2500FC20000 | Splatoon 3 (all regions) |
 | 01005D2011EA8000 | Kingdom Hearts: Melody of Memory (Switch 1) |
+| 010090C022978000 | Kingdom Hearts HD 1.5+2.5 ReMIX (Switch 1) |
+| 01000CA004DCA000 | Human: Fall Flat (Switch 1) |
+| 0100BDE00862A000 | Mario Tennis Aces (Switch 1) |
+| 010099C022B96000 | Super Mario Galaxy (Switch 1) |
+| 0100FD8022DAA000 | Super Mario Galaxy 2 (Switch 1) |
 | 0100F43008C44000 | Pokémon Legends Z-A |
 | 0400FF500E34A001 | Xenoblade Chronicles: Definitive Edition - Nintendo Switch 2 Edition |
 | 0400E95004038001 | Xenoblade Chronicles 2 - Nintendo Switch 2 Edition |
@@ -76,6 +81,13 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 040091C0232EE000 | Persona 3 Reload |
 | 040023502410A000 | Cronos: The New Dawn |
 | 0400FD8022DAA000 | Super Mario Galaxy 2 |
+| 0400FED0215A4000 | Star Wars Outlaws |
+| 0400101024F7A000 | Resident Evil 7 biohazard Gold Edition |
+| 0100ECD018EBE000 | Paper Mario: The Thousand-Year Door (Switch 1) |
+| 0100C3601518C000 | Sid Meier's Civilization VII (Switch 1) |
+| 0100DCA0064A6000 | Luigi's Mansion 3 (Switch 1) |
+| 0100000000001000 | HOME Menu |
+| 0100000000001009 | Mii editor applet |
 
 Add ids here when a report identifies a new game.
 

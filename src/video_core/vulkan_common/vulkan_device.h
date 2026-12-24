@@ -460,6 +460,13 @@ public:
         return GetDriverID() != VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
     }
 
+    /// Whether a reused command buffer keeps drawing through the task shader path when its last
+    /// recording ended on a pipeline with a task shader. AMD's RDNA4 driver did before 2.0.373
+    /// (Adrenalin 25.11.1), and crashed on the next draw of a pipeline with only a mesh shader.
+    bool HasStaleTaskDrawsInReusedCommandBuffers() const {
+        return stale_task_draws;
+    }
+
     /// Returns true for tile-based deferred renderers.
     bool IsTiler() const {
         switch (GetDriverID()) {
@@ -831,6 +838,12 @@ FN_MAX_LIMIT_LIST
     /// matrices of 16-bit floats, with compute subgroups forced to the guest's 32 lanes.
     bool IsCooperativeHmma16x16x16Supported() const {
         return cooperative_hmma_16x16x16;
+    }
+
+    /// Returns true if the driver's compiler crashes on chained 16x16x16 multiply-adds whose first
+    /// accumulator is built from one scalar, or that continue matrices from other blocks.
+    bool HasBrokenCooperativeHmmaChains() const {
+        return broken_cooperative_hmma_chains;
     }
 
     /// Returns true if the guest's HMMA can run through shared memory on 8x8x8 cooperative
@@ -1623,6 +1636,8 @@ private:
     bool cooperative_hmma_16x16x16{};          ///< HMMA runs on 16x16x16 matrices.
     bool cooperative_hmma_8x8x8{};             ///< HMMA runs on 8x8x8 matrices.
     bool cooperative_hmma_8x16x16{};           ///< HMMA runs on transposed 8x16x16 products.
+    bool broken_cooperative_hmma_chains{};       ///< Crashes compiling some chained HMMA.
+    bool stale_task_draws{};                     ///< Reused command buffers keep task draws.
     bool fp8_matrix_shapes{}; ///< 16x16x16 FP16 and FP8 matrices with FP32 results (fsr4-vk).
     bool is_integrated{};                      ///< Is GPU an iGPU.
     bool is_virtual{};                         ///< Is GPU a virtual GPU.

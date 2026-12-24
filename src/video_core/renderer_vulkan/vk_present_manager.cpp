@@ -8,6 +8,7 @@
 
 #include "common/display_hdr.h"
 #include "common/dkb_frame_trace.h"
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -275,6 +276,7 @@ Frame* PresentManager::GetRenderFrame() {
     }
     blocked_time.fetch_add((std::chrono::steady_clock::now() - waiting).count(),
                            std::memory_order_relaxed);
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::FreeFrame, waiting);
     frame->present_done.Reset();
     frame->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     frame->present_spacing = {};
@@ -726,7 +728,9 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     }
 
     if (host_vsync) {
+        const auto waiting = std::chrono::steady_clock::now();
         WaitForDisplay();
+        Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Acquire, waiting);
     }
     // Bounded like CopyToSwapchain: a surface that keeps going out of date (or an acquire that
     // keeps timing out) must not hold this frame for ever. The swapchain stays marked outdated,

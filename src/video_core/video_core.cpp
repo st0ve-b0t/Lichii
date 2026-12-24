@@ -26,6 +26,7 @@
 #include "video_core/nx2_mme_capture.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_refused_shaders.h"
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/renderer_base.h"
 #include "video_core/renderer_null/renderer_null.h"
@@ -74,6 +75,7 @@ void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_wi
     Core::GPUDirtyMemoryManager::count_collects = VideoCommon::BackX::g_verify;
     Tegra::Nx2ListIndirect::Stats::ReadSwitch();
     VideoCommon::GpuTrace::ReadSwitch();
+    VideoCore::Nx2RefusedShaders::Get().Clear();
 
     const auto nvdec_value = Settings::values.nvdec_emulation.GetValue();
     const bool use_nvdec = nvdec_value != Settings::NvdecEmulation::Off;

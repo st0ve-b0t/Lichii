@@ -6440,6 +6440,10 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             gpu_addr = solution->gpu_addr;
             cpu_addr = solution->cpu_addr;
             new_info.resources = solution->resources;
+            if (new_info.layer_stride == 0 && new_info.resources.layers > 1) {
+                new_info.layer_stride = overlap.info.layer_stride;
+                new_info.maybe_unaligned_layer_stride = overlap.info.maybe_unaligned_layer_stride;
+            }
             join_overlap_ids.push_back(overlap_id);
             join_copies_to_do.emplace_back(JoinCopy{false, overlap_id});
             return;

@@ -5,7 +5,7 @@ import { bytes, count, dayTime, plural } from "./format.js";
 import { logViewer } from "./log.js";
 import { button, buttonLink, copy, happened, iconButton, meter, openMenu, tile, time } from "./parts.js";
 import { uploadState } from "./reports.js";
-import { buildDetail, buildName, findBuild, gameName, gpuName, quote } from "./words.js";
+import { buildDetail, buildName, findBuild, gameName, gpuName, quote, reportKind } from "./words.js";
 
 const MANIFEST = "frame/manifest.jsonl";
 const MANIFEST_LIMIT = 4 << 20;
@@ -13,6 +13,7 @@ const THUMBS = 60;
 const MATCHED = {
   log: "Matched by the failure in this session's log",
   previous_log: "Matched by the failure in the previous session's log",
+  automatic: "Matched by the failure in this automatic report",
   person: "Put there by hand",
 };
 const STATE = { loading: "It was still loading", stuck: "It was frozen", menu: "No game was running", paused: "It was paused" };
@@ -34,11 +35,12 @@ const row = (name, value, ...below) => value && h("div", {}, h("dt", {}, name), 
 
 function summary(ctx, report) {
   const bundle = object(report.summary.bundle);
+  const automatic = object(report.summary.automatic);
   const system = object(bundle.system);
   const pace = object(bundle.frame_times);
   const build = findBuild(ctx.builds, report.build);
   const threads = number(system.threads);
-  const memory = number(system.ram_mib);
+  const memory = number(system.ram_mib) ?? (number(automatic.memory_gib) || 0) * 1024;
   const mods = array(report.summary.mods).map(object).filter((m) => m.type === "mod" && m.enabled === true).map((m) => text(m.name)).filter(Boolean);
   const problem = report.problem;
   return h("section", { class: "grow" }, h("h2", { class: "summary-title" }, "Summary"), h("dl", { class: "summary" },
@@ -47,7 +49,7 @@ function summary(ctx, report) {
     row("Build", buildName(build), buildName(build) !== clean(build.tag) && clean(build.tag)),
     row("Game", report.game ? [clean(report.game.version), modsText(report.summary.mods), STATE[report.game_state]?.toLowerCase()].filter(Boolean).join(", ") || gameName(report.game) : "No game was running", report.game && clean(report.game.program_id), mods.length > 0 && `Mods: ${mods.slice(0, 5).join(", ")}${mods.length > 5 ? ` and ${mods.length - 5} more` : ""}`),
     row("Graphics card", gpuName(report.gpu?.name) || "Unknown", [report.gpu?.driver && `Driver ${clean(report.gpu.driver)}`, report.gpu?.api && `Vulkan ${clean(report.gpu.api)}`].filter(Boolean).join(", ")),
-    row("System", [clean(report.platform.os_version || report.platform.os), text(system.cpu)].filter(Boolean).join(", "), [threads && `${threads} threads`, memory && `${Math.round(memory / 1024)} GiB RAM`].filter(Boolean).join(", ")),
+    row("System", [clean(report.platform.os_version || report.platform.os), text(system.cpu) || text(automatic.cpu)].filter(Boolean).join(", "), [threads && `${threads} threads`, memory && `${Math.round(memory / 1024)} GiB RAM`].filter(Boolean).join(", ")),
     number(pace.frames) > 0 && number(pace.fps) !== null && row(`Last ${number(pace.seconds) ?? 10} seconds`, `${number(pace.fps).toFixed(1)} fps${number(pace.stutters) === null ? "" : `, ${plural(pace.stutters, "stutter")}`}`,
       number(pace.p99_ms) !== null && `Slowest 1% of frames take ${pace.p99_ms.toFixed(1)} ms`)));
 }
@@ -113,6 +115,27 @@ function frameCapture(report) {
       h("p", { class: "dropped quiet" }, icon("info", 15), h("span", { class: "untrusted" }, `${count(d.files)} ${text(d.what) || "files"} (${bytes(d.bytes)}) were left out${d.reason === "size limit" ? " to keep the ZIP under its size limit" : ""}.`))));
 }
 
+/** An automatic report has no ZIP, log or screenshot: only where it failed. */
+function automaticFailure(report) {
+  const failure = object(object(report.summary.automatic).failure);
+  const frames = array(failure.frames).map(object);
+  const code = text(object(report.summary.automatic).code);
+  return h("section", { class: "grow" }, h("h2", { class: "summary-title" }, "Failure"), h("div", { class: "panel" },
+    h("div", { class: "panel-head" }, icon("warning-circle", 18, "accent-light"), h("span", { class: "strong untrusted" }, text(failure.title), text(failure.thread) && ` on thread ${text(failure.thread)}`),
+      h("span", { class: "grow" }), h("span", { class: "mono quiet untrusted" }, code)),
+    frames.length > 0 && h("ol", { class: "frames", start: 0 }, frames.map((f, i) => h("li", { class: i ? "" : "hot" },
+      h("span", { class: "index" }, i), h("span", { class: "untrusted" }, text(f.module)), h("span", { class: "grow" }), h("span", { class: "where" }, `+${text(f.offset)}`)))),
+    h("div", { class: "panel-foot" }, h("span", { class: "quiet" }, "An automatic report has no log, screenshot or ZIP."))));
+}
+
+function automaticSettings(report) {
+  const list = Object.entries(object(object(report.summary.automatic).settings)).filter(([, value]) => typeof value !== "object");
+  return h("section", { class: "section" }, h("div", { class: "section-head" }, h("h2", {}, "Changed settings"), h("span", { class: "grow" }), list.length > 0 && h("span", { class: "quiet" }, `${count(list.length)} changed`)),
+    list.length ? h("ul", { class: "settings" }, list.map(([name, value]) => h("li", {},
+      h("div", { class: "two grow" }, h("span", { class: "mono untrusted" }, clean(name))), h("div", { class: "two value" }, h("span", { class: "strong untrusted" }, clean(String(value)))))))
+      : h("p", { class: "body" }, "Every setting that affects games was at its default."));
+}
+
 function settings(report) {
   const list = array(report.summary.settings);
   return h("section", { class: "section" }, h("div", { class: "section-head" }, h("h2", {}, "Changed settings"), h("span", { class: "grow" }), list.length > 0 && h("span", { class: "quiet" }, `${count(list.length)} changed`)),
@@ -146,12 +169,13 @@ function waiting(ctx, report) {
 
 export async function reportPage(ctx, id) {
   const report = await get(`/reports/${encodeURIComponent(id)}`);
+  const automatic = report.kind !== "manual";
   const ready = report.zip.reading === "done" && report.state === "received";
   const written = clean(report.description).trim();
   const long = written.length > 120 || written.includes("\n");
-  const title = !written ? `Report ${report.id}` : long ? `“${written.replace(/\s+/g, " ").slice(0, 110).trim()}…”` : quote(written);
+  const title = automatic ? text(object(object(report.summary.automatic).failure).title) || `Report ${report.id}` : !written ? `Report ${report.id}` : long ? `“${written.replace(/\s+/g, " ").slice(0, 110).trim()}…”` : quote(written);
   const download = report.zip.stored && !report.upload && buttonLink(`Download ZIP, ${bytes(report.zip.bytes)}`, zipPath(report.id), { kind: "primary", icon: "download-simple", download: true });
-  const pin = iconButton("push-pin", report.pinned ? "Unpin" : "Pin, so the ZIP is never deleted to make room", { "aria-pressed": String(report.pinned), "data-key": "pin", on: { click: quickly(() => setPinned(ctx, report, !report.pinned)) } }, report.pinned ? "on" : "");
+  const pin = !automatic && iconButton("push-pin", report.pinned ? "Unpin" : "Pin, so the ZIP is never deleted to make room", { "aria-pressed": String(report.pinned), "data-key": "pin", on: { click: quickly(() => setPinned(ctx, report, !report.pinned)) } }, report.pinned ? "on" : "");
   const menu = iconButton("dots-three", "More actions", { "aria-haspopup": "menu", "aria-expanded": "false", "data-key": "menu", on: { click: (event) => openMenu(event.currentTarget, [
     ["Move to a problem", "arrows-in", quickly(() => moveReport(ctx, report))],
     ["Make this a problem", "arrows-out", () => newProblem(ctx, report)],
@@ -160,18 +184,18 @@ export async function reportPage(ctx, id) {
   return {
     title: report.id,
     page: "report",
-    refresh: report.upload || report.zip.reading === "pending" ? 5e3 : 0,
+    refresh: automatic ? 0 : report.upload || report.zip.reading === "pending" ? 5e3 : 0,
     data: report,
     nodes: [
       h("nav", { class: "crumbs", "aria-label": "Breadcrumb" }, h("a", { href: back[0], class: "untrusted" }, icon("arrow-left", 16), h("span", { class: "clip" }, back[1])), h("span", { class: "slash", "aria-hidden": "true" }, "/"), h("span", { class: "strong" }, report.id)),
       h("div", { class: "report-head" }, h("div", { class: "grow" },
-        h("div", { class: "meta" }, happened("player"), h("span", { class: "soft untrusted" }, gameName(report.game)), h("span", { class: "soft" }, dayTime(report.upload_started_at)), h("span", { class: "soft" }, "Sent with Ctrl+F12"),
+        h("div", { class: "meta" }, happened(reportKind(report)), h("span", { class: "soft untrusted" }, gameName(report.game)), h("span", { class: "soft" }, dayTime(report.upload_started_at)), h("span", { class: "soft" }, automatic ? "Sent automatically" : "Sent with Ctrl+F12"),
           h("span", { class: "quiet" }, `${report.upload ? "Expires" : "Kept until"} ${dayTime(report.expires_at)}`)),
         h("h1", { class: "untrusted" }, title)),
       h("div", { class: "actions" }, download, button("Copy ID", { icon: "copy", on: { click: () => copy(report.id, "Copied the report ID") } }), pin, menu,
         iconButton("trash", "Delete this report", { on: { click: () => deleteReport(ctx, report) } }))),
       long && h("section", { class: "written card" }, h("h2", { class: "sr" }, "What the player wrote"), h("p", { class: "body untrusted lines" }, written)),
-      !ready ? h("div", { class: "overview" }, waiting(ctx, report), summary(ctx, report)) : [
+      automatic ? [h("div", { class: "overview" }, automaticFailure(report), summary(ctx, report)), h("div", { class: "lower" }, automaticSettings(report))] : !ready ? h("div", { class: "overview" }, waiting(ctx, report), summary(ctx, report)) : [
         h("div", { class: "overview" }, screenshotOf(report), summary(ctx, report)),
         frameCapture(report),
         h("div", { class: "lower" }, logViewer(report), settings(report)),

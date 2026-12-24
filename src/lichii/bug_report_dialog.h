@@ -87,14 +87,24 @@ public:
     void ShowSaved(const QString& text);
     void ShowCancelled();
     void ShowFailed(const QString& text, bool can_retry);
+    /// An automatic report that goes in a few seconds (Paper: 10 · Lichii · After a crash).
+    void ShowReporting(const QString& what_happened, int seconds);
+    void ShowReported(const QString& what_was_reported, const QString& id);
 
     /// Whether it shows a report that is not finished.
     bool IsBusy() const;
+    /// The game shows nothing new. Nothing is sent.
+    void ShowStuck(const QString& heading, const QString& body);
+    /// Takes the place of ShowStuck if the player hasn't closed it.
+    void ShowMovesAgain(const QString& heading, const QString& body);
+    void HideStuck();
 
 signals:
     void CancelRequested();
     void RetryRequested();
     void OpenFolderRequested();
+    void ViewRequested();
+    void ReportRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -103,7 +113,19 @@ protected:
 private:
     class Track;
     class IdRow;
-    enum class Kind { Preparing, Sending, Waiting, Sent, Saved, Cancelled, Failed };
+    enum class Kind {
+        Preparing,
+        Sending,
+        Waiting,
+        Sent,
+        Saved,
+        Cancelled,
+        Failed,
+        Reporting,
+        Reported,
+        Stuck,
+        MovesAgain
+    };
 
     void Present(Kind kind, const QString& title, const QString& text, const QString& id);
     void ApplyScale();
@@ -125,5 +147,7 @@ private:
     QWidget* actions{};
     Spotlight::PillButton* retry{};
     Spotlight::PillButton* open_folder{};
+    Spotlight::PillButton* view{};
+    Spotlight::PillButton* report{};
     Spotlight::PillButton* cancel{};
 };

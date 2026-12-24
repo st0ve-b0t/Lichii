@@ -90,8 +90,10 @@ private:
     nlohmann::json report;
     nlohmann::json system_report;
     nlohmann::json mods;
+    nlohmann::json mod_files;
     nlohmann::json frame_times;
     nlohmann::json activity;
+    nlohmann::json refused_shaders;
     nlohmann::json frame_history;
     nlohmann::json memory;
     nlohmann::json incomplete = nlohmann::json::array();
