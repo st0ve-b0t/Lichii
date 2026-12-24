@@ -151,6 +151,39 @@
           "ee2f3d785bab823201f8486fc967af61"
         ]
       }
+    },
+    {
+      "id": "mesh-fallback",
+      "source": "generated",
+      "generator": "--gpu-trace-sample-mesh",
+      "arguments": ["--setting", "mesh_shaders=2"],
+      "description": "eden-cli --gpu-trace-sample-mesh: a mesh program draws half of the draws trace's quads, on the compute fallback (mesh_shaders 2): the same frames as the draws trace",
+      "expected": {
+        "lavapipe": [
+          "469b24e54713a0d4fd14cce985dd58a0",
+          "7f9381d13e5a66125a504cd061155bef",
+          "c2ad0e067b62ebe6fceffac8444c32f3",
+          "ee2f3d785bab823201f8486fc967af61"
+        ]
+      }
+    },
+    {
+      "id": "mesh-fallback-unlent",
+      "source": "generated",
+      "generator": "--gpu-trace-sample-mesh",
+      "environment": {
+        "EDEN_NX2_UNLENT_MESH_EMULATION": "1"
+      },
+      "arguments": ["--setting", "mesh_shaders=2"],
+      "description": "The mesh trace with its emulated draws sent to GPURender (EDEN_NX2_UNLENT_MESH_EMULATION=1): the same frames",
+      "expected": {
+        "lavapipe": [
+          "469b24e54713a0d4fd14cce985dd58a0",
+          "7f9381d13e5a66125a504cd061155bef",
+          "c2ad0e067b62ebe6fceffac8444c32f3",
+          "ee2f3d785bab823201f8486fc967af61"
+        ]
+      }
     }
   ]
 }

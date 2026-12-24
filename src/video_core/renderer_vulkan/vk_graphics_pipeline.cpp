@@ -22,6 +22,7 @@
 
 #include "common/bit_field.h"
 #include "common/cityhash.h"
+#include "common/critical_path.h"
 #include "common/zstd_compression.h"
 #include "video_core/renderer_vulkan/fast_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
@@ -3876,15 +3877,20 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         // (Scheduler::OpenHoistSlot). A program that writes buffers or images stays in its
         // place: an earlier draw of the pass could read them.
         const bool hoists{HoistsMeshDispatches() && !writes_storage};
+        scheduler.KeepHoistSlots(MeshHoistSwitch().On());
         if (hoists && IsBuilt() && !mesh_reads_target &&
             scheduler.CanHoist(framebuffer)) {
             scheduler.Hoist(std::move(dispatch));
+            ++g_unlent_draw_costs.mesh_hoisted;
         } else {
+            ++g_unlent_draw_costs.mesh_in_place;
             scheduler.RequestOutsideRenderPassOperationContext();
             if (!IsBuilt()) {
                 scheduler.Record([this](vk::CommandBuffer) {
                     const VideoCommon::Nx2Profile::Scope scope{
                         VideoCommon::Nx2Profile::Zone::PipelineWait};
+                    const Common::CriticalPath::WaitScope waiting{
+                        Common::CriticalPath::Site::PipelineBuild};
                     build->Wait(!worker_only_build);
                 });
             }
@@ -3930,6 +3936,10 @@ void GraphicsPipeline::RecordPreparedBinding(const PreparedBinding& binding) {
     RecordBinding(binding, binding.descriptors ? binding.descriptors->data() : nullptr);
 }
 
+bool GraphicsPipeline::HoistsMeshDispatches() const noexcept {
+    return mesh_emulation.has_value() && (device.IsMoltenVK() || MeshHoistSwitch().On());
+}
+
 void GraphicsPipeline::RecordMeshEmulationDraw() {
     // The cell of the dispatch ConfigureDraw recorded for this draw, if dispatches are hoisted.
     scheduler.Record([this, draws_cell = std::move(pending_mesh_draws)](vk::CommandBuffer cmdbuf) {
@@ -3966,6 +3976,8 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
         scheduler.Record([this](vk::CommandBuffer) {
             const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PipelineWait};
             const auto begin = std::chrono::steady_clock::now();
+            const Common::CriticalPath::WaitScope waiting{
+                Common::CriticalPath::Site::PipelineBuild};
             build->Wait(!worker_only_build);
             hold_time_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - begin)

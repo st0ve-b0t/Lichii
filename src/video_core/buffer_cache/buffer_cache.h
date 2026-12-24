@@ -24,6 +24,7 @@
 #endif
 #include <fmt/ranges.h>
 
+#include "common/critical_path.h"
 #include "common/range_sets.inc"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/compute_write_grid.h"
@@ -34,6 +35,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_cmdpage_diag.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/texture_cache/util.h"
@@ -1259,6 +1261,8 @@ void BufferCache<P>::PlayUnlentReadDownload(
             tick = queued ? runtime.QueueForHostRead() : runtime.SubmitForHostRead();
         }
         download.pending->staging = staging;
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::ReadRecorded,
+                                     reinterpret_cast<u64>(download.pending.get()));
         download.pending->tick.store(tick, std::memory_order_release);
         download.pending->tick.notify_all();
     }
@@ -1300,7 +1304,11 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
     if (pending) {
         lock.unlock();
         const u64 wait_start = VideoCore::AsyncReadback::Now();
-        pending->tick.wait(0, std::memory_order_acquire);
+        {
+            const Common::CriticalPath::WaitScope waiting{
+                Common::CriticalPath::Site::ReadRecorded, reinterpret_cast<u64>(pending.get())};
+            pending->tick.wait(0, std::memory_order_acquire);
+        }
         VideoCore::ReadBackSites::t_split.record_ns = VideoCore::AsyncReadback::Now() - wait_start;
         const u64 resolved = pending->tick.load(std::memory_order_acquire);
         if (resolved != 0 && resolved != ~u64{0} && !runtime.IsFree(resolved)) {
@@ -1308,6 +1316,9 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         }
         waited = (std::max)(VideoCore::AsyncReadback::Now() - wait_start, u64{1});
         VideoCore::AsyncReadback::CountHostWait(waited);
+        if (VideoCore::AsyncReadback::t_reading) {
+            DelayProbe::At<DelayProbe::Place::Reads>();
+        }
         lock.lock();
         if (resolved == 0 || resolved == ~u64{0}) {
             return waited;
@@ -1319,6 +1330,9 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         runtime.WaitForHostRead(tick);
         waited = (std::max)(VideoCore::AsyncReadback::Now() - wait_start, u64{1});
         VideoCore::AsyncReadback::CountHostWait(waited);
+        if (VideoCore::AsyncReadback::t_reading) {
+            DelayProbe::At<DelayProbe::Place::Reads>();
+        }
         lock.lock();
     }
     WriteReadDownloads(tick, VideoCore::AsyncReadback::t_reading

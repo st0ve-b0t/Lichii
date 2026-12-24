@@ -110,6 +110,7 @@ add_library(video_core STATIC
     macro.h
     macro_memo.h
     macro_turing.h
+    macro_turing_direct.h
     fence_manager.h
     frame_gen_choice.h
     front_qmd.h
@@ -121,7 +122,9 @@ add_library(video_core STATIC
     gpu_split.h
     gpu_thread.cpp
     gpu_thread.h
+    gpu_trace/guest_order.h
     gpu_trace/map_log.h
+    gpu_trace/read_ahead.h
     gpu_trace/recorder.cpp
     gpu_trace/recorder.h
     gpu_trace/replay.cpp
@@ -130,8 +133,10 @@ add_library(video_core STATIC
     gpu_trace/sample.h
     gpu_trace/state.cpp
     gpu_trace/state.h
+    gpu_trace/thread_times.h
     gpu_trace/trace_file.cpp
     gpu_trace/trace_file.h
+    gpu_trace/written_words.h
     guest_memory.h
     host_vsync.cpp
     host_vsync.h
@@ -147,8 +152,11 @@ add_library(video_core STATIC
     nx2.h
     nx2_ab_cycle.cpp
     nx2_ab_cycle.h
+    nx2_timed_test.h
     nx2_back_idle_trace.cpp
     nx2_back_idle_trace.h
+    nx2_release_trace.cpp
+    nx2_release_trace.h
     nx2_list_macro_trace.cpp
     nx2_list_macro_trace.h
     nx2_mme_capture.cpp
@@ -156,18 +164,22 @@ add_library(video_core STATIC
     nx2_cmdpage_diag.h
     nx2_debug_control.cpp
     nx2_debug_control.h
+    nx2_delay_probe.h
     nx2_refused_shaders.cpp
     nx2_refused_shaders.h
     nx2_fast_draw.cpp
     nx2_fast_draw.h
+    nx2_front_macros.h
     nx2_list_indirect.h
     nx2_list_indirect_stats.h
+    nx2_list_reads.h
     nx2_owed_words.h
     nx2_profile.h
     nx2_render_view.cpp
     nx2_render_view.h
     nx2_stutter_trace.cpp
     nx2_stutter_trace.h
+    nx2_list_wait_trace.h
     nx2_perf.h
     nx2_async_readback.h
     read_back_sites.h
@@ -290,6 +302,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_fence_manager.h
     renderer_vulkan/vk_frame_dump.cpp
     renderer_vulkan/vk_frame_dump.h
+    renderer_vulkan/vk_gpu_delay.cpp
+    renderer_vulkan/vk_gpu_delay.h
     renderer_vulkan/vk_graphics_pipeline.cpp
     renderer_vulkan/vk_graphics_pipeline.h
     renderer_vulkan/vk_multi_range_buffer.cpp

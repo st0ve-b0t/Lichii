@@ -87,6 +87,7 @@ public:
         /// When an unmet poll last drained (CanResumeAcquire)
         std::chrono::steady_clock::time_point last_drain;
         bool reported; ///< The 2 s warning was logged
+        bool valve_put_off{}; ///< EDEN_NX2_ACQUIRE_VALVE_LONG put the next valve drain off
 
         [[nodiscard]] bool Matches(u32 current) const;
         /// Whether it waits for the word to reach `value` (greater or equal).
@@ -96,6 +97,10 @@ public:
     /// The last entry of the split whose fenced release an acquire of this channel passed on
     /// before it landed (GpuSplit::NoteEarlyPass).
     u64 passed_entry{};
+
+    /// Whether CanResumeAcquire last found the acquire met by a release that was sent but has yet
+    /// to land (for the traces: no other thread ended the wait).
+    bool met_by_sent{};
 
     Puller() = default;
     /// Leaves the semaphore waiters, so a channel torn down mid-wait leaves no slot (and no host

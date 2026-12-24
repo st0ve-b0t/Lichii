@@ -14,6 +14,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_release_trace.h"
 
 namespace VideoCommon::BackIdleTrace {
 
@@ -127,7 +128,7 @@ struct LongWaits {
     void Log(u64 frames) {
         static constexpr std::array<const char*, static_cast<size_t>(Progress::Count)> names{
             "guest submission", "other guest command", "semaphore word in memory",
-            "GPU release", "list copy"};
+            "GPU release", "release sent, not landed", "list copy"};
         const auto per_frame = [frames](u64 ns) {
             return frames == 0 ? 0.0
                                : static_cast<double>(ns) / 1e6 / static_cast<double>(frames);
@@ -202,6 +203,7 @@ void NoteGpuWork(u64 tick) {
 }
 
 void NoteGpuDone(u64 tick) {
+    ReleaseTrace::NoteDone(tick);
     if (Enabled()) {
         std::scoped_lock lk{gpu_mutex};
         gpu_done = std::max(gpu_done, std::min(tick, gpu_sent));
@@ -313,6 +315,7 @@ void NoteBackIdle(u64 begin, u64 end) {
              ms(total) / seconds, per_frame(total), frames, states, periods[0], periods[1],
              periods[2], periods[3]);
     long_waits.Log(frames);
+    ReleaseTrace::Log(frames);
     idle_ns = {};
     periods = {};
     window_start = end;

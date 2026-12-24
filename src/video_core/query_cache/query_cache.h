@@ -24,6 +24,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_release_trace.h"
 #include "video_core/query_cache/bank_base.h"
 #include "video_core/query_cache/frame_trace.h"
 #include "video_core/query_cache/query_base.h"
@@ -278,6 +279,7 @@ template <typename Traits>
 void QueryCacheBase<Traits>::BindToChannel(s32 id) {
     VideoCommon::ChannelSetupCaches<VideoCommon::ChannelInfo>::BindToChannel(id);
     impl->runtime.Bind3DEngine(maxwell3d);
+    ReleaseTrace::BindChannel(id);
 }
 
 template <typename Traits>
@@ -356,6 +358,9 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     if (is_fence) {
         query->flags |= QueryFlagBits::IsFence;
     }
+    if (streamer->HasUnsyncedQueries()) {
+        ReleaseTrace::NoteReport();
+    }
     QueryLocation query_location{};
     query_location.stream_id.Assign(static_cast<u32>(streamer_id));
     query_location.query_id.Assign(static_cast<u32>(new_query_id));
@@ -403,6 +408,9 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         const size_t asid = op.asid;
         const QueryType op_counter_type = static_cast<QueryType>(op.counter_type);
         const bool op_mirrored = op.mirrored;
+        if (True(op.query->flags & QueryFlagBits::IsFence)) {
+            ReleaseTrace::NoteLanded(op_cpu_addr);
+        }
         const u64 op_report_size = op.wide ? 16 : 4;
         const QueryLocation op_location = op.location;
         QueryBase* const query_base = op.query;
@@ -497,7 +505,9 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     std::function<void()> operation(operation_body);
     if (is_fence) {
         VideoCore::g_signaling_query_report_fence = true;
+        ReleaseTrace::NoteRelease(cpu_addr);
         impl->rasterizer.SignalFence(std::move(operation));
+        ReleaseTrace::NoteReleaseFenced(cpu_addr);
         VideoCore::g_signaling_query_report_fence = false;
     } else if (!held) {
         impl->rasterizer.SyncOperation(std::move(operation));

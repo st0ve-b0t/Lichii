@@ -20,6 +20,7 @@
 #include <queue>
 
 #include "common/common_types.h"
+#include "common/critical_path.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -29,6 +30,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/nx2_async_readback.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/rasterizer_interface.h"
@@ -216,6 +218,7 @@ private:
             const bool wake = fence_thread_waiting;
             guard.unlock();
             if (wake) {
+                Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeFence);
                 cv.notify_one();
             }
         }
@@ -326,6 +329,7 @@ public:
                 wake = !fences.empty() && fence_thread_waiting;
             }
             if (wake) {
+                Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeFence);
                 cv.notify_one();
             }
         }
@@ -402,6 +406,8 @@ public:
             std::atomic<bool> wait_finished{};
             std::function<void()> func([&] {
                 std::scoped_lock lk(wait_mutex);
+                Common::CriticalPath::Signal(Common::CriticalPath::Channel::FenceDone,
+                                             reinterpret_cast<u64>(&wait_finished));
                 wait_finished.store(true, std::memory_order_relaxed);
                 wait_cv.notify_one();
             });
@@ -411,6 +417,8 @@ public:
             // so waiting here without submitting deadlocks (Ocarina of Time entering gameplay).
             SubmitDeferredWork();
             std::unique_lock lk(wait_mutex);
+            const Common::CriticalPath::WaitScope waiting{
+                Common::CriticalPath::Site::FenceDone, reinterpret_cast<u64>(&wait_finished)};
             wait_cv.wait(
                 lk, [&wait_finished] { return wait_finished.load(std::memory_order_relaxed); });
         }
@@ -512,6 +520,7 @@ private:
 
     void ReleaseThreadFunc(std::stop_token stop_token) {
         Common::SetCurrentThreadName("GPUFencingThread");
+        Common::CriticalPath::NameThread(Common::CriticalPath::Role::Fencing);
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         Common::SetCurrentThreadToPerformanceCores();
         if (Settings::values.pin_gpu_threads.GetValue()) {
@@ -546,6 +555,10 @@ private:
         while (!stop_token.stop_requested()) {
             {
                 std::unique_lock lock(guard);
+                std::optional<Common::CriticalPath::WaitScope> waiting;
+                if (fences.empty()) {
+                    waiting.emplace(Common::CriticalPath::Site::FenceQueue);
+                }
                 const auto can_release = [&] {
                     fence_thread_waiting = !stop_token.stop_requested() && fences.empty();
                     if (fence_thread_waiting && fence_thread_sleep_hook) {
@@ -569,12 +582,21 @@ private:
             if (!batch.front().fence->IsStubbed()) {
                 WaitFence(batch.front().fence);
             }
+            const Common::CriticalPath::WorkScope releasing{
+                Common::CriticalPath::Site::FenceRelease};
             {
                 std::unique_lock lock(guard);
                 while (batch.size() < MaxBatch && !fences.empty() &&
                        (fences.front()->IsStubbed() || IsFenceSignaled(fences.front()))) {
                     take_front();
                 }
+            }
+            if (VideoCommon::DelayProbe::Switch<VideoCommon::DelayProbe::Place::Releases>().On() &&
+                std::ranges::any_of(batch,
+                                    [](const Released& r) { return !r.fence->IsStubbed(); })) {
+                // Fences passed meanwhile wait for the next batch: each lands one to two delays
+                // late, never less.
+                VideoCommon::DelayProbe::Delay(VideoCommon::DelayProbe::Place::Releases);
             }
             if (!batch.empty()) {
                 VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);

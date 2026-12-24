@@ -19,6 +19,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/critical_path.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -142,6 +143,8 @@ std::size_t PooledBytes() noexcept {
 
 } // namespace CommandWordsPool
 
+namespace CriticalPath = Common::CriticalPath;
+
 namespace {
 
 void CopierPause() {
@@ -180,6 +183,7 @@ public:
             return 0;
         }
         jobs[queued % Capacity] = job;
+        CriticalPath::Signal(CriticalPath::Channel::SnapshotQueue, queued + 1);
         published.store(queued + 1, std::memory_order_seq_cst);
         if (sleeping.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
@@ -190,6 +194,10 @@ public:
 
     /// Waits until job `number` and the ones before it ran.
     void WaitFor(u64 number) const {
+        if (completed.load(std::memory_order_acquire) >= number) {
+            return;
+        }
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::FrontSnapshot, number};
         for (u32 spins = 0;; ++spins) {
             const u64 done = completed.load(std::memory_order_acquire);
             if (done >= number) {
@@ -216,11 +224,16 @@ private:
 
     void Loop(std::stop_token token) {
         Common::SetCurrentThreadName("GPUSnapshot");
+        CriticalPath::NameThread(CriticalPath::Role::Snapshot);
         Common::PinCurrentThread(Common::PinnedRole::GuestCore);
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         u64 done = 0;
         while (!token.stop_requested()) {
             u64 available = published.load(std::memory_order_acquire);
+            std::optional<CriticalPath::WaitScope> waiting;
+            if (available == done) {
+                waiting.emplace(CriticalPath::Site::SnapshotQueue, done + 1);
+            }
             for (u32 spins = 0; available == done && spins < 2048; ++spins) {
                 CopierPause();
                 available = published.load(std::memory_order_acquire);
@@ -235,8 +248,10 @@ private:
                 sleeping.store(false, std::memory_order_relaxed);
                 continue;
             }
+            waiting.reset();
             for (; done != available; ++done) {
                 Copy(jobs[done % Capacity]);
+                CriticalPath::Signal(CriticalPath::Channel::SnapshotDone, done + 1);
                 completed.store(done + 1, std::memory_order_release);
                 completed.notify_all();
             }
@@ -367,11 +382,21 @@ void DmaPusher::NoteResumed() const {
     using VideoCommon::BackIdleTrace::Progress;
     if (pending_list_tick) {
         VideoCommon::BackIdleTrace::NoteProgress(Progress::ListCopy);
+        CriticalPath::PendingOver(CriticalPath::Site::FrontPendingList, *pending_list_tick);
         return;
     }
-    VideoCommon::BackIdleTrace::NoteProgress(
-        Nx2SemaphoreWaiters::Get().Latched(&puller) ? Progress::Release : Progress::Word,
-        puller.PendingAcquireAddress());
+    const auto& waiters = Nx2SemaphoreWaiters::Get();
+    const bool released = waiters.Latched(&puller);
+    // The front sent the release itself, for another channel.
+    const bool sent = !released && puller.met_by_sent;
+    VideoCommon::BackIdleTrace::NoteProgress(released ? Progress::Release
+                                             : sent   ? Progress::Sent
+                                                      : Progress::Word,
+                                             puller.PendingAcquireAddress());
+    CriticalPath::PendingOver(released ? CriticalPath::Site::FrontPendingRelease
+                              : sent   ? CriticalPath::Site::FrontPendingSent
+                                       : CriticalPath::Site::FrontPendingWord,
+                              waiters.AddressOf(&puller));
 }
 
 void DmaPusher::DispatchCalls() {
@@ -539,6 +564,7 @@ bool DmaPusher::Step() {
 
     if (signal_sync && !synced) {
         std::unique_lock lk(sync_mutex);
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::ListSync};
         sync_cv.wait(lk, [this]() { return synced.load(); });
         signal_sync = false;
         synced = false;
@@ -645,6 +671,9 @@ bool DmaPusher::Step() {
                                                   size_t{header.size} * sizeof(u32));
                     gpu_written = IsGpuWrittenCommands(dma_state.dma_get,
                                                        size_t{header.size} * sizeof(u32));
+                    if (gpu_written) {
+                        split.NoteListWritten();
+                    }
                 }
             }
         } else {
@@ -726,6 +755,33 @@ bool DmaPusher::Step() {
                                dma_state.method));
             ListTrace::EndEntry(front_macro ? engine : nullptr, dma_state.method_count);
         };
+        // The counters' line of the GPU-written lists the front reads itself.
+        const auto note_list_read = [&](std::span<const CommandHeader> words, bool flushed) {
+            namespace ListIndirect = Nx2ListIndirect;
+            if (!ListIndirect::Stats::Enabled() || words.empty()) {
+                return;
+            }
+            const auto read =
+                list_read_timer.Finish(dma_state.dma_get, ListIndirect::Stats::NowNs());
+            if (!read) {
+                return;
+            }
+            // An entry an acquire suspended inside goes on after it: count it as commands.
+            const u32 due = command_resume_offset == 0 ? dma_state.method_count : 0;
+            const auto type = subchannel_type[dma_state.subchannel];
+            const char* const engine = command_resume_offset != 0                ? "resumed"
+                                       : due == 0                                ? "new"
+                                       : type == Engines::EngineTypes::Maxwell3D ? "3D"
+                                       : type == Engines::EngineTypes::KeplerCompute ? "compute"
+                                                                                     : "other";
+            const auto path = flushed        ? ListIndirect::ListReadPath::Flushed
+                              : read->second ? ListIndirect::ListReadPath::Waited
+                                             : ListIndirect::ListReadPath::AtOnce;
+            const u32 method = due == 0 ? 0 : dma_state.method;
+            const u32 count = due == 0 ? 0 : static_cast<u32>(header.size);
+            ListIndirect::Stats::Get().list_reads.Note({engine, method, due, count}, path,
+                                                       read->first, words.front().argument);
+        };
         if (submitted) {
             const std::span<const CommandHeader> commands{
                 command_list.submitted_words.data() +
@@ -757,6 +813,7 @@ bool DmaPusher::Step() {
                                            &pending) ||
                     pending)) {
             if (pending) {
+                list_read_timer.Suspended();
                 // Parsed again once the GPU copied the list; other channels run meanwhile.
                 if (ListTrace::g_enabled && list_trace_wait_start == 0) {
                     list_trace_wait_start = ListTrace::Now();
@@ -769,6 +826,7 @@ bool DmaPusher::Step() {
                 CheckLiveRead(live_read_reason, header, commands, submitted_copy);
             }
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Copy);
+            note_list_read(commands, false);
             const bool traced = begin_list_trace(ListTrace::Path::Copied);
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset,
@@ -789,6 +847,7 @@ bool DmaPusher::Step() {
                 CheckLiveRead(live_read_reason, header, commands, submitted_copy);
             }
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Slow);
+            note_list_read(commands, true);
             const bool traced = flushed && begin_list_trace(ListTrace::Path::Flushed);
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset,
@@ -1418,14 +1477,16 @@ void DmaPusher::NoteEngineWrites(Engines::EngineTypes type, u32 method) {
     }
     const auto writes = MaxwellDMA::WritesOfLaunch(dma_registers);
     split.NoteWrite(memory_manager, writes.destination.address, writes.destination.size);
-    split.NotePlacedWriter(memory_manager, writes.destination.address, writes.destination.size);
+    split.NotePlacedWriter(memory_manager, writes.destination.address, writes.destination.size,
+                           VideoCommon::ListWriter::PlacedCopy);
     if (writes.semaphore.size == 0) {
         return;
     }
     // As MaxwellDMA::ReleaseSemaphore writes it: fence-flagged reports, which land once their
     // fence ran.
     split.NoteSemaphoreRelease(memory_manager, writes.semaphore.address, writes.semaphore.size);
-    split.NotePlacedWriter(memory_manager, writes.semaphore.address, writes.semaphore.size);
+    split.NotePlacedWriter(memory_manager, writes.semaphore.address, writes.semaphore.size,
+                           VideoCommon::ListWriter::PlacedCopy);
     const auto device = memory_manager.GpuToCpuAddress(writes.semaphore.address);
     if (!device) {
         return;
@@ -1602,6 +1663,7 @@ bool DmaPusher::TakeGpuWrittenListWords(const CommandListHeader& header) {
     using Kept = Nx2ListIndirect::Stats::Kept;
     if (Nx2ListIndirect::Stats::Enabled()) {
         Nx2ListIndirect::Stats::MaybeLog();
+        list_read_timer.Start(dma_state.dma_get, Nx2ListIndirect::Stats::NowNs());
     }
     if (rasterizer == nullptr || command_resume_offset != 0 || !split.Active() ||
         !split.FrontMacros()) {
@@ -1647,6 +1709,7 @@ bool DmaPusher::TakeGpuWrittenListWords(const CommandListHeader& header) {
         return false;
     }
     Nx2ListIndirect::Stats::NoteTaken(dma_state.method, count);
+    list_read_timer.Cancel();
     // EDEN_NX2_LIST_INDIRECT_CHECK: the words as the old path reads them (waiting for their
     // writers), sent with the snapshot for the back to compare with what the host GPU uses.
     const bool check = Nx2ListIndirect::Stats::g_check;

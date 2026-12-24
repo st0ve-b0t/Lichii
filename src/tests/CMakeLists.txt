@@ -6,6 +6,7 @@
 add_executable(tests
     common/addon_config.cpp
     common/atomic_ref.cpp
+    common/critical_path.cpp
     common/thread_worker.cpp
     lichii/vibration_strengths.cpp
     lichii/vulkan_device_selection.cpp
@@ -39,6 +40,7 @@ add_executable(tests
     video_core/nx2_stutter_trace.cpp
     video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
+    video_core/release_trace.cpp
     video_core/read_back_sites.cpp
     video_core/list_macro_trace.cpp
     video_core/host_mip_limits.cpp
@@ -241,6 +243,7 @@ add_executable(tests
     video_core/multi_range_refresh.cpp
     video_core/command_fetch_order.cpp
     video_core/gpu_trace.cpp
+    video_core/gpu_trace_guest_order.cpp
     video_core/nx2_render_follower.cpp
     video_core/buffer_arena.cpp
     video_core/nx2_render_view.cpp
@@ -250,6 +253,7 @@ add_executable(tests
     video_core/split_fence_wait.cpp
     video_core/nx2_written_pages.cpp
     video_core/command_snapshot_suspensions.cpp
+    video_core/nx2_list_reads.cpp
     video_core/nx2_list_slot_reads.cpp
     video_core/render_follower_sessions.cpp
     video_core/safe_command_reads.cpp
@@ -300,6 +304,7 @@ add_executable(tests
     video_core/vk_staging_buffer_pool.cpp
     video_core/vk_typeless_storage_view.cpp
     video_core/vk_framebuffer_clear.cpp
+    video_core/vk_hoist_slot.cpp
     video_core/pipeline_layout_cache.cpp
     video_core/shader_precache.cpp
     video_core/shader_object_pool.cpp
@@ -432,9 +437,12 @@ add_executable(tests
     video_core/ampere_uniform_immediate_shift.cpp
     video_core/ampere_bindless_surfaces.cpp
     video_core/native_macro_fifo.cpp
+    video_core/turing_macro_direct.cpp
     video_core/turing_macro_effects.cpp
     video_core/turing_macro_ram.cpp
     video_core/ab_cycle.cpp
+    video_core/nx2_timed_test.cpp
+    video_core/nx2_delay_probe.cpp
     video_core/back_draw_costs.cpp
     video_core/late_read_counts.cpp
     video_core/pending_reports.cpp

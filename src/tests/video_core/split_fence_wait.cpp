@@ -22,6 +22,7 @@
 #include "tests/core/system_test_context.h"
 #include "video_core/fence_manager.h"
 #include "video_core/gpu.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
 // A named namespace, not an anonymous one: with the classes local to this file, GCC calls the
@@ -282,6 +283,33 @@ TEST_CASE("An ordered fence operation under Immediate fences runs after the fenc
         open_gate();
         manager.WaitPendingFences(true);
         CHECK(snapshot() == std::vector{3, 1, 2});
+    }
+    REQUIRE_FALSE(submission.timed_out.load());
+}
+
+TEST_CASE("A delayed release lands no sooner than the delay, in order",
+          "[video_core][split_fence_wait]") {
+    namespace Probe = VideoCommon::DelayProbe;
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    Cache texture, buffer, query;
+    Submission submission;
+    auto& releases = Probe::Switch<Probe::Place::Releases>();
+    SCOPE_EXIT { releases.Set(false); };
+    releases.Set(true);
+    std::vector<int> order; // Read once the forced wait returned.
+    {
+        FenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+        manager.SyncOperation([&] { order.push_back(1); });
+        manager.SyncOperation([&] { order.push_back(2); });
+        const auto start = std::chrono::steady_clock::now();
+        manager.WaitPendingFences(true);
+        CHECK(std::chrono::steady_clock::now() - start >=
+              std::chrono::nanoseconds{
+                  Probe::DelayNs[static_cast<size_t>(Probe::Place::Releases)]});
+        CHECK(order == std::vector{1, 2});
     }
     REQUIRE_FALSE(submission.timed_out.load());
 }

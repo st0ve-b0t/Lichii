@@ -45,6 +45,7 @@
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_drain_check.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_front_macros.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_null/null_rasterizer.h"
@@ -2393,6 +2394,11 @@ public:
                                                       entry);
         });
     }
+    void KickPendingFences() override {
+        if (kick_fences) {
+            kick_fences();
+        }
+    }
     void SignalReference() override {}
     void ReleaseFences(bool) override {}
     void FlushAll() override {}
@@ -2427,6 +2433,7 @@ public:
     Tegra::MemoryManager& memory;
     std::vector<Report> reports;
     std::optional<std::pair<GPUVAddr, u32>> owed_word;
+    std::function<void()> kick_fences;
     std::function<void()> dispatch_compute;
     GPUVAddr syncpoint_word{};
 };
@@ -3209,6 +3216,7 @@ TEST_CASE("Work after an early acquire stays ordered after the release it passed
             CHECK(b.puller.HasPendingAcquire());
             semaphore(a, word, 7, OneWordRelease);
             CHECK(b.puller.ResumeAcquire(b));
+            CHECK(b.puller.met_by_sent); // No other thread ended the wait
         }
         SECTION("The guest CPU's store meets an acquire the last release does not") {
             semaphore(a, word, 1, OneWordRelease);
@@ -3327,6 +3335,74 @@ TEST_CASE("An ordered write does not wait for the thread that runs earlier ones"
     split.Drain(VideoCommon::DrainSite::Other);
     CHECK_FALSE(timed_out.load());
     CHECK(second_ran.load());
+}
+
+TEST_CASE("A longer acquire valve ends what only its drain can end, and passes nothing sooner",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using Clock = std::chrono::steady_clock;
+    using MethodCall = Tegra::Engines::Puller::MethodCall;
+    constexpr GPUVAddr word = MappedPages::gpu_address + 0x1000;
+    const bool valve_long = GENERATE(false, true);
+    CAPTURE(valve_long);
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    f.system.Initialize();
+    Tegra::Nx2ClearGpuWrittenPages();
+    MappedPages pages{f};
+    FencedReports fences{f.memory};
+    Tegra::Control::ChannelState channel_state{0};
+    Tegra::DmaPusher dma_pusher{f.system, f.memory, channel_state};
+    dma_pusher.BindRasterizer(&fences);
+    const auto accuracy = Settings::values.current_gpu_accuracy;
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    const bool counting = std::exchange(VideoCommon::g_acquire_counting, true);
+    auto& valve = VideoCommon::AcquireValveLongSwitch();
+    const bool was_long = valve.On();
+    valve.Set(valve_long);
+    auto& split = VideoCommon::GpuSplit::Get();
+    Access::Start(split, f.system);
+    Access::SetFrontMacros(split);
+    SCOPE_EXIT {
+        split.Stop();
+        valve.Set(was_long);
+        VideoCommon::g_acquire_counting = counting;
+        Tegra::g_nx2_ampere = ampere;
+        Settings::values.current_gpu_accuracy = accuracy;
+    };
+    auto& stats = VideoCommon::g_acquire_stats;
+    const u64 met = stats.valve_met.load();
+    const u64 put_off = stats.valve_put_off.load();
+    f.memory.Write<u32>(word, 0);
+    for (const auto& [method, argument] :
+         std::array<std::pair<u32, u32>, 4>{{{0x4, static_cast<u32>(word >> 32)},
+                                             {0x5, static_cast<u32>(word)},
+                                             {0x6, 1},
+                                             {0x7, 0x4}}}) { // Greater or equal
+        dma_pusher.puller.CallMethod(dma_pusher, MethodCall{method, argument});
+    }
+    REQUIRE(dma_pusher.puller.HasPendingAcquire());
+    const auto waiting = Clock::now();
+    // The word is written by nothing but the fences the valve's drain kicks.
+    bool kicked = false;
+    fences.kick_fences = [&] {
+        kicked = true;
+        f.memory.Write<u32>(word, 1);
+    };
+    while (!dma_pusher.puller.ResumeAcquire(dma_pusher)) {
+        REQUIRE(Clock::now() - waiting < std::chrono::seconds{10});
+    }
+    CHECK(kicked);
+    // The valve was armed just before `waiting`.
+    CHECK(Clock::now() - waiting >
+          (valve_long ? std::chrono::microseconds{3500} : std::chrono::microseconds{500}));
+    CHECK(stats.valve_met.load() == met + 1);
+    if (!valve_long) {
+        CHECK(stats.valve_put_off.load() == put_off);
+    } else {
+        CHECK(stats.valve_put_off.load() <= put_off + 1);
+    }
 }
 
 TEST_CASE("Split front passes equal and mask acquires only on what their word settles at",
@@ -3768,6 +3844,7 @@ TEST_CASE("Split front sends state writes to the back as register blocks that ma
     // fast paths as the first's (CallMethodFast attributes fast draw breaks differently).
     f.slow.fast_maxwell3d = true;
     constexpr u32 subsequent = 1u << 26;
+    [[maybe_unused]] const u64 direct_calls = VideoCommon::FrontMacros::g_direct_calls.load();
     std::mt19937 rng{7};
     const auto random = [&rng](u32 range) { return static_cast<u32>(rng() % range); };
     for (u32 round = 0; round < 400; ++round) {
@@ -3798,7 +3875,10 @@ TEST_CASE("Split front sends state writes to the back as register blocks that ma
                 steps.push_back({ShadowControl, random(4), true});
             }
         }
+        // Every other round, the first engine's macros are run directly.
+        VideoCommon::FrontMacros::DirectSwitch().Set(round % 2 != 0);
         const RunResult blocks = run(0, steps);
+        VideoCommon::FrontMacros::DirectSwitch().Set(false);
         const RunResult single = run(1, steps);
         REQUIRE(blocks.regs == single.regs);
         REQUIRE(blocks.shadow == single.shadow);
@@ -3816,6 +3896,9 @@ TEST_CASE("Split front sends state writes to the back as register blocks that ma
             }
         }
     }
+#ifdef ARCHITECTURE_x86_64
+    CHECK(VideoCommon::FrontMacros::g_direct_calls.load() != direct_calls);
+#endif
 }
 
 TEST_CASE("Unsplit draw reuse requires the sole GPU scheduler owner",

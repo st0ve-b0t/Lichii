@@ -489,14 +489,19 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
 ///   eden-cli --replay <trace> --out <dir> [--frames N] [--device N] [--gpu-accuracy low|high]
 ///                     [--render-thread on|off]
 ///                     [--record <trace> --record-from <present> --record-presents N]
+///   eden-cli --replay <trace> --out <dir> --bench [--warmup N]: times it, no pictures.
+///     [--pace ordered|free|guest|timed|strict] [--in-flight N] [--renderer null]
+///     [--setting <name>=<value>]... [--record-guest-order]
+///   eden-cli --gpu-trace-sample-game <trace> [frames] [draws] [mesh]: one in guest order.
 ///   eden-cli --gpu-trace-sample <trace>: writes the synthetic trace.
 ///   eden-cli --gpu-trace-sample-draws <trace>: writes the synthetic trace of 3D draws.
+///   eden-cli --gpu-trace-sample-mesh <trace>: the same frames, half of the draws by a mesh program.
 ///   eden-cli --gpu-trace-sample-uploads <trace>: the draws with buffer uploads between them.
 static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
     namespace GpuTrace = VideoCommon::GpuTrace;
     const std::string_view command{argv[1]};
     if (command == "--gpu-trace-sample" || command == "--gpu-trace-sample-draws" ||
-        command == "--gpu-trace-sample-uploads") {
+        command == "--gpu-trace-sample-mesh" || command == "--gpu-trace-sample-uploads" || command == "--gpu-trace-sample-game") {
         if (argc < 3) {
             fmt::print(stderr, "usage: {} <trace>\n", command);
             return false;
@@ -504,6 +509,17 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
         const auto path = Common::FS::ToU8String(argv[2]);
         if (command == "--gpu-trace-sample") {
             return GpuTrace::WriteSampleTrace(path);
+        }
+        if (command == "--gpu-trace-sample-game") {
+            const auto number = [&](int index, u32 otherwise) {
+                return argc > index ? static_cast<u32>(std::strtoul(argv[index], nullptr, 10))
+                                    : otherwise;
+            };
+            return GpuTrace::WriteGameSampleTrace(path, number(3, 120), number(4, 300),
+                                                  argc > 5 && std::string_view{argv[5]} == "mesh");
+        }
+        if (command == "--gpu-trace-sample-mesh") {
+            return GpuTrace::WriteDrawSampleTrace(path, true);
         }
         return command == "--gpu-trace-sample-draws" ? GpuTrace::WriteDrawSampleTrace(path)
                                                      : GpuTrace::WriteUploadSampleTrace(path);
@@ -522,14 +538,45 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
             options.record_from = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         } else if (argument == "--record-presents" && has_value) {
             options.record_presents = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (argument == "--record-guest-order") {
+            options.record_guest_order = true;
+        } else if (argument == "--bench") {
+            options.bench = true;
+        } else if (argument == "--warmup" && has_value) {
+            options.warmup = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (argument == "--in-flight" && has_value) {
+            options.in_flight = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (argument == "--read-ahead" && has_value) {
+            options.read_ahead = std::strtoull(argv[++i], nullptr, 10) << 20;
+        } else if (argument == "--renderer" && has_value) {
+            options.null_renderer = std::string_view{argv[++i]} == "null";
+        } else if (argument == "--pace" && has_value) {
+            const auto pace = GpuTrace::ParsePace(argv[++i]);
+            if (!pace) {
+                fmt::print(stderr, "unknown pace {}\n", argv[i]);
+                return false;
+            }
+            options.pace = pace;
+        } else if (argument == "--setting" && has_value) {
+            const std::string_view setting{argv[++i]};
+            const auto equals = setting.find('=');
+            if (equals == std::string_view::npos) {
+                fmt::print(stderr, "--setting takes <name>=<value>\n");
+                return false;
+            }
+            options.settings.emplace_back(setting.substr(0, equals), setting.substr(equals + 1));
         } else if (argument == "--device" && has_value) {
             Settings::values.vulkan_device.SetValue(std::atoi(argv[++i]));
         } else if (argument == "--gpu-accuracy" && has_value) {
             Settings::values.gpu_accuracy.SetValue(std::string_view{argv[++i]} == "low"
                                                        ? Settings::GpuAccuracy::Low
                                                        : Settings::GpuAccuracy::High);
+            // Also over the settings a trace in guest order holds.
+            options.settings.emplace_back("gpu_accuracy", Settings::values.gpu_accuracy.ToString());
         } else if (argument == "--render-thread" && has_value) {
             Settings::values.render_thread.SetValue(std::string_view{argv[++i]} != "off");
+            options.settings.emplace_back("render_thread",
+                                          Settings::values.render_thread.ToString());
         } else if (options.trace.empty()) {
             options.trace = Common::FS::ToU8String(argv[i]);
         } else {
@@ -539,7 +586,17 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
     }
     if (options.trace.empty() || options.out.empty()) {
         fmt::print(stderr, "usage: --replay <trace> --out <dir> [--frames N] [--device N] "
-                           "[--gpu-accuracy low|high] [--render-thread on|off]\n");
+                           "[--gpu-accuracy low|high] [--render-thread on|off] [--bench] "
+                           "[--warmup N] [--pace ordered|free|guest|timed|strict] "
+                           "[--in-flight N] [--renderer null] [--setting <name>=<value>]\n");
+        return false;
+    }
+    if (options.null_renderer && !options.bench) {
+        fmt::print(stderr, "--renderer null has no pictures: use it with --bench\n");
+        return false;
+    }
+    if (options.bench && options.pace == GpuTrace::Pace::Ordered) {
+        fmt::print(stderr, "--bench needs another pace than ordered\n");
         return false;
     }
     std::string error;
@@ -598,7 +655,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     if (argc > 1 && (std::string_view{argv[1]} == "--replay" ||
                      std::string_view{argv[1]} == "--gpu-trace-sample" ||
                      std::string_view{argv[1]} == "--gpu-trace-sample-draws" ||
-                     std::string_view{argv[1]} == "--gpu-trace-sample-uploads")) {
+                     std::string_view{argv[1]} == "--gpu-trace-sample-mesh" ||
+                     std::string_view{argv[1]} == "--gpu-trace-sample-uploads" ||
+                     std::string_view{argv[1]} == "--gpu-trace-sample-game")) {
         return ReplayGpuTrace(state->system, argc, argv) ? SDL_APP_SUCCESS : SDL_APP_FAILURE;
     }
 

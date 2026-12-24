@@ -11,6 +11,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/critical_path.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/nx2_activity.h"
 #include "common/scope_exit.h"
@@ -36,8 +37,13 @@ namespace VideoCommon::GPUThread {
 
 namespace {
 
+namespace CriticalPath = Common::CriticalPath;
+
 // Tells a CPU thread waiting in PushCommand that its command ran.
 void SignalCommand(SynchState& state, u64 fence, bool block) {
+    if (block) {
+        CriticalPath::Signal(CriticalPath::Channel::CommandDone, fence);
+    }
     state.signaled_fence.store(fence);
     auto& activity = Common::Nx2Activity::g_gpu;
     activity.commands_done.store(fence, std::memory_order_relaxed);
@@ -66,6 +72,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
             VideoCommon::StutterTrace::Thread::Front};
         Common::SetCurrentThreadName("GPU");
         VideoCommon::GpuSplit::MarkGpuThread();
+        CriticalPath::NameThread(CriticalPath::Role::Front);
 #ifdef __linux__
         // The pending-channel waits below sleep 500 us; the default timer slack adds up to 50 more.
         prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
@@ -125,6 +132,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 const bool popped = state.queue.TryPop(next);
                 if (popped) {
                     note_command();
+                    CriticalPath::PendingOver(CriticalPath::Site::FrontPendingCommand, next.fence);
                 }
                 if (resumed || popped) {
                     if (last_wait == WaitEnd::PollTimedOut) {
@@ -152,6 +160,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     // Ocarina of Time waits here ~330 times a second and its present waits for the
                     // work behind them: with 1 ms sleeps the present waited ~17 ms a frame in
                     // Kokiri village, with 50 us ~1 ms.
+                    CriticalPath::PendingWait();
                     Profile::Scope scope{Profile::Zone::PendingSleep};
                     split.SettleIdleBack();
                     const auto now = std::chrono::steady_clock::now();
@@ -189,7 +198,9 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
             } else {
                 Profile::Scope scope{Profile::Zone::Idle};
                 BackIdleTrace::SetFrontState(FrontState::QueueEmpty);
+                CriticalPath::WaitScope waiting{CriticalPath::Site::FrontQueue};
                 state.queue.PopWait(next, stop_token);
+                waiting.For(next.fence);
                 note_command();
             }
             if (stop_token.stop_requested()) {
@@ -200,7 +211,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 const auto* const submit = std::get_if<SubmitListCommand>(&next.data);
                 VideoCommon::GpuTrace::OnCommand(
                     system, scheduler.HasPendingChannels(), submit ? &submit->entries : nullptr,
-                    submit ? submit->channel : -1, std::holds_alternative<GPUTickCommand>(next.data));
+                    submit ? submit->channel : -1, std::holds_alternative<GPUTickCommand>(next.data),
+                    next.fence);
             }
             if (split.Active()) {
                 VideoCommon::FrontQmdView::Get().MaybeTakeOver(split);
@@ -338,10 +350,18 @@ u64 ThreadManager::PushCommand(CommandData&& command_data, bool block, bool is_a
     auto& activity = Common::Nx2Activity::g_gpu;
     activity.commands_queued.store(fence, std::memory_order_relaxed);
     activity.command_queued_ns.store(Common::Nx2Activity::NowNs(), std::memory_order_relaxed);
+    CriticalPath::Signal(CriticalPath::Channel::Command, fence);
+    if (VideoCommon::GpuTrace::g_recording.load(std::memory_order_relaxed)) {
+        const auto* const submit = std::get_if<SubmitListCommand>(&command_data);
+        VideoCommon::GpuTrace::NoteQueued(fence, submit ? &submit->entries : nullptr,
+                                          submit ? submit->channel : -1,
+                                          std::holds_alternative<GPUTickCommand>(command_data));
+    }
     state.queue.EmplaceWait(std::move(command_data), fence, block);
     Tegra::Nx2PendingWake::Get().Notify();
 
     if (block) {
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::CommandDone, fence};
         state.cv.wait(lk, thread.get_stop_token(), [this, fence] {
             return fence <= state.signaled_fence.load(std::memory_order_relaxed);
         });

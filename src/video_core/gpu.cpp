@@ -20,6 +20,7 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/assert.h"
+#include "common/critical_path.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -249,6 +250,8 @@ struct GPU::Impl {
             SCOPE_EXIT {
                 --sync_request_waiters;
             };
+            const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::SyncRequest,
+                                                          fence};
             sync_request_cv.wait(lck, [this, fence] {
                 return CurrentSyncRequestFence() >= fence || sync_requests_dropped;
             });
@@ -339,6 +342,8 @@ struct GPU::Impl {
                 FailSyncRequests("unknown exception");
                 return;
             }
+            Common::CriticalPath::Signal(Common::CriticalPath::Channel::SyncRequest,
+                                         current_sync_fence.load(std::memory_order_relaxed) + 1);
             current_sync_fence.fetch_add(1, std::memory_order_release);
             lck.lock();
             if (sync_request_waiters != 0) {
@@ -462,10 +467,18 @@ struct GPU::Impl {
             return {};
         }
         auto raster_area = renderer->ReadRasterizer()->GetFlushArea(addr, size);
+        // Also reads whose data is there already: the first of them, maybe before a recording, made
+        // the caches write it back from then on. Not reads of clean pages (exactly their pages).
+        if (!raster_area.preemtive ||
+            raster_area.end_address - raster_area.start_address >
+                Common::AlignUp(size, Core::DEVICE_PAGESIZE) + Core::DEVICE_PAGESIZE) {
+            VideoCommon::GpuTrace::NoteGuestRead(addr, size);
+        }
         if (raster_area.preemtive) {
             return raster_area;
         }
         raster_area.preemtive = true;
+        const Common::CriticalPath::WorkScope reading{Common::CriticalPath::Site::ReadBack};
         // A guest CPU read of GPU-written memory (reactive flushing): count them, they decide
         // whether buffer data must be copied back at every fence (EDEN_NX2_BUFFER_DOWNLOADS).
         if (static std::atomic<u64> reads{}; (reads.fetch_add(1, std::memory_order_relaxed) & 63) == 0) {

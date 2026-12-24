@@ -31,6 +31,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/critical_path.h"
 #include "common/dkb_frame_trace.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
@@ -68,6 +69,7 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_backx.h"
 #include "video_core/nx2_debug_control.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
@@ -190,6 +192,7 @@ struct RenderDraw {
 
     void operator()() {
         namespace Profile = VideoCommon::Nx2Profile;
+        VideoCommon::DelayProbe::At<VideoCommon::DelayProbe::Place::Render>();
         {
             const Profile::Scope scope{Profile::Zone::ConfigureDraw};
             pipeline->RecordPreparedBinding(binding);
@@ -768,6 +771,12 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         VideoCommon::GpuSplit::RenderThreadOn(), scheduler.BufferArenaEnabled(),
         Scheduler::DeviceSupportsRenderFollower(device));
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
+    if (const double seconds = VideoCommon::Nx2TimedTest::Asked(); seconds != 0.0) {
+        timed_test.emplace(
+            seconds,
+            [](const std::string& line) { LOG_INFO(Render_Vulkan, "Timed test | {}", line); },
+            &Common::CriticalPath::SetMeasuring, &Common::CriticalPath::Settled);
+    }
     if (const char* const plan = VideoCommon::AbCycle::Asked()) {
         u32 base = 0;
         for (size_t index = 0; index < ab_switches.size(); ++index) {
@@ -790,6 +799,10 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                              return {seen.checks, seen.back_off, seen.back_running,
                                      seen.sibling_busy};
                          });
+    }
+    if (VideoCommon::DelayProbe::Switch<VideoCommon::DelayProbe::Place::Gpu>().On() ||
+        (ab_cycle && ab_cycle->Uses("EDEN_NX2_DELAY_GPU"))) {
+        scheduler.AddGpuDelay(memory_allocator_);
     }
     oot_performance_scale =
         Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
@@ -2543,6 +2556,7 @@ void RasterizerVulkan::ReportBackDrawCosts() {
 }
 
 void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
+    VideoCommon::DelayProbe::At<VideoCommon::DelayProbe::Place::Render>();
     namespace Profile = VideoCommon::Nx2Profile;
     Tegra::Engines::Maxwell3D& view = draw.engine->render_view_writes->View();
     VideoCommon::Nx2RenderView::Apply(view, draw.view);
@@ -2818,6 +2832,7 @@ bool RasterizerVulkan::RunDrawDebugHooks(bool is_indexed) {
 
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
+        VideoCommon::DelayProbe::At<VideoCommon::DelayProbe::Place::Back>();
         if (VideoCommon::GpuSplit::Unlends() && TryUnlendDraw(is_indexed, instance_count)) {
             return;
         }
@@ -5865,12 +5880,16 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
     bool written{};
     fence_manager.SyncOperation([&] {
         std::scoped_lock lock{wait_mutex};
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::FenceDone,
+                                     reinterpret_cast<u64>(&written));
         written = true;
         wait_cv.notify_all();
     });
     fence_manager.SignalFence([] {});
     scheduler.FlushDeferred();
     std::unique_lock lock{wait_mutex};
+    const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::FenceDone,
+                                                  reinterpret_cast<u64>(&written)};
     wait_cv.wait(lock, [&written] { return written; });
 }
 
@@ -6861,7 +6880,7 @@ void RasterizerVulkan::TickFrame() {
         } else {
             gpu.RunOnBackThread([this] { TickFrameBackLight(); }, false);
         }
-        if (ab_cycle) {
+        if (ab_cycle || timed_test) {
             gpu.RunOnBackThread(
                 [this, present_ns = VideoCommon::Nx2Profile::Now()] { TickAbCycle(present_ns); },
                 false);
@@ -6871,13 +6890,19 @@ void RasterizerVulkan::TickFrame() {
     RENDER_LEND(TickFrame())
     TickFrameRender();
     TickFrameBackFull();
-    if (ab_cycle) {
+    if (ab_cycle || timed_test) {
         TickAbCycle(VideoCommon::Nx2Profile::Now());
     }
 }
 
 void RasterizerVulkan::TickAbCycle(u64 present_ns) {
     const auto& counts = VideoCommon::BackDrawCosts::g_counts;
+    if (timed_test) {
+        timed_test->Frame(present_ns, counts.draws_before + counts.draws);
+    }
+    if (!ab_cycle) {
+        return;
+    }
     const auto on = ab_cycle->Frame({
         .present_ns = present_ns,
         .draws = counts.draws_before + counts.draws,
@@ -7638,14 +7663,16 @@ void RasterizerVulkan::ReportUnlentDrawCosts() {
                  "earlier frame), resolved for {:.0f} new handles, {:.0f} earlier frame, {:.0f} "
                  "tables or views changed, {:.0f} headers changed, {:.0f} uploads, {:.0f} "
                  "uncacheable | vertex input: {:.0f} recorded, {:.0f} repeats {} | dynamic state: "
-                 "{:.0f} unchanged {}",
+                 "{:.0f} unchanged {} | emulated mesh draws: {:.0f} left the pass open, {:.0f} ran "
+                 "in place",
                  rate(costs.draws), rate(costs.image_hits), rate(costs.image_hits_across_frames),
                  missed(ImageMiss::Handles), missed(ImageMiss::Frame), missed(ImageMiss::Tables),
                  missed(ImageMiss::Headers), missed(ImageMiss::Upload),
                  missed(ImageMiss::Uncacheable), rate(costs.inputs_recorded),
                  rate(costs.inputs_repeated),
                  UnlentInputDedup() ? "left out" : "recorded again", rate(costs.dynamic_unchanged),
-                 UnlentDynamicSkip() ? "left early" : "walked");
+                 UnlentDynamicSkip() ? "left early" : "walked", rate(costs.mesh_hoisted),
+                 rate(costs.mesh_in_place));
     }
     costs = {.window_start = now};
 }

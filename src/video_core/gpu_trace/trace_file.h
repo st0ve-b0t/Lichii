@@ -25,7 +25,11 @@ inline constexpr std::array<char, 8> Magic{'L', 'X', 'G', 'T', 'R', 'A', 'C', 'E
 /// 2: the pusher state holds its copy-engine and inline-to-memory registers (DmaPusher::
 /// dma_registers, inline_to_memory_registers) in place of the DMA semaphore's three words, and the
 /// QMD states no longer hold their descriptors.
-inline constexpr u32 FormatVersion = 2;
+/// 3: CPU writes after the snapshot are Writes records, blobs named after SnapshotEnd are stored after
+/// it, and a trace may be in guest order (GuestMark, GuestWait and GuestRead records).
+inline constexpr u32 FormatVersion = 3;
+/// The first format whose snapshot blobs are not named after the snapshot.
+inline constexpr u32 SplitBlobsVersion = 3;
 /// The oldest format Reader reads (StateAccess::Restore takes its state records as they were).
 inline constexpr u32 OldestFormatVersion = 1;
 inline constexpr u64 PageBits = 12;
@@ -71,6 +75,17 @@ enum class RecordType : u32 {
     Resume = 14,
     /// Empty payload: the last record.
     End = 15,
+    /// WritesRecord: the guest CPU writes since the record before, as they were then.
+    Writes = 16,
+    /// Guest order only, before each Submit, Present and Writes (one for a Submit and its writes).
+    /// GuestMarkRecord: how far the GPU was then.
+    GuestMark = 17,
+    /// Guest order only. GuestWaitRecord: a guest thread had waited for a syncpoint value.
+    GuestWait = 18,
+    /// Guest order only. GuestReadRecord: a guest thread read memory the GPU had written.
+    GuestRead = 19,
+    /// PictureRecord: what the emulator showed for a present, to compare a replay with.
+    Picture = 20,
 };
 
 struct RecordHeader {
@@ -187,12 +202,56 @@ struct PresentRecord {
     u32 fence_count;
 };
 
+/// `words` 32-bit words of guest memory from physical address `word` * 4.
+struct WrittenRange {
+    u32 word;
+    u32 words;
+};
+
+/// Followed by WrittenRange[range_count], then the words of every range in order.
+struct WritesRecord {
+    u32 range_count;
+    u32 word_count;
+};
+
+/// Followed by PresentFence[syncpoint_count]: the guest syncpoints that moved since the mark
+/// before, with their values.
+struct GuestMarkRecord {
+    /// Since the recording's start.
+    u64 time_ns;
+    /// How many of the trace's submits the GPU threads were done with (the host GPU maybe not).
+    u32 submits_done;
+    u32 syncpoint_count;
+};
+
+struct GuestWaitRecord {
+    u64 time_ns;
+    u32 syncpoint;
+    u32 value;
+};
+
+struct GuestReadRecord {
+    u64 time_ns;
+    u64 device_address;
+    u64 size;
+};
+
+/// Followed by width * height BGRA pixels.
+struct PictureRecord {
+    /// By number in the trace. Shown a few presents later or earlier when several were on their way.
+    u32 present;
+    u32 width;
+    u32 height;
+    u32 padding{};
+};
+
 struct ResumeRecord {
     s32 channel;
     u32 padding{};
 };
 
-/// Writes a trace. Not thread-safe: the recorder calls it from one thread at a time.
+/// Writes a trace to `path` with ".part" behind it, which Finish takes away: a file with the name
+/// asked for is complete. An unfinished one is deleted. Not thread-safe: the recorder calls it from one thread at a time.
 class Writer {
 public:
     explicit Writer(const std::filesystem::path& path, int compression_level = 3);
@@ -220,9 +279,15 @@ public:
     /// Finishes the stream with an End record and closes the file. Returns false on a write error.
     bool Finish();
 
+    /// The bytes free where the file is, 0 if unknown.
+    [[nodiscard]] u64 FreeSpace() const;
+
     [[nodiscard]] u64 BytesIn() const {
         return bytes_in;
     }
+
+    /// The compressed size so far.
+    [[nodiscard]] u64 BytesOut() const;
 
 private:
     struct Impl;
