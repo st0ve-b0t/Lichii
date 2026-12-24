@@ -471,6 +471,7 @@ struct GPU::Impl {
             return raster_area;
         }
         raster_area.preemtive = true;
+        VideoCommon::GpuTrace::NoteGuestRead(addr, size);
         const Common::CriticalPath::WorkScope reading{Common::CriticalPath::Site::ReadBack};
         // A guest CPU read of GPU-written memory (reactive flushing): count them, they decide
         // whether buffer data must be copied back at every fence (EDEN_NX2_BUFFER_DOWNLOADS).

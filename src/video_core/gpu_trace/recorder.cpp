@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -23,9 +24,11 @@
 #include "video_core/framebuffer_config.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
+#include "video_core/gpu_trace/guest_order.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu_trace/state.h"
 #include "video_core/gpu_trace/trace_file.h"
+#include "video_core/gpu_trace/written_words.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
@@ -41,8 +44,18 @@ struct PendingPresent {
     std::vector<PresentFence> fences;
 };
 
+/// Guest order: what guest threads and the thread that queues commands use. Apart from the
+/// recorder's mutex, which the GPU thread holds while it takes the snapshot.
+struct GuestSide {
+    std::atomic<bool> on{false};
+    GuestOrder order;
+    std::mutex mutex; ///< Guards the rest
+    std::vector<PendingPresent> presents;
+    std::array<u32, Tegra::Host1x::SyncpointManager::NUM_MAX_SYNCPOINTS> syncpoints{};
+};
+
 struct Recorder {
-    /// Guards everything below but the dirty pages, and the writer.
+    /// Guards everything below but the written words and the guest side, and the writer.
     std::mutex mutex;
     RecordOptions options;
     bool stop = false;
@@ -64,22 +77,14 @@ struct Recorder {
     std::string last_error;
     Clock::time_point last_file_check;
 
-    std::mutex dirty_mutex;
     const u8* backing = nullptr;
     size_t backing_size = 0;
-    /// Physical pages in the trace: only their CPU writes are recorded.
-    std::vector<u8> tracked;
-    /// Per physical page, the written byte range [low, high) as low | high << 16; 0 for none.
-    std::vector<u32> dirty;
-    std::vector<u64> dirty_pages;
+    /// What the CPU wrote to pages in the trace. Kept after a recording ended: a guest thread may
+    /// still be noting a store.
+    std::atomic<WrittenWords*> written{nullptr};
+    std::vector<std::unique_ptr<WrittenWords>> written_storage;
+    GuestSide guest;
 };
-
-u32 MergeExtent(u32 extent, u32 low, u32 high) {
-    if (extent == 0) {
-        return low | (high << 16);
-    }
-    return std::min(extent & 0xffff, low) | (std::max(extent >> 16, high) << 16);
-}
 
 Recorder& Get() {
     static Recorder recorder;
@@ -116,6 +121,23 @@ PresentLayer ToLayer(const Tegra::FramebufferConfig& config) {
     return layer;
 }
 
+PendingPresent ToPending(std::span<const Tegra::FramebufferConfig> layers,
+                         std::span<const Service::Nvidia::NvFence> fences) {
+    PendingPresent present;
+    for (const auto& layer : layers) {
+        present.layers.push_back(ToLayer(layer));
+    }
+    for (const auto& fence : fences) {
+        present.fences.push_back({fence.id, fence.value});
+    }
+    return present;
+}
+
+u64 SinceStart(const Recorder& r) {
+    return static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - r.start).count());
+}
+
 bool IsZero(std::span<const u8> bytes) {
     return std::ranges::all_of(bytes, [](u8 byte) { return byte == 0; });
 }
@@ -143,16 +165,16 @@ std::vector<SmmuMapRecord> NewDeviceRuns(Recorder& r, DAddr device, u64 size) {
     return runs;
 }
 
-/// Holds cached-page references on the runs, then writes their maps and memory. A CPU write
-/// that lands during the copy is recorded again in the next delta.
-void CaptureRuns(Recorder& r, std::span<const SmmuMapRecord> runs) {
+/// Holds cached-page references on the runs and returns the physical pages that are new to the
+/// trace. A CPU write that lands while they are copied is recorded again with the next writes.
+std::vector<u64> TrackRuns(Recorder& r, std::span<const SmmuMapRecord> runs) {
     auto& smmu = r.system->Host1x().MemoryManager();
     for (const SmmuMapRecord& run : runs) {
         smmu.UpdatePagesCachedCount(run.device_address, run.size, 1);
         r.cached.emplace_back(run.device_address, run.size);
     }
+    std::vector<u64> pages;
     for (const SmmuMapRecord& run : runs) {
-        r.writer->WritePod(RecordType::SmmuMap, run);
         for (u64 offset = 0; offset < run.size; offset += PageSize) {
             const u64 physical = run.physical_address + offset;
             const u64 page = physical >> PageBits;
@@ -160,48 +182,95 @@ void CaptureRuns(Recorder& r, std::span<const SmmuMapRecord> runs) {
                 continue;
             }
             r.physical_pages[page] = true;
-            {
-                std::scoped_lock lock{r.dirty_mutex};
-                r.tracked[page] = 1;
-            }
-            const std::span<const u8> bytes{r.backing + physical, PageSize};
-            if (!IsZero(bytes)) {
-                r.writer->WriteMemory(physical, bytes);
-            }
+            r.written.load(std::memory_order_relaxed)->Track(page);
+            pages.push_back(page);
         }
     }
+    return pages;
+}
+
+/// Writes a record at this point of the stream: in guest order, with the command that runs now.
+void Emit(Recorder& r, RecordType type, std::span<const std::span<const u8>> parts) {
+    if (r.options.guest_order) {
+        const u64 running =
+            Common::Nx2Activity::g_gpu.commands_done.load(std::memory_order_acquire) + 1;
+        r.guest.order.AddTo(running, MakeRecord(type, parts));
+    } else {
+        r.writer->Write(type, parts);
+    }
+}
+
+template <typename T>
+void EmitPod(Recorder& r, RecordType type, const T& record) {
+    const std::array parts{Bytes(record)};
+    Emit(r, type, parts);
+}
+
+/// A Writes record of guest memory as it is now.
+Record WritesOf(const Recorder& r, std::span<const WrittenRange> ranges) {
+    u64 words = 0;
+    for (const WrittenRange& range : ranges) {
+        words += range.words;
+    }
+    const WritesRecord header{static_cast<u32>(ranges.size()), static_cast<u32>(words)};
+    std::vector<std::span<const u8>> parts{Bytes(header), ArrayBytes(ranges)};
+    parts.reserve(ranges.size() + 2);
+    for (const WrittenRange& range : ranges) {
+        parts.emplace_back(r.backing + u64{range.word} * sizeof(u32),
+                           u64{range.words} * sizeof(u32));
+    }
+    return MakeRecord(RecordType::Writes, parts);
+}
+
+/// Maps made after the snapshot: the SMMU runs and what their pages hold.
+void EmitRuns(Recorder& r, std::span<const SmmuMapRecord> runs) {
+    const std::vector<u64> pages = TrackRuns(r, runs);
+    for (const SmmuMapRecord& run : runs) {
+        EmitPod(r, RecordType::SmmuMap, run);
+    }
+    std::vector<WrittenRange> ranges;
+    for (const u64 page : pages) {
+        if (!IsZero({r.backing + (page << PageBits), PageSize})) {
+            ranges.push_back({static_cast<u32>(page * WrittenWords::WordsPerPage),
+                              static_cast<u32>(WrittenWords::WordsPerPage)});
+        }
+    }
+    if (!ranges.empty()) {
+        const Record record = WritesOf(r, ranges);
+        const std::array parts{std::span<const u8>{record.payload}};
+        Emit(r, record.type, parts);
+    }
+}
+
+GmmuMapRecord ToRecord(const Tegra::MemoryManager& manager, const MapLog::Entry& entry) {
+    return {static_cast<u32>(manager.GetID()),
+            entry.kind,
+            entry.gpu_address,
+            entry.device_address,
+            entry.end - entry.gpu_address,
+            static_cast<u8>(entry.big_pages ? 1 : 0),
+            static_cast<u8>(entry.sparse ? 1 : 0)};
 }
 
 void WriteGmmuMap(Recorder& r, const Tegra::MemoryManager& manager, const MapLog::Entry& entry) {
-    r.writer->WritePod(RecordType::GmmuMap,
-                       GmmuMapRecord{static_cast<u32>(manager.GetID()), entry.kind,
-                                     entry.gpu_address, entry.device_address,
-                                     entry.end - entry.gpu_address,
-                                     static_cast<u8>(entry.big_pages ? 1 : 0),
-                                     static_cast<u8>(entry.sparse ? 1 : 0)});
+    r.writer->WritePod(RecordType::GmmuMap, ToRecord(manager, entry));
 }
 
-/// The CPU writes since the last command, as they are now: only the bytes written, so GPU
-/// results elsewhere on the page stay the replay's own.
-void FlushDirty(Recorder& r) {
-    std::vector<std::pair<u64, u32>> ranges;
-    {
-        std::scoped_lock lock{r.dirty_mutex};
-        ranges.reserve(r.dirty_pages.size());
-        for (const u64 page : r.dirty_pages) {
-            ranges.emplace_back(page, r.dirty[page]);
-            r.dirty[page] = 0;
-        }
-        r.dirty_pages.clear();
+/// The CPU writes since the last call, as they are now: only the words written, so GPU results
+/// next to them stay the replay's own.
+std::optional<Record> TakeWrites(Recorder& r) {
+    WrittenWords* const written = r.written.load(std::memory_order_acquire);
+    if (written == nullptr || written->Empty()) {
+        return std::nullopt;
     }
-    std::ranges::sort(ranges);
-    for (const auto& [page, extent] : ranges) {
-        const u64 physical = (page << PageBits) + (extent & 0xffff);
-        r.writer->WriteMemory(physical, {r.backing + physical, (extent >> 16) - (extent & 0xffff)});
+    const auto ranges = written->Take();
+    if (ranges.empty()) {
+        return std::nullopt;
     }
+    return WritesOf(r, ranges);
 }
 
-void WriteSubmit(const Tegra::CommandList& list, s32 channel, Recorder& r) {
+Record SubmitOf(const Tegra::CommandList& list, s32 channel) {
     if (list.copy_job != 0) {
         Tegra::DmaPusher::WaitForSnapshotCopies();
     }
@@ -230,27 +299,73 @@ void WriteSubmit(const Tegra::CommandList& list, s32 channel, Recorder& r) {
         ArrayBytes(std::span<const u32>{list.submitted_offsets}),
         ArrayBytes(words),
         ArrayBytes(std::span<const u32>{list.deferred_entries})};
-    r.writer->Write(RecordType::Submit, parts);
+    return MakeRecord(RecordType::Submit, parts);
+}
+
+Record PresentOf(const Recorder& r, const PendingPresent& present) {
+    const PresentRecord header{SinceStart(r), static_cast<u32>(present.layers.size()),
+                               static_cast<u32>(present.fences.size())};
+    const std::array<std::span<const u8>, 3> parts{
+        Bytes(header), ArrayBytes(std::span<const PresentLayer>{present.layers}),
+        ArrayBytes(std::span<const PresentFence>{present.fences})};
+    return MakeRecord(RecordType::Present, parts);
+}
+
+void Write(Recorder& r, const Record& record) {
+    r.writer->Write(record.type, std::span<const u8>{record.payload});
+    if (record.type == RecordType::Present) {
+        ++r.presents;
+    }
 }
 
 void WritePresents(Recorder& r) {
     for (const PendingPresent& present : r.pending_presents) {
-        const PresentRecord header{
-            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() -
-                                                                                  r.start)
-                                 .count()),
-            static_cast<u32>(present.layers.size()), static_cast<u32>(present.fences.size())};
-        const std::array<std::span<const u8>, 3> parts{
-            Bytes(header), ArrayBytes(std::span<const PresentLayer>{present.layers}),
-            ArrayBytes(std::span<const PresentFence>{present.fences})};
-        r.writer->Write(RecordType::Present, parts);
-        ++r.presents;
+        Write(r, PresentOf(r, present));
     }
     r.pending_presents.clear();
 }
 
+/// Guest order: how far the GPU is, for what the guest does now.
+Record MarkOf(Recorder& r) {
+    const auto& syncpoints = r.system->Host1x().GetSyncpointManager();
+    std::vector<PresentFence> moved;
+    std::scoped_lock lock{r.guest.mutex};
+    for (u32 id = 0; id < r.guest.syncpoints.size(); ++id) {
+        const u32 value = syncpoints.GetGuestSyncpointValue(id);
+        if (value != r.guest.syncpoints[id]) {
+            r.guest.syncpoints[id] = value;
+            moved.push_back({static_cast<s32>(id), value});
+        }
+    }
+    const u64 done = Common::Nx2Activity::g_gpu.commands_done.load(std::memory_order_acquire);
+    const GuestMarkRecord header{SinceStart(r), r.guest.order.SubmitsDone(done),
+                                 static_cast<u32>(moved.size())};
+    const std::array<std::span<const u8>, 2> parts{
+        Bytes(header), ArrayBytes(std::span<const PresentFence>{moved})};
+    return MakeRecord(RecordType::GuestMark, parts);
+}
+
+/// Guest order: the guest's writes so far come next, behind a mark.
+void AddWrites(Recorder& r, bool always_mark) {
+    auto writes = TakeWrites(r);
+    if (writes || always_mark) {
+        r.guest.order.AddEvent(MarkOf(r));
+    }
+    if (writes) {
+        r.guest.order.AddEvent(std::move(*writes));
+    }
+}
+
 void Release(Recorder& r) {
+    r.guest.on = false;
     g_recording = false;
+    // Another recording gets its own: r.written stays readable for a thread in NoteCpuWrite.
+    r.written = nullptr;
+    r.guest.order.Clear();
+    {
+        std::scoped_lock lock{r.guest.mutex};
+        r.guest.presents.clear();
+    }
     if (r.system != nullptr) {
         auto& smmu = r.system->Host1x().MemoryManager();
         for (const auto& [address, size] : r.cached) {
@@ -258,14 +373,6 @@ void Release(Recorder& r) {
         }
     }
     r.cached.clear();
-    {
-        std::scoped_lock lock{r.dirty_mutex};
-        r.tracked = {};
-        r.dirty = {};
-        r.dirty_pages = {};
-        r.backing = nullptr;
-        r.backing_size = 0;
-    }
     r.writer.reset();
     r.pending_presents.clear();
     r.address_spaces.clear();
@@ -281,8 +388,11 @@ void Finish(Recorder& r) {
     const u64 bytes = r.writer->BytesIn();
     if (r.writer->Finish()) {
         r.last_trace = r.options.path.string();
-        LOG_INFO(HW_GPU, "GPU trace: wrote {} ({} presents, {} MiB before compression)",
-                 r.last_trace, r.presents, bytes >> 20);
+        LOG_INFO(HW_GPU,
+                 "GPU trace: DONE, wrote {} ({} presents in {:.1f} s, {} MiB, {} MiB before "
+                 "compression). It holds game data: keep it on this computer",
+                 r.last_trace, r.presents, static_cast<double>(SinceStart(r)) / 1e9,
+                 r.writer->BytesOut() >> 20, bytes >> 20);
     } else {
         r.last_error = "writing " + r.options.path.string() + " failed";
         LOG_ERROR(HW_GPU, "GPU trace: {}", r.last_error);
@@ -326,6 +436,17 @@ bool Snapshot(Recorder& r, Core::System& system) {
             program_id = channel->program_id;
         }
     }
+    // The renderer's settings, for a replay that is timed. No text ones: those can be paths.
+    nlohmann::json settings = nlohmann::json::object();
+    for (const auto category :
+         {Settings::Category::Renderer, Settings::Category::RendererAdvanced,
+          Settings::Category::RendererHacks, Settings::Category::RendererExtensions}) {
+        for (const auto* const setting : Settings::values.linkage.by_category[category]) {
+            if (setting->TypeId() != "string") {
+                settings[setting->GetLabel()] = setting->ToString();
+            }
+        }
+    }
     const nlohmann::json config{
         {"build", std::string{Common::g_build_fullname}},
         {"program_id", fmt::format("{:016X}", program_id)},
@@ -334,6 +455,8 @@ bool Snapshot(Recorder& r, Core::System& system) {
         {"width", 1920},
         {"height", 1080},
         {"presents", r.options.presents},
+        {"guest_order", r.options.guest_order},
+        {"settings", settings},
     };
     const std::string text = config.dump();
     r.writer->Write(RecordType::Config, {reinterpret_cast<const u8*>(text.data()), text.size()});
@@ -355,18 +478,42 @@ bool Snapshot(Recorder& r, Core::System& system) {
         for (const SmmuMapRecord& run : runs) {
             rasterizer->FlushRegion(run.device_address, run.size);
         }
+        if (r.options.guest_order) {
+            // Releases that wait for the host GPU have landed: nothing makes them in a replay.
+            rasterizer->ReleaseFences(true);
+            // GPURender may have got that wait as a packet: until it played it.
+            split.LendRender([] {});
+        }
     });
+    if (r.options.guest_order) {
+        split.Drain();
+    }
     {
-        std::scoped_lock lock{r.dirty_mutex};
         auto& memory = system.DeviceMemory().buffer;
         r.backing = memory.BackingBasePointer();
         r.backing_size = memory.BackingSize();
-        r.tracked.assign(r.backing_size >> PageBits, 0);
-        r.dirty.assign(r.backing_size >> PageBits, 0);
+        r.written_storage.push_back(std::make_unique<WrittenWords>(r.backing_size));
+        r.written = r.written_storage.back().get();
     }
     r.physical_pages.assign(r.backing_size >> PageBits, false);
+    if (r.options.guest_order) {
+        r.guest.order.Clear();
+        for (u32 id = 0; id < r.guest.syncpoints.size(); ++id) {
+            r.guest.syncpoints[id] =
+                system.Host1x().GetSyncpointManager().GetGuestSyncpointValue(id);
+        }
+        r.guest.on = true;
+    }
     g_recording = true;
-    CaptureRuns(r, runs);
+    for (const u64 page : TrackRuns(r, runs)) {
+        const std::span<const u8> bytes{r.backing + (page << PageBits), PageSize};
+        if (!IsZero(bytes)) {
+            r.writer->WriteMemory(page << PageBits, bytes);
+        }
+    }
+    for (const SmmuMapRecord& run : runs) {
+        r.writer->WritePod(RecordType::SmmuMap, run);
+    }
 
     Tegra::Control::ChannelState* any_channel = nullptr;
     for (const auto& channel : channels) {
@@ -407,6 +554,11 @@ void CheckFileTrigger(Recorder& r) {
     if (const char* presents = std::getenv("EDEN_NX2_GPU_TRACE_PRESENTS")) {
         options.presents = std::max(1u, static_cast<u32>(std::strtoul(presents, nullptr, 10)));
     }
+    if (const char* megabytes = std::getenv("EDEN_NX2_GPU_TRACE_MAX_MB")) {
+        options.max_bytes = std::strtoull(megabytes, nullptr, 10) << 20;
+    }
+    const char* const guest_order = std::getenv("EDEN_NX2_GPU_TRACE_GUEST_ORDER");
+    options.guest_order = guest_order != nullptr && guest_order[0] == '1';
     r.options = options;
     r.stop = false;
     r.last_error.clear();
@@ -456,27 +608,15 @@ RecorderStatus GetRecorderStatus() {
 }
 
 void NoteCpuWrite(const u8* pointer, size_t size) {
-    if (!g_recording.load(std::memory_order_relaxed) || size == 0) {
+    if (!g_recording.load(std::memory_order_relaxed)) {
         return;
     }
     auto& r = Get();
-    std::scoped_lock lock{r.dirty_mutex};
-    if (pointer < r.backing || pointer >= r.backing + r.backing_size) {
+    WrittenWords* const written = r.written.load(std::memory_order_acquire);
+    if (written == nullptr || pointer < r.backing || pointer >= r.backing + r.backing_size) {
         return;
     }
-    const u64 begin = static_cast<u64>(pointer - r.backing);
-    const u64 end = std::min<u64>(begin + size, r.backing_size);
-    for (u64 page = begin >> PageBits; (page << PageBits) < end; ++page) {
-        if (r.tracked[page] == 0) {
-            continue;
-        }
-        const u32 low = static_cast<u32>(std::max(begin, page << PageBits) - (page << PageBits));
-        const u32 high = static_cast<u32>(std::min(end, (page + 1) << PageBits) - (page << PageBits));
-        if (r.dirty[page] == 0) {
-            r.dirty_pages.push_back(page);
-        }
-        r.dirty[page] = MergeExtent(r.dirty[page], low, high);
-    }
+    written->Note(static_cast<u64>(pointer - r.backing), size);
 }
 
 void NoteDeviceWrite(DAddr address, u64 size) {
@@ -522,10 +662,9 @@ void NoteGmmuMap(const Tegra::MemoryManager& memory_manager, const MapLog::Entry
         return;
     }
     if (!entry.sparse) {
-        const auto runs = NewDeviceRuns(r, entry.device_address, entry.end - entry.gpu_address);
-        CaptureRuns(r, runs);
+        EmitRuns(r, NewDeviceRuns(r, entry.device_address, entry.end - entry.gpu_address));
     }
-    WriteGmmuMap(r, memory_manager, entry);
+    EmitPod(r, RecordType::GmmuMap, ToRecord(memory_manager, entry));
 }
 
 void NoteGmmuUnmap(const Tegra::MemoryManager& memory_manager, GPUVAddr gpu_address, u64 size) {
@@ -537,9 +676,60 @@ void NoteGmmuUnmap(const Tegra::MemoryManager& memory_manager, GPUVAddr gpu_addr
     if (!r.writer || !r.address_spaces.contains(memory_manager.GetID())) {
         return;
     }
-    r.writer->WritePod(RecordType::GmmuUnmap,
-                       GmmuUnmapRecord{static_cast<u32>(memory_manager.GetID()), 0, gpu_address,
-                                       size});
+    EmitPod(r, RecordType::GmmuUnmap,
+            GmmuUnmapRecord{static_cast<u32>(memory_manager.GetID()), 0, gpu_address, size});
+}
+
+void NoteQueued(u64 fence, const Tegra::CommandList* submit, s32 channel, bool tick) {
+    auto& r = Get();
+    if (!g_recording.load(std::memory_order_acquire) || !r.guest.on) {
+        return;
+    }
+    AddWrites(r, submit != nullptr);
+    GuestOrder::Records records;
+    if (submit != nullptr) {
+        records.push_back(SubmitOf(*submit, channel));
+    } else if (tick) {
+        std::vector<PendingPresent> presents;
+        {
+            std::scoped_lock lock{r.guest.mutex};
+            presents.swap(r.guest.presents);
+        }
+        for (const PendingPresent& present : presents) {
+            records.push_back(MarkOf(r));
+            records.push_back(PresentOf(r, present));
+        }
+    }
+    r.guest.order.Queue(fence, std::move(records), submit != nullptr);
+}
+
+void NoteGuestWaitBegins() {
+    auto& r = Get();
+    if (!g_recording.load(std::memory_order_acquire) || !r.guest.on) {
+        return;
+    }
+    AddWrites(r, false);
+}
+
+void NoteGuestWaited(u32 syncpoint, u32 value) {
+    auto& r = Get();
+    if (!g_recording.load(std::memory_order_acquire) || !r.guest.on) {
+        return;
+    }
+    const GuestWaitRecord record{SinceStart(r), syncpoint, value};
+    const std::array parts{Bytes(record)};
+    r.guest.order.AddEvent(MakeRecord(RecordType::GuestWait, parts));
+}
+
+void NoteGuestRead(DAddr address, u64 size) {
+    auto& r = Get();
+    if (!g_recording.load(std::memory_order_acquire) || !r.guest.on) {
+        return;
+    }
+    NoteGuestWaitBegins();
+    const GuestReadRecord record{SinceStart(r), address, size};
+    const std::array parts{Bytes(record)};
+    r.guest.order.AddEvent(MakeRecord(RecordType::GuestRead, parts));
 }
 
 void NotePresent(std::span<const Tegra::FramebufferConfig> layers,
@@ -547,14 +737,13 @@ void NotePresent(std::span<const Tegra::FramebufferConfig> layers,
     if (!g_recording.load(std::memory_order_relaxed)) {
         return;
     }
-    PendingPresent present;
-    for (const auto& layer : layers) {
-        present.layers.push_back(ToLayer(layer));
-    }
-    for (const auto& fence : fences) {
-        present.fences.push_back({fence.id, fence.value});
-    }
+    PendingPresent present = ToPending(layers, fences);
     auto& r = Get();
+    if (r.guest.on) {
+        std::scoped_lock lock{r.guest.mutex};
+        r.guest.presents.push_back(std::move(present));
+        return;
+    }
     std::scoped_lock lock{r.mutex};
     if (r.writer) {
         r.pending_presents.push_back(std::move(present));
@@ -562,7 +751,7 @@ void NotePresent(std::span<const Tegra::FramebufferConfig> layers,
 }
 
 void OnCommand(Core::System& system, bool channels_pending, const Tegra::CommandList* submit,
-               s32 channel, bool tick) {
+               s32 channel, bool tick, u64 fence) {
     auto& r = Get();
     std::scoped_lock lock{r.mutex};
     if (!r.writer) {
@@ -585,21 +774,55 @@ void OnCommand(Core::System& system, bool channels_pending, const Tegra::Command
             return;
         }
     }
-    if (submit != nullptr && !r.channels.contains(channel)) {
+    const auto unknown_channel = [&r](s32 id) {
+        if (r.channels.contains(id)) {
+            return false;
+        }
         LOG_WARNING(HW_GPU, "GPU trace: channel {} began after the snapshot, ending the recording",
-                    channel);
-        WritePresents(r);
-        Finish(r);
-        return;
+                    id);
+        return true;
+    };
+    if (r.options.guest_order) {
+        if (!r.guest.order.Known(fence)) {
+            // Queued before the snapshot, or while it was made and before the guest side was on.
+            GuestOrder::Records records;
+            if (submit != nullptr) {
+                records.push_back(SubmitOf(*submit, channel));
+            }
+            r.guest.order.Late(fence, std::move(records), submit != nullptr);
+        }
+        const u64 done = Common::Nx2Activity::g_gpu.commands_done.load(std::memory_order_acquire);
+        for (const Record& record : r.guest.order.Take(done)) {
+            if ((record.type == RecordType::Submit &&
+                 unknown_channel(record.As<SubmitRecord>().channel)) ||
+                r.presents >= r.options.presents) {
+                Finish(r);
+                return;
+            }
+            Write(r, record);
+        }
+    } else {
+        if (submit != nullptr && unknown_channel(channel)) {
+            WritePresents(r);
+            Finish(r);
+            return;
+        }
+        if (const auto writes = TakeWrites(r)) {
+            Write(r, *writes);
+        }
+        if (submit != nullptr) {
+            Write(r, SubmitOf(*submit, channel));
+        }
+        if (tick) {
+            WritePresents(r);
+        }
     }
-    FlushDirty(r);
-    if (submit != nullptr) {
-        WriteSubmit(*submit, channel, r);
+    const bool full = r.options.max_bytes != 0 && r.writer->BytesOut() >= r.options.max_bytes;
+    if (full) {
+        LOG_WARNING(HW_GPU, "GPU trace: the file has its largest size ({} MiB) after {} presents",
+                    r.options.max_bytes >> 20, r.presents);
     }
-    if (tick) {
-        WritePresents(r);
-    }
-    if (r.stop || r.presents >= r.options.presents || !r.writer->IsOpen()) {
+    if (r.stop || full || r.presents >= r.options.presents || !r.writer->IsOpen()) {
         Finish(r);
     }
 }

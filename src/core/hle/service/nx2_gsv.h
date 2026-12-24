@@ -50,6 +50,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/gpu_trace/recorder.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_client_session.h"
 #include "core/hle/kernel/k_process.h"
@@ -306,11 +307,13 @@ private:
         request.syncpoint = syncpoint;
         request.pending = true;
         auto& manager = system.Host1x().GetSyncpointManager();
+        VideoCommon::GpuTrace::NoteGuestWaitBegins();
         // The action runs on the thread that reaches the value, or inline if it is already
         // reached.
         request.handle = manager.RegisterGuestAction(
             syncpoint, static_cast<u32>(value),
-            [shared = m_shared, &kernel = system.Kernel(), &request, event] {
+            [shared = m_shared, &kernel = system.Kernel(), &request, event, syncpoint, value] {
+                VideoCommon::GpuTrace::NoteGuestWaited(syncpoint, static_cast<u32>(value));
                 std::scoped_lock lk{shared->mutex};
                 if (!shared->alive) {
                     return;
@@ -2973,6 +2976,12 @@ private:
         }
         auto& syncpoints = system.Host1x().GetSyncpointManager();
         const auto start = std::chrono::steady_clock::now();
+        VideoCommon::GpuTrace::NoteGuestWaitBegins();
+        SCOPE_EXIT {
+            if (syncpoints.IsReadyGuest(fence_id, fence_value)) {
+                VideoCommon::GpuTrace::NoteGuestWaited(fence_id, fence_value);
+            }
+        };
         // Long enough to cover shader/pipeline compile stalls: a game that gets more than a few
         // command buffers ahead misses the equal-value gates its other channels acquire.
         const auto deadline = start + std::chrono::milliseconds{4000};

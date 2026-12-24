@@ -122,7 +122,9 @@ add_library(video_core STATIC
     gpu_split.h
     gpu_thread.cpp
     gpu_thread.h
+    gpu_trace/guest_order.h
     gpu_trace/map_log.h
+    gpu_trace/read_ahead.h
     gpu_trace/recorder.cpp
     gpu_trace/recorder.h
     gpu_trace/replay.cpp
@@ -131,8 +133,10 @@ add_library(video_core STATIC
     gpu_trace/sample.h
     gpu_trace/state.cpp
     gpu_trace/state.h
+    gpu_trace/thread_times.h
     gpu_trace/trace_file.cpp
     gpu_trace/trace_file.h
+    gpu_trace/written_words.h
     guest_memory.h
     host_vsync.cpp
     host_vsync.h
