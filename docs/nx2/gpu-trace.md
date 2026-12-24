@@ -65,7 +65,7 @@ as by polling a semaphore or its copy of a syncpoint. Check a trace once: `--pac
 `--bench` writes the pictures of a replay that overlaps like that, and they must be those of
 `--pace ordered`. If they differ, use `--in-flight 1` or `strict`.
 
-A replay in any pace but `ordered` takes over the trace's renderer settings (not the device).
+A replay takes over the renderer settings that a trace holds (not the device).
 `--setting <name>=<value>` changes one. Pipelines are built before the draw that needs them, so the
 first launch is slow; the driver's cache helps the next ones. `--renderer null` leaves out the
 Vulkan backend and with it the GPU split: it times the parsing alone and lacks everything the GPU
@@ -79,12 +79,22 @@ python3 tools/nx2/trace_replay.py bench --cli <eden-cli or AppImage> <trace> --o
 python3 tools/nx2/trace_replay.py same --cli <eden-cli or AppImage> <trace> --out <dir> --variant ...
 ```
 
-`bench` launches the replay with and without each set of environment switches in turns, compares
-within each round and prints the difference in ms a frame with its 95% interval, for the frame and
-for the GPU threads. `same` replays without switches twice and then with each set, and compares every
-frame. Both use data folders of their own under `<dir>/home`.
+Run `same` first. It replays the trace drained (`ordered`) without switches twice and with each set,
+then once more with the CPU running ahead (`guest`, or `strict` if that changes pictures; `pace.txt`
+in its folder says which `bench` can use), and compares every frame. It also checks the recording
+itself: a trace in guest order made by the file trigger holds one picture the game showed, and one of
+the replayed frames must look like it. The switches that `EDEN_NX2_AB_CYCLE` knows count what they did
+(`switches` in `frames.json`), and one that did nothing is reported as not tested. Pictures are deleted
+unless `--keep` is given.
 
-`eden-cli --gpu-trace-sample-game <trace> [frames] [draws]` writes a synthetic trace in guest order
+`bench` first compares its frame time without switches with the game's, which the recorder measured
+over 200 presents before it began (`game_frame_ms`). More than 15% apart, the replay doesn't wait where
+the game does, and only the threads' times count. It launches the replay with and without each set of environment switches in turns, compares
+within each round and prints the difference in ms a frame with its 95% interval, for the frame and
+for the GPU threads. The results are written after each launch's round, also when it is stopped. Both
+use data folders of their own under `<dir>/home`.
+
+`eden-cli --gpu-trace-sample-game <trace> [frames] [draws] [mesh]` writes a synthetic trace in guest order
 (three buffers in turns, syncpoint waits and present fences) to try all this without a game.
 
 What a timed replay doesn't tell: how the game itself reacts (it renders the recorded frames however
@@ -105,7 +115,14 @@ With `EDEN_NX2_GPU_TRACE_GUEST_ORDER=1` the file trigger records in guest order:
 guest queued them instead of where the GPU thread took them, each behind what the CPU wrote before
 that, with the guest's syncpoint waits and its reads of GPU-written memory. Such a trace can be
 timed; it replays for pictures like any other. `EDEN_NX2_GPU_TRACE_MAX_MB` ends a recording at a file
-size (8192 by default). The log line `GPU trace: DONE, wrote ...` says that the file is complete.
+size (8192 by default), and so does a disk with less than 2 GiB free; during the snapshot either means
+that it failed. The log says `GPU trace: DONE, wrote ...` or `GPU trace: FAILED: ...`. The file is
+called `*.lxtrace.part` until it is complete, and deleted if it can't be.
+
+Record a replay in guest order (`--record-guest-order`) in another pace than `ordered`, whose writes run
+on the GPU thread behind commands queued later, and only from a trace whose presents have fences:
+`--gpu-trace-sample-draws` and `-mesh` have none, so in any pace but `ordered` their presents may show
+a frame before it is drawn.
 
 1. **Snapshot.** The GPU split drains and the 3D and compute engines take their state back from its front. Then the recorder writes every GPU address space and its mappings, from a map log each address space keeps, and the engine and global state. GPU-written data in the caches is flushed to guest memory, and every guest page the mappings reach is copied (zero pages skipped, identical pages stored once).
 2. **CPU writes.** For the window, the recorder holds a cached-page reference on every page it copied, so each guest CPU write to them takes the rasterizer write path, where it is noted after the store. Before each later GPU command, the 32-bit words written since the previous command are recorded with their current content, so GPU results next to them stay the replay's own. Recording needs the JIT CPU backend: NCE notes a write when it faults, before the store lands, so a recording under NCE fails to start. CPU-heavy scenes run slower while recording.

@@ -16,7 +16,9 @@ ones for the replaying device class; it exits 1 on a mismatch.
 bench times a trace recorded in guest order with and without switches (environment variables;
 EDEN_NX2_ may be left out), in turns and in new processes, until the rounds or the minutes are
 over, and prints how the frame time and the threads' times differ. same replays a trace with and
-without the switches and compares the frames; it exits 1 if any differs. Neither needs a player.
+without the switches, drained and with the CPU running ahead, and compares the frames with each other
+and with the picture the game showed; it exits 1 if anything differs or failed, 3 if a switch did
+nothing. Neither needs a player.
 """
 
 import argparse
@@ -279,13 +281,33 @@ def own_environment(out, switches):
 
 
 def run_cli(command, environment, seconds):
-    """Runs it with exactly this environment. Returns whether it worked and its last lines."""
+    """Runs it with exactly this environment, in the data folder: a "user" folder in the current
+    one would be taken for a portable installation. Returns whether it worked and its last lines."""
     try:
         result = subprocess.run(command, capture_output=True, text=True, errors="replace",
-                                env=environment, timeout=seconds)
+                                env=environment, timeout=seconds,
+                                cwd=environment.get("XDG_DATA_HOME"))
     except subprocess.TimeoutExpired:
         return False, f"no end after {seconds} s"
     return result.returncode == 0, "\n".join(result.stderr.splitlines()[-5:])
+
+
+def unknown_switches(cli, variants):
+    """The EDEN_ switches of the variants whose names are nowhere in the program: typing errors."""
+    program = Path(cli).read_bytes()
+    return sorted({key for _, switches in variants for key in switches
+                   if key.startswith("EDEN_") and key.encode() not in program})
+
+
+def acted(switches, counted):
+    """Whether a variant's switches did something, from a replay's own counts: True, False, or None
+    if none of them is counted. Also says so in words."""
+    counts = {key: counted.get(key) for key, value in switches.items() if value != "0"}
+    words = ", ".join(f"{key.removeprefix('EDEN_NX2_')} "
+                      f"{'not counted' if count is None else f'acted {count} times'}"
+                      for key, count in counts.items())
+    known = [count for count in counts.values() if count is not None]
+    return (any(known) if known else None), words or "nothing switched on"
 
 
 def run_time(bench):
@@ -310,16 +332,35 @@ def interval(differences):
     return mean, t * statistics.stdev(differences) / math.sqrt(count)
 
 
-def bench_report(rounds, names):
+# Farther than this from the game's own frame time, a replay doesn't wait where the game does.
+LIKE_THE_GAME = 0.15
+CANNOT_JUDGE = """A replay can't judge: where threads run (pinning, the game's own threads aren't there), how they
+fight for cores with the game, and anything about the way to the screen (presentation, vsync,
+frame pacing). Confirm a gain in the game."""
+
+
+def bench_report(rounds, variants, game_ms=0.0):
     """The table of bench. `rounds` holds per round a dict of the bench results by variant name;
-    each variant is compared with the baseline of its own round."""
+    each variant is compared with the baseline of its own round. `game_ms` is the game's own frame
+    time, 0 if unknown."""
     lines = []
     baseline = [run_time(each[BASELINE]) for each in rounds if BASELINE in each]
     if not baseline:
         return "no baseline run worked"
+    off = statistics.fmean(baseline)
+    if game_ms <= 0:
+        lines.append("WARNING: the game's own frame time is unknown (--game-ms), so nothing says "
+                     "whether the frame times below are the game's. Count only the threads' times.")
+    elif abs(off / game_ms - 1) > LIKE_THE_GAME:
+        lines.append(f"WARNING: a frame took {game_ms:.2f} ms in the game and takes {off:.2f} ms here "
+                     f"({off / game_ms - 1:+.0%}). This replay doesn't wait like the game: DON'T use "
+                     f"FASTER and SLOWER below, only the threads' times on a core.")
+    else:
+        lines.append(f"A frame took {game_ms:.2f} ms in the game and takes {off:.2f} ms here "
+                     f"({off / game_ms - 1:+.0%}): close enough to compare.")
     lines.append(f"{BASELINE}: {statistics.fmean(baseline):.3f} ms a frame, {len(baseline)} runs, "
                  f"from {min(baseline):.3f} to {max(baseline):.3f}")
-    for name in names:
+    for name, switches in variants:
         pairs = [each for each in rounds if BASELINE in each and name in each]
         if not pairs:
             lines.append(f"{name}: no run worked")
@@ -332,6 +373,11 @@ def bench_report(rounds, names):
             verdict = "SLOWER"
         lines.append(f"{name}: {mean:+.3f} ms a frame ({mean - half:+.3f} to {mean + half:+.3f}, "
                      f"{len(pairs)} pairs): {verdict}")
+        did, words = acted(switches, pairs[-1][name].get("switches", {}))
+        if did is False:
+            lines.append(f"    IT DID NOTHING in this scene: {words}")
+        else:
+            lines.append(f"    {words}")
         threads = {thread for each in pairs for side in (name, BASELINE)
                    for thread in each[side].get("threads", {})}
         rows = []
@@ -346,86 +392,197 @@ def bench_report(rounds, names):
         for _, thread, before, change, spread in sorted(rows):
             lines.append(f"    {thread}: {before:.2f} ms on a core, {change:+.3f} "
                          f"(+/- {spread:.3f})")
+    lines.append(CANNOT_JUDGE)
     return "\n".join(lines)
+
+
+def prepare(args):
+    """The program to run, or None after saying why not."""
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    cli = find_cli(args.cli, out)
+    unknown = unknown_switches(cli, args.variant)
+    if unknown:
+        print(f"FAILED: this build has no {', '.join(unknown)}")
+        return None
+    return cli
 
 
 def bench(args):
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    cli = find_cli(args.cli, out)
+    cli = prepare(args)
+    if cli is None:
+        return 1
     variants = [(BASELINE, {}), *args.variant]
     rounds = []
     end = time.monotonic() + args.minutes * 60 if args.minutes else math.inf
-    number = 0
     failures = 0
-    # The first launch builds the pipelines for the caches and isn't counted.
-    for number in range(args.rounds + 1):
-        if rounds and time.monotonic() > end:
-            break
-        results = {}
-        turn = number % len(variants)
-        for name, switches in variants[turn:] + variants[:turn]:
-            if number == 0 and name != BASELINE:
-                continue
-            work = out / "runs" / f"{number:03}-{name}"
-            command = [str(cli), "--replay", str(args.trace), "--out", str(work), "--bench",
-                       "--pace", args.pace, "--warmup", str(args.warmup), *args.extra]
-            work.mkdir(parents=True, exist_ok=True)
-            worked, tail = run_cli(command, own_environment(out, switches), args.timeout)
-            result = {}
-            if worked:
-                result = json.loads((work / "frames.json").read_text()).get("bench", {})
-            if "mean_ms" not in result:
-                failures += 1
-                print(f"round {number} {name}: FAILED: {result.get('error', tail)}", flush=True)
-                continue
-            if result.get("timeouts"):
-                print(f"round {number} {name}: {result['timeouts']} waits of the guest were never "
-                      f"met, not counted", flush=True)
-                failures += 1
-                continue
-            print(f"{'caches' if number == 0 else f'round {number}'} {name}: "
-                  f"{run_time(result):.3f} ms a frame", flush=True)
-            results[name] = result
-        if number != 0:
-            rounds.append(results)
-        elif not results:
-            return 1
-    report = bench_report(rounds, [name for name, _ in args.variant])
-    print(report)
-    (out / "bench.txt").write_text(report + "\n")
-    (out / "bench.json").write_text(json.dumps(rounds))
-    return 1 if failures else 0
+    game_ms = args.game_ms
+
+    def report():
+        text = bench_report(rounds, args.variant, game_ms)
+        for name, content in (("bench.txt", text + "\n"), ("bench.json", json.dumps(rounds))):
+            part = out / (name + ".part")
+            part.write_text(content)
+            part.replace(out / name)
+        return text
+
+    interrupted = False
+    try:
+        # The first launch builds the pipelines for the caches and isn't counted.
+        for number in range(args.rounds + 1):
+            if rounds and time.monotonic() > end:
+                break
+            results = {}
+            if number != 0:
+                rounds.append(results)
+            turn = number % len(variants)
+            for name, switches in variants[turn:] + variants[:turn]:
+                if number == 0 and name != BASELINE:
+                    continue
+                work = out / "run"
+                shutil.rmtree(work, ignore_errors=True)
+                work.mkdir(parents=True)
+                command = [str(cli), "--replay", str(Path(args.trace).resolve()), "--out", str(work),
+                           "--bench", "--pace", args.pace, "--warmup", str(args.warmup), *args.extra]
+                worked, tail = run_cli(command, own_environment(out, switches), args.timeout)
+                summary = json.loads((work / "frames.json").read_text()) if worked else {}
+                result = summary.get("bench", {})
+                label = "caches" if number == 0 else f"round {number}"
+                if "mean_ms" not in result:
+                    failures += 1
+                    print(f"{label} {name}: FAILED: {tail}", flush=True)
+                    continue
+                if result.get("timeouts"):
+                    print(f"{label} {name}: FAILED: {result['timeouts']} waits of the guest were "
+                          f"never met, not counted", flush=True)
+                    failures += 1
+                    continue
+                print(f"{label} {name}: {run_time(result):.3f} ms a frame", flush=True)
+                result["switches"] = summary.get("switches", {})
+                game_ms = game_ms or summary.get("game_frame_ms", 0.0)
+                results[name] = result
+            if number == 0 and not results:
+                return 1
+            if rounds:
+                report()
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\nstopped: this is what was measured until now")
+    print(report())
+    if failures:
+        print(f"{failures} launches FAILED")
+    worked = any(BASELINE in each and len(each) > 1 for each in rounds)
+    return 1 if failures or not worked else 130 if interrupted else 0
+
+
+def remove_pictures(folder):
+    for picture in Path(folder).glob("*.png"):
+        picture.unlink()
+
+
+def check_game(result):
+    """Compares the picture the emulator showed while it recorded with the replay's best frame.
+    Returns whether they are the same scene."""
+    game = result.get("game")
+    if not game or "psnr" not in game:
+        print("game: NOT CHECKED: the recording has no picture of the game within these frames")
+        return False
+    good = game["psnr"] >= 40
+    exact = "exactly " if game["max"] == 0 else ""
+    print(f"game: frame {game['frame']} of the replay is {exact}the picture the game showed at "
+          f"{game['present']}" if good else
+          f"game: FAILED: no frame of the replay looks like the picture the game showed at "
+          f"{game['present']}, the closest is {game['frame']}",
+          f"({game['psnr']:.1f} dB, 40 or more is good, 100 is equal)")
+    return good
 
 
 def same(args):
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    cli = find_cli(args.cli, out)
+    cli = prepare(args)
+    if cli is None:
+        return 1
+    problems = []
+    idle = []
     base = None
-    differing = 0
-    for name, switches in [(BASELINE, {}), (BASELINE + "-again", {}), *args.variant]:
-        work = out / name
-        work.mkdir(parents=True, exist_ok=True)
-        command = [str(cli), "--replay", str(args.trace), "--out", str(work), "--pace", args.pace,
-                   *args.extra]
+
+    def run(name, switches, pace):
+        """Compares a replay's pictures with the first one's. None if it failed."""
+        nonlocal base
+        work = out / f"{pace}-{name}"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        command = [str(cli), "--replay", str(Path(args.trace).resolve()), "--out", str(work),
+                   "--pace", pace, "--frames", str(args.frames), *args.extra]
         worked, tail = run_cli(command, own_environment(out, switches), args.timeout)
-        if not worked:
-            print(f"{name}: FAILED: {tail}")
-            return 1
-        result = json.loads((work / "frames.json").read_text())
+        result = json.loads((work / "frames.json").read_text()) if worked else {}
+        if not result.get("frames"):
+            print(f"{pace} {name}: FAILED: {tail if not worked else 'it has no frames'}")
+            problems.append(f"{pace} {name}")
+            return None
         if base is None:
-            base = result
-            continue
-        rows = compare_runs(out / BASELINE, base, work, result)
+            base = (work, result)
+            print(f"{pace} {name}: {len(result['frames'])} frames")
+            return result, []
+        rows = compare_runs(base[0], base[1], work, result)
         bad = [row for row in rows if not row["equal"]]
-        print(f"{name}: {len(rows)} frames, {len(bad)} differ" +
-              "".join(f"\n  frame {row['index']}: {row.get('difference')}" for row in bad[:10]))
-        if bad and name == BASELINE + "-again":
-            print("two runs without switches differ: this trace can't tell with this pace")
+        did, words = acted(switches, result.get("switches", {}))
+        print(f"{pace} {name}: {len(rows)} frames, {len(bad)} differ" +
+              (f" ({words})" if switches else "") +
+              "".join(f"\n  frame {row['index']}: {row.get('difference', 'missing')}"
+                      for row in bad[:10]), flush=True)
+        if switches and did is False:
+            print(f"  NOT TESTED: {name} did nothing in these frames")
+            idle.append(f"{pace} {name}")
+        if not args.keep:
+            remove_pictures(work)
+        return result, bad
+
+    try:
+        first = run(BASELINE, {}, "ordered")
+        if first is None:
+            return 1
+        again = run(BASELINE + "-again", {}, "ordered")
+        if again is None or again[1]:
+            print("FAILED: two replays without switches differ, so nothing can be told")
             return 2
-        differing += bool(bad)
-    return 1 if differing else 0
+        if first[0].get("game_frame_ms"):
+            print(f"game: a frame took {first[0]['game_frame_ms']:.2f} ms before the recording")
+        paces = ["ordered"]
+        if args.pace == "ordered":
+            pass
+        elif args.pace:
+            paces.append(args.pace)
+        else:
+            if not check_game(first[0]):
+                problems.append("the game's picture")
+            # As in bench the CPU runs ahead: the pictures must not change.
+            for pace in ("guest", "strict"):
+                overlapping = run(BASELINE, {}, pace)
+                if overlapping is not None and not overlapping[1]:
+                    paces.append(pace)
+                    (out / "pace.txt").write_text(pace + "\n")
+                    print(f"bench can use --pace {pace}")
+                    break
+            else:
+                (out / "pace.txt").unlink(missing_ok=True)
+                print("FAILED: the pictures change once the CPU runs ahead of the GPU: this "
+                      "recording can't be timed")
+                problems.append("overlapping replays")
+        for pace in paces:
+            for name, switches in args.variant:
+                compared = run(name, switches, pace)
+                if compared is not None and compared[1]:
+                    problems.append(f"{pace} {name}")
+    finally:
+        if base is not None and not args.keep:
+            remove_pictures(base[0])
+    if idle:
+        print("NOT TESTED, they did nothing: " + ", ".join(idle))
+    print("FAILED: " + ", ".join(problems) if problems else
+          "THE SAME, as far as tested" if idle else "ALL THE SAME")
+    return 1 if problems else 3 if idle else 0
 
 
 def main():
@@ -455,7 +612,10 @@ def main():
         switches.add_argument("--out", required=True)
         switches.add_argument("--variant", action="append", default=[], type=parse_variant,
                               help="<name>:<switch>=<value>,... (may be given again)")
-        switches.add_argument("--pace", default="guest" if name == "bench" else "ordered")
+        switches.add_argument("--pace", default="guest" if name == "bench" else None,
+                              help=None if name == "bench" else
+                              "compare in ordered and this pace (default: guest, or strict if "
+                              "guest changes the pictures)")
         switches.add_argument("--timeout", type=float, default=900, help="seconds for a launch")
         switches.add_argument("--extra", nargs=argparse.REMAINDER, default=[],
                               help="everything behind it goes to eden-cli")
@@ -464,6 +624,12 @@ def main():
             switches.add_argument("--minutes", type=float, default=0,
                                   help="no new round after this long")
             switches.add_argument("--warmup", type=int, default=60)
+            switches.add_argument("--game-ms", type=float, default=0,
+                                  help="the game's own frame time (default: from the recording)")
+        else:
+            switches.add_argument("--frames", type=int, default=60, help="0 for all")
+            switches.add_argument("--keep", action="store_true",
+                                  help="keep the pictures (they show the game)")
     args = parser.parse_args()
 
     if args.command == "bench":

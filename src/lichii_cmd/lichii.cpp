@@ -492,7 +492,7 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
 ///   eden-cli --replay <trace> --out <dir> --bench [--warmup N]: times it, no pictures.
 ///     [--pace ordered|free|guest|timed|strict] [--in-flight N] [--renderer null]
 ///     [--setting <name>=<value>]... [--record-guest-order]
-///   eden-cli --gpu-trace-sample-game <trace> [frames] [draws]: one in guest order.
+///   eden-cli --gpu-trace-sample-game <trace> [frames] [draws] [mesh]: one in guest order.
 ///   eden-cli --gpu-trace-sample <trace>: writes the synthetic trace.
 ///   eden-cli --gpu-trace-sample-draws <trace>: writes the synthetic trace of 3D draws.
 ///   eden-cli --gpu-trace-sample-mesh <trace>: the same frames, half of the draws by a mesh program.
@@ -515,7 +515,8 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
                 return argc > index ? static_cast<u32>(std::strtoul(argv[index], nullptr, 10))
                                     : otherwise;
             };
-            return GpuTrace::WriteGameSampleTrace(path, number(3, 120), number(4, 300));
+            return GpuTrace::WriteGameSampleTrace(path, number(3, 120), number(4, 300),
+                                                  argc > 5 && std::string_view{argv[5]} == "mesh");
         }
         if (command == "--gpu-trace-sample-mesh") {
             return GpuTrace::WriteDrawSampleTrace(path, true);

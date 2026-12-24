@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -48,6 +49,11 @@ struct RecordOptions {
     /// Record in the order in which the guest did things, with what it waited for, instead of the
     /// order in which the GPU thread took them: for replays that are timed (docs/nx2/gpu-trace.md).
     bool guest_order = false;
+    /// In guest order: for so many presents before the recording starts, the frame time is measured
+    /// with nothing recorded yet. A timed replay can be compared with it.
+    u32 measured_presents = 0;
+    /// In guest order: keeps the picture of this present, to compare a replay with.
+    std::optional<u32> picture;
 };
 
 /// Asks the GPU thread to start recording at its next command with no suspended channel. Any

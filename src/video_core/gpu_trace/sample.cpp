@@ -536,7 +536,8 @@ bool WriteDrawSampleTrace(const std::filesystem::path& path, bool with_mesh) {
     return writer.Finish();
 }
 
-bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 draws) {
+bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 draws,
+                          bool with_mesh) {
     Writer writer{path};
     if (!writer.IsOpen()) {
         return false;
@@ -547,7 +548,8 @@ bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 dra
     constexpr u64 Frame = 16'666'667;
     GuestWrites(writer, 0,
                 {{VertexProgramOffset, Program(VertexProgram, false)},
-                 {PixelProgramOffset, Program(PixelProgram, true)}});
+                 {PixelProgramOffset, Program(PixelProgram, true)},
+                 {MeshProgramOffset, Program(MeshProgram, false)}});
     for (u32 frame = 0; frame < frames; ++frame) {
         const u32 buffer = frame % GameBuffers;
         const u64 target = TargetOffset + buffer * GameTargetStep;
@@ -594,7 +596,8 @@ bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 dra
                                  static_cast<u32>(indices_end >> 32), static_cast<u32>(indices_end)});
             }
             const Commands drawn = DrawFrame(1 + frame % 8,
-                                             draws * part / Parts, draws * (part + 1) / Parts, seed);
+                                             draws * part / Parts, draws * (part + 1) / Parts, seed,
+                                             with_mesh);
             commands.words.insert(commands.words.end(), drawn.words.begin(), drawn.words.end());
             if (part == Parts - 1) {
                 commands.Method(MAXWELL3D_REG_INDEX(sync_info), {GameSyncpoint});

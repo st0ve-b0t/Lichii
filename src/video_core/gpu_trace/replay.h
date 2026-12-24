@@ -60,7 +60,7 @@ struct ReplayOptions {
     bool null_renderer = false;
     /// Uncompressed bytes of the trace read ahead of the replay.
     u64 read_ahead = u64{1} << 30;
-    /// Renderer settings by name, over the recorded ones (those only count when not Ordered).
+    /// Renderer settings by name, over the recorded ones.
     std::vector<std::pair<std::string, std::string>> settings;
 };
 

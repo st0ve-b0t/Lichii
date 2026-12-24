@@ -104,14 +104,33 @@ class TraceReplayTest(unittest.TestCase):
         # The machine slows down by 5 ms from round to round, the switch always saves 1.
         rounds = [{"off": run(20.0 + 5 * i, 12.0), "fast": run(19.0 + 5 * i + 0.1 * (i % 2), 11.0),
                    "none": run(20.0 + 5 * i + (-1) ** i, 12.0)} for i in range(6)]
+        for each in rounds:
+            each["fast"]["switches"] = {"EDEN_NX2_A": 5}
+            each["none"]["switches"] = {"EDEN_NX2_B": 0}
         rounds.append({"off": run(50.0, 12.0)})
-        report = trace_replay.bench_report(rounds, ["fast", "none", "broken"])
+        report = trace_replay.bench_report(
+            rounds, [("fast", {"EDEN_NX2_A": "1"}), ("none", {"EDEN_NX2_B": "1"}), ("broken", {})],
+            36.0)
         lines = report.splitlines()
-        self.assertIn("7 runs", lines[0])
+        self.assertIn("close enough", lines[0])
+        self.assertIn("7 runs", lines[1])
+        self.assertIn("IT DID NOTHING in this scene: B acted 0 times", report)
+        self.assertIn("A acted 5 times", report)
+        self.assertIn("can't judge", report)
+        self.assertIn("DON'T use", trace_replay.bench_report(rounds, [], 21.85))
+        self.assertIn("unknown", trace_replay.bench_report(rounds, []))
         self.assertRegex(report, r"fast: -0\.950 .* 6 pairs\): FASTER")
         self.assertRegex(report, r"GPUBack: 12\.00 ms on a core, -1\.000")
         self.assertRegex(report, r"none: .*not clear")
         self.assertIn("broken: no run worked", report)
+
+    def test_a_variant_must_act(self):
+        acted = trace_replay.acted
+        self.assertEqual(acted({"EDEN_NX2_A": "1", "EDEN_NX2_B": "1"},
+                               {"EDEN_NX2_A": 0, "EDEN_NX2_B": 3})[0], True)
+        self.assertEqual(acted({"EDEN_NX2_A": "1"}, {"EDEN_NX2_A": 0})[0], False)
+        self.assertIsNone(acted({"EDEN_NX2_A": "1"}, {})[0])
+        self.assertIsNone(acted({"EDEN_NX2_A": "0"}, {})[0])
 
     def test_an_interval_needs_two_pairs(self):
         self.assertEqual(trace_replay.interval([1.0]), (1.0, math.inf))

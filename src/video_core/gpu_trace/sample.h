@@ -27,6 +27,7 @@ bool WriteUploadSampleTrace(const std::filesystem::path& path);
 /// A trace in guest order that works like a game: the guest waits for the frame two before the one
 /// it builds, each of three buffers holds a frame's commands, data and target, and presents wait
 /// for their frame's syncpoint. For the paces and the bench mode of the replay.
-bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 draws);
+bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 draws,
+                          bool with_mesh = false);
 
 } // namespace VideoCommon::GpuTrace

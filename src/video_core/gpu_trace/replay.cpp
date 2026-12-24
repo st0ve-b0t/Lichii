@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -44,6 +46,7 @@
 #include "video_core/nx2.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
+#include "video_core/renderer_vulkan/ab_switches.h"
 
 namespace VideoCommon::GpuTrace {
 namespace {
@@ -174,6 +177,36 @@ struct Shot {
     std::future<void> done = captured.get_future();
 };
 
+bool WritePicture(const std::filesystem::path& path, u32 width, u32 height,
+                  std::span<const u8> pixels, std::string& error) {
+    std::vector<u8> png;
+    const auto append = [](void* context, void* data, int size) {
+        auto& out = *static_cast<std::vector<u8>*>(context);
+        const auto* bytes = static_cast<const u8*>(data);
+        out.insert(out.end(), bytes, bytes + size);
+    };
+    std::ofstream file{path, std::ios::binary};
+    if (stbi_write_png_to_func(append, &png, static_cast<int>(width), static_cast<int>(height), 4,
+                               pixels.data(), static_cast<int>(width * 4)) == 0 ||
+        !file.write(reinterpret_cast<const char*>(png.data()),
+                    static_cast<std::streamsize>(png.size()))) {
+        error = "can't write " + path.string();
+        return false;
+    }
+    return true;
+}
+
+/// Which of the switches that count their work were on, and what they did.
+nlohmann::json SwitchWork() {
+    nlohmann::json result = nlohmann::json::object();
+    for (const auto& each : Vulkan::ab_switches) {
+        if (each.get().On()) {
+            result[each.name] = each.work != nullptr ? nlohmann::json(each.work()) : nullptr;
+        }
+    }
+    return result;
+}
+
 /// One replay: the trace's address spaces, channels and memory, brought up on a fresh System.
 class Replayer {
 public:
@@ -207,6 +240,7 @@ private:
     void KeepTime(u64 recorded_ns);
     void SetAnchor(u64 recorded_ns);
     bool FinishShot(std::string& error);
+    bool ComparePicture(const Record& record, std::string& error);
     void Measure();
     nlohmann::json BenchSummary() const;
     void InvalidateDevice(u64 physical, u64 size);
@@ -253,6 +287,10 @@ private:
 
     std::shared_ptr<Composited> composited = std::make_shared<Composited>();
     std::unique_ptr<Shot> shot;
+    /// The last pictures, for a Picture record: it comes some presents behind its own.
+    std::deque<std::unique_ptr<Shot>> shots;
+    static constexpr size_t KeptShots = 16;
+    nlohmann::json game;
     std::vector<u64> submit_fences; ///< By submit, its fence in the GPU thread's queue
     u64 anchor_recorded = 0;        ///< Timed: this recorded time was `anchor`
     Clock::time_point anchor;
@@ -304,6 +342,13 @@ bool Replayer::Run(std::string& error) {
     if (options.bench) {
         summary["bench"] = BenchSummary();
     }
+    if (!options.null_renderer) {
+        summary["switches"] = SwitchWork();
+    }
+    if (!game.is_null()) {
+        summary["game"] = game;
+    }
+    summary["game_frame_ms"] = config.value("game_frame_ms", 0.0);
     summary["frames"] = frames;
     std::ofstream file{options.out / "frames.json"};
     file << summary.dump(2) << '\n';
@@ -460,7 +505,12 @@ bool Replayer::InitializeSystem(std::string& error) {
         pace = Pace::Free;
     }
     const bool switch2 = config.value("switch2", true);
-    if (pace != Pace::Ordered && config.contains("settings")) {
+    if (options.record_guest_order && !options.record.empty() && pace == Pace::Ordered) {
+        // Its writes run on the GPU thread, in the middle of what is queued behind them.
+        error = "a recording in guest order needs a replay in another pace than ordered";
+        return false;
+    }
+    if (config.contains("settings")) {
         ApplySettings(config["settings"].get<std::map<std::string, std::string>>());
         // Every run draws all of a frame, also before the pipelines are built.
         Settings::values.use_asynchronous_shaders.SetValue(false);
@@ -935,20 +985,7 @@ bool Replayer::FinishShot(std::string& error) {
         std::swap(pixels[i], pixels[i + 2]);
     }
     const std::string name = fmt::format("frame-{:04}.png", shot->index);
-    const auto path = options.out / name;
-    std::vector<u8> png;
-    const auto append = [](void* context, void* data, int size) {
-        auto& out = *static_cast<std::vector<u8>*>(context);
-        const auto* bytes = static_cast<const u8*>(data);
-        out.insert(out.end(), bytes, bytes + size);
-    };
-    std::ofstream file{path, std::ios::binary};
-    if (stbi_write_png_to_func(append, &png, static_cast<int>(shot->width),
-                               static_cast<int>(shot->height), 4, pixels.data(),
-                               static_cast<int>(shot->width * 4)) == 0 ||
-        !file.write(reinterpret_cast<const char*>(png.data()),
-                    static_cast<std::streamsize>(png.size()))) {
-        error = "can't write " + path.string();
+    if (!WritePicture(options.out / name, shot->width, shot->height, pixels, error)) {
         return false;
     }
     frames.push_back({
@@ -960,8 +997,59 @@ bool Replayer::FinishShot(std::string& error) {
         {"ms", std::chrono::duration<double, std::milli>(now - last_frame).count()},
     });
     last_frame = now;
+    if (config.value("guest_order", false)) {
+        shots.push_back(std::move(shot));
+        if (shots.size() > KeptShots) {
+            shots.pop_front();
+        }
+    }
     shot.reset();
     return true;
+}
+
+/// Finds the replayed frame that is most like the picture the emulator showed when recording.
+bool Replayer::ComparePicture(const Record& record, std::string& error) {
+    const auto header = HasPayload(record, sizeof(PictureRecord)) ? record.As<PictureRecord>()
+                                                                  : PictureRecord{};
+    const size_t size = size_t{header.width} * header.height * 4;
+    if (size == 0 || record.payload.size() != sizeof(PictureRecord) + size) {
+        error = "short picture record";
+        return false;
+    }
+    if (options.bench || !FinishShot(error)) {
+        return options.bench;
+    }
+    // As the shots are: RGBA.
+    std::vector<u8> pixels(record.payload.begin() + sizeof(PictureRecord), record.payload.end());
+    for (size_t i = 0; i < size; i += 4) {
+        std::swap(pixels[i], pixels[i + 2]);
+    }
+    game = {{"present", header.present}, {"file", "game.png"}};
+    double best = std::numeric_limits<double>::max();
+    for (const auto& other : shots) {
+        if (other->width != header.width || other->height != header.height) {
+            continue;
+        }
+        double squares = 0;
+        u32 largest = 0;
+        for (size_t i = 0; i < size; ++i) {
+            if (i % 4 == 3) {
+                continue;
+            }
+            const u32 difference = static_cast<u32>(std::abs(pixels[i] - other->pixels[i]));
+            largest = std::max(largest, difference);
+            squares += difference * difference;
+        }
+        const double mean_square = squares / (static_cast<double>(size) / 4 * 3);
+        if (mean_square < best) {
+            best = mean_square;
+            game["frame"] = other->index;
+            game["max"] = largest;
+            // 100 stands for equal pictures.
+            game["psnr"] = mean_square == 0 ? 100.0 : 10 * std::log10(255.0 * 255.0 / mean_square);
+        }
+    }
+    return WritePicture(options.out / "game.png", header.width, header.height, pixels, error);
 }
 
 /// Before each present: starts the measurement once the warm-up's presents were composited.
@@ -1151,6 +1239,11 @@ bool Replayer::Stream(std::string& error) {
             break;
         case RecordType::Present:
             if (!Present(*record, error)) {
+                return false;
+            }
+            break;
+        case RecordType::Picture:
+            if (!ComparePicture(*record, error)) {
                 return false;
             }
             break;

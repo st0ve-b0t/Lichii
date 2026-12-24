@@ -18,6 +18,8 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/device_memory.h"
+#include "core/frontend/emu_window.h"
+#include "core/frontend/framebuffer_layout.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dma_pusher.h"
@@ -46,11 +48,21 @@ struct PendingPresent {
 
 /// Guest order: what guest threads and the thread that queues commands use. Apart from the
 /// recorder's mutex, which the GPU thread holds while it takes the snapshot.
+struct Picture {
+    PictureRecord header;
+    std::vector<u8> pixels;
+};
+
 struct GuestSide {
     std::atomic<bool> on{false};
     GuestOrder order;
     std::mutex mutex; ///< Guards the rest
     std::vector<PendingPresent> presents;
+    /// Before the recording: when presents came.
+    std::vector<Clock::time_point> measured;
+    u32 presents_seen{};
+    /// Taken, and not written yet.
+    std::shared_ptr<Picture> picture;
     std::array<u32, Tegra::Host1x::SyncpointManager::NUM_MAX_SYNCPOINTS> syncpoints{};
 };
 
@@ -76,6 +88,8 @@ struct Recorder {
     std::string last_trace;
     std::string last_error;
     Clock::time_point last_file_check;
+    Clock::time_point asked; ///< Guest order: since when the frame time is measured
+    u64 next_space_check = 0;
 
     const u8* backing = nullptr;
     size_t backing_size = 0;
@@ -356,6 +370,27 @@ void AddWrites(Recorder& r, bool always_mark) {
     }
 }
 
+/// Too little room for the rest of a recording, or a file as large as allowed. Asks the file system
+/// every 64 MiB.
+bool OutOfRoom(Recorder& r, std::string& reason) {
+    constexpr u64 Reserve = u64{2} << 30;
+    const u64 size = r.writer->BytesOut();
+    if (r.options.max_bytes != 0 && size >= r.options.max_bytes) {
+        reason = fmt::format("the file has its largest size ({} MiB)", r.options.max_bytes >> 20);
+        return true;
+    }
+    if (size < r.next_space_check) {
+        return false;
+    }
+    r.next_space_check = size + (u64{64} << 20);
+    const u64 free = r.writer->FreeSpace();
+    if (free != 0 && free < Reserve) {
+        reason = fmt::format("only {} MiB are free on the disk", free >> 20);
+        return true;
+    }
+    return false;
+}
+
 void Release(Recorder& r) {
     r.guest.on = false;
     g_recording = false;
@@ -365,7 +400,11 @@ void Release(Recorder& r) {
     {
         std::scoped_lock lock{r.guest.mutex};
         r.guest.presents.clear();
+        r.guest.measured.clear();
+        r.guest.picture.reset();
+        r.guest.presents_seen = 0;
     }
+    r.next_space_check = 0;
     if (r.system != nullptr) {
         auto& smmu = r.system->Host1x().MemoryManager();
         for (const auto& [address, size] : r.cached) {
@@ -394,10 +433,12 @@ void Finish(Recorder& r) {
                  r.last_trace, r.presents, static_cast<double>(SinceStart(r)) / 1e9,
                  r.writer->BytesOut() >> 20, bytes >> 20);
     } else {
-        r.last_error = "writing " + r.options.path.string() + " failed";
-        LOG_ERROR(HW_GPU, "GPU trace: {}", r.last_error);
+        r.last_error = "writing " + r.options.path.string() + " failed, the file is deleted";
+        LOG_ERROR(HW_GPU, "GPU trace: FAILED: {}", r.last_error);
     }
     Release(r);
+    // A script waits for the line.
+    Common::Log::Flush();
 }
 
 /// On the GPU thread at a command boundary with no suspended channel.
@@ -447,16 +488,31 @@ bool Snapshot(Recorder& r, Core::System& system) {
             }
         }
     }
+    double measured_ms = 0.0;
+    size_t measured_frames = 0;
+    {
+        std::scoped_lock lock{r.guest.mutex};
+        if (const auto& times = r.guest.measured; times.size() > 30) {
+            measured_frames = times.size() - 1;
+            measured_ms =
+                std::chrono::duration<double, std::milli>(times.back() - times.front()).count() /
+                static_cast<double>(measured_frames);
+        }
+    }
+    // What the picture is scaled to for the screen.
+    const auto& layout = gpu.Renderer().GetRenderWindow().GetFramebufferLayout();
     const nlohmann::json config{
         {"build", std::string{Common::g_build_fullname}},
         {"program_id", fmt::format("{:016X}", program_id)},
         {"switch2", Tegra::g_nx2_ampere.load()},
         {"memory_layout", static_cast<u32>(Settings::values.memory_layout_mode.GetValue())},
-        {"width", 1920},
-        {"height", 1080},
+        {"width", layout.width != 0 ? layout.width : 1920},
+        {"height", layout.height != 0 ? layout.height : 1080},
         {"presents", r.options.presents},
         {"guest_order", r.options.guest_order},
         {"settings", settings},
+        {"game_frame_ms", measured_ms},
+        {"game_frames", measured_frames},
     };
     const std::string text = config.dump();
     r.writer->Write(RecordType::Config, {reinterpret_cast<const u8*>(text.data()), text.size()});
@@ -498,6 +554,12 @@ bool Snapshot(Recorder& r, Core::System& system) {
     r.physical_pages.assign(r.backing_size >> PageBits, false);
     if (r.options.guest_order) {
         r.guest.order.Clear();
+        {
+            // One that a recording before this asked for may have come after its end.
+            std::scoped_lock lock{r.guest.mutex};
+            r.guest.picture.reset();
+            r.guest.presents_seen = 0;
+        }
         for (u32 id = 0; id < r.guest.syncpoints.size(); ++id) {
             r.guest.syncpoints[id] =
                 system.Host1x().GetSyncpointManager().GetGuestSyncpointValue(id);
@@ -509,6 +571,14 @@ bool Snapshot(Recorder& r, Core::System& system) {
         const std::span<const u8> bytes{r.backing + (page << PageBits), PageSize};
         if (!IsZero(bytes)) {
             r.writer->WriteMemory(page << PageBits, bytes);
+        }
+        if (!r.writer->IsOpen()) {
+            r.last_error = "writing the file failed";
+            return false;
+        }
+        if (std::string reason; OutOfRoom(r, reason)) {
+            r.last_error = reason + " in the middle of the snapshot";
+            return false;
         }
     }
     for (const SmmuMapRecord& run : runs) {
@@ -559,10 +629,42 @@ void CheckFileTrigger(Recorder& r) {
     }
     const char* const guest_order = std::getenv("EDEN_NX2_GPU_TRACE_GUEST_ORDER");
     options.guest_order = guest_order != nullptr && guest_order[0] == '1';
+    if (options.guest_order) {
+        options.measured_presents = 200;
+        options.picture = std::min(20u, options.presents / 2);
+    }
     r.options = options;
     r.stop = false;
     r.last_error.clear();
+    r.asked = now;
     g_requested = true;
+}
+
+/// Guest order: takes this present's picture, as shown on the way to the screen.
+void TakePicture(Recorder& r, const PendingPresent& present) {
+    u32 width = 0;
+    u32 height = 0;
+    for (const PresentLayer& layer : present.layers) {
+        const auto extent = [](s32 low, s32 high, u32 whole) {
+            return high > low ? static_cast<u32>(high - low) : whole;
+        };
+        width = std::max(width, extent(layer.crop_left, layer.crop_right, layer.width));
+        height = std::max(height, extent(layer.crop_top, layer.crop_bottom, layer.height));
+    }
+    auto& renderer = r.system->GPU().Renderer();
+    if (width == 0 || height == 0 || renderer.IsScreenshotPending()) {
+        return;
+    }
+    auto picture = std::make_shared<Picture>();
+    picture->header = {*r.options.picture, width, height};
+    picture->pixels.resize(size_t{width} * height * 4);
+    renderer.RequestScreenshot(
+        picture->pixels.data(),
+        [&r, picture](bool) {
+            std::scoped_lock lock{r.guest.mutex};
+            r.guest.picture = picture;
+        },
+        Layout::DefaultFrameLayout(width, height));
 }
 } // Anonymous namespace
 
@@ -580,6 +682,7 @@ bool RequestRecording(const RecordOptions& options, std::string& error) {
     r.options = options;
     r.stop = false;
     r.last_error.clear();
+    r.asked = Clock::now();
     g_requested = true;
     return true;
 }
@@ -734,12 +837,23 @@ void NoteGuestRead(DAddr address, u64 size) {
 
 void NotePresent(std::span<const Tegra::FramebufferConfig> layers,
                  std::span<const Service::Nvidia::NvFence> fences) {
-    if (!g_recording.load(std::memory_order_relaxed)) {
+    if (!g_requested.load(std::memory_order_relaxed)) {
+        return;
+    }
+    auto& r = Get();
+    if (!g_recording.load(std::memory_order_acquire)) {
+        // An empty composite shows nothing new.
+        if (!layers.empty()) {
+            std::scoped_lock lock{r.guest.mutex};
+            r.guest.measured.push_back(Clock::now());
+        }
         return;
     }
     PendingPresent present = ToPending(layers, fences);
-    auto& r = Get();
     if (r.guest.on) {
+        if (!present.layers.empty() && r.options.picture == r.guest.presents_seen++) {
+            TakePicture(r, present);
+        }
         std::scoped_lock lock{r.guest.mutex};
         r.guest.presents.push_back(std::move(present));
         return;
@@ -765,12 +879,20 @@ void OnCommand(Core::System& system, bool channels_pending, const Tegra::Command
             Release(r);
             return;
         }
+        if (r.options.guest_order && r.options.measured_presents != 0 &&
+            Clock::now() - r.asked < std::chrono::seconds{20}) {
+            std::scoped_lock measured_lock{r.guest.mutex};
+            if (r.guest.measured.size() <= r.options.measured_presents) {
+                return;
+            }
+        }
         if (channels_pending) {
             return;
         }
         if (!Snapshot(r, system)) {
-            LOG_ERROR(HW_GPU, "GPU trace: {}", r.last_error);
+            LOG_ERROR(HW_GPU, "GPU trace: FAILED: {}", r.last_error);
             Release(r);
+            Common::Log::Flush();
             return;
         }
     }
@@ -783,6 +905,15 @@ void OnCommand(Core::System& system, bool channels_pending, const Tegra::Command
         return true;
     };
     if (r.options.guest_order) {
+        std::shared_ptr<Picture> picture;
+        {
+            std::scoped_lock picture_lock{r.guest.mutex};
+            picture = std::exchange(r.guest.picture, nullptr);
+        }
+        if (picture) {
+            const std::array parts{Bytes(picture->header), std::span<const u8>{picture->pixels}};
+            r.writer->Write(RecordType::Picture, parts);
+        }
         if (!r.guest.order.Known(fence)) {
             // Queued before the snapshot, or while it was made and before the guest side was on.
             GuestOrder::Records records;
@@ -817,10 +948,10 @@ void OnCommand(Core::System& system, bool channels_pending, const Tegra::Command
             WritePresents(r);
         }
     }
-    const bool full = r.options.max_bytes != 0 && r.writer->BytesOut() >= r.options.max_bytes;
+    std::string reason;
+    const bool full = OutOfRoom(r, reason);
     if (full) {
-        LOG_WARNING(HW_GPU, "GPU trace: the file has its largest size ({} MiB) after {} presents",
-                    r.options.max_bytes >> 20, r.presents);
+        LOG_WARNING(HW_GPU, "GPU trace: {}, ending after {} presents", reason, r.presents);
     }
     if (r.stop || full || r.presents >= r.options.presents || !r.writer->IsOpen()) {
         Finish(r);

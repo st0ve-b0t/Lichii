@@ -84,6 +84,8 @@ enum class RecordType : u32 {
     GuestWait = 18,
     /// Guest order only. GuestReadRecord: a guest thread read memory the GPU had written.
     GuestRead = 19,
+    /// PictureRecord: what the emulator showed for a present, to compare a replay with.
+    Picture = 20,
 };
 
 struct RecordHeader {
@@ -234,12 +236,22 @@ struct GuestReadRecord {
     u64 size;
 };
 
+/// Followed by width * height BGRA pixels.
+struct PictureRecord {
+    /// By number in the trace. Shown a few presents later or earlier when several were on their way.
+    u32 present;
+    u32 width;
+    u32 height;
+    u32 padding{};
+};
+
 struct ResumeRecord {
     s32 channel;
     u32 padding{};
 };
 
-/// Writes a trace. Not thread-safe: the recorder calls it from one thread at a time.
+/// Writes a trace to `path` with ".part" behind it, which Finish takes away: a file with the name
+/// asked for is complete. An unfinished one is deleted. Not thread-safe: the recorder calls it from one thread at a time.
 class Writer {
 public:
     explicit Writer(const std::filesystem::path& path, int compression_level = 3);
@@ -266,6 +278,9 @@ public:
 
     /// Finishes the stream with an End record and closes the file. Returns false on a write error.
     bool Finish();
+
+    /// The bytes free where the file is, 0 if unknown.
+    [[nodiscard]] u64 FreeSpace() const;
 
     [[nodiscard]] u64 BytesIn() const {
         return bytes_in;

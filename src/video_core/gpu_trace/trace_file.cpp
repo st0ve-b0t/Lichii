@@ -46,6 +46,8 @@ bool HasPayload(const Record& record, size_t size) {
 }
 
 struct Writer::Impl {
+    std::filesystem::path path;
+    std::filesystem::path part;
     File file;
     ZSTD_CCtx* context = nullptr;
     std::vector<u8> out_buffer = std::vector<u8>(ZSTD_CStreamOutSize());
@@ -55,6 +57,11 @@ struct Writer::Impl {
 
     ~Impl() {
         ZSTD_freeCCtx(context);
+        if (file) {
+            file.reset();
+            std::error_code error;
+            std::filesystem::remove(part, error);
+        }
     }
 
     void Compress(std::span<const u8> data, ZSTD_EndDirective mode) {
@@ -83,9 +90,12 @@ struct Writer::Impl {
 
 Writer::Writer(const std::filesystem::path& path, int compression_level)
     : impl{std::make_unique<Impl>()} {
-    impl->file = OpenFile(path, true);
+    impl->path = path;
+    impl->part = path;
+    impl->part += ".part";
+    impl->file = OpenFile(impl->part, true);
     if (!impl->file) {
-        LOG_ERROR(HW_GPU, "GPU trace: can't create {}", path.string());
+        LOG_ERROR(HW_GPU, "GPU trace: can't create {}", impl->part.string());
         return;
     }
     impl->context = ZSTD_createCCtx();
@@ -159,9 +169,20 @@ bool Writer::Finish() {
     }
     Write(RecordType::End, std::span<const u8>{});
     impl->Compress({}, ZSTD_e_end);
-    const bool ok = !impl->failed && std::fflush(impl->file.get()) == 0;
+    if (impl->failed || std::fflush(impl->file.get()) != 0) {
+        return false; // The destructor deletes it
+    }
     impl->file.reset();
-    return ok;
+    std::error_code error;
+    std::filesystem::rename(impl->part, impl->path, error);
+    return !error;
+}
+
+u64 Writer::FreeSpace() const {
+    std::error_code error;
+    const auto space = std::filesystem::space(std::filesystem::absolute(impl->part).parent_path(),
+                                              error);
+    return error ? 0 : space.available;
 }
 
 struct Reader::Impl {
