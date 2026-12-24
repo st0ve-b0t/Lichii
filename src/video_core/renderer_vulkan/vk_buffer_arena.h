@@ -307,7 +307,11 @@ private:
     u64 bound_index_epoch = 0;
     bool bound_index_valid = false;
 
-    /// Per-slot vertex buffers bound last, keyed by scheduler recording epoch, so unlent draws
+    /// Changes when vertex buffers have to be bound again: with the scheduler's recording epoch
+    /// and, when the binds carry the strides, once a mesh fallback draw discarded those.
+    [[nodiscard]] u64 VertexEpoch() const noexcept;
+
+    /// Per-slot vertex buffers bound last, keyed by VertexEpoch, so unlent draws
     /// avoid dirtying all vertex bindings on every draw and skip redundant binds in the same epoch.
     struct BoundVertexState {
         VkBuffer buffer = VK_NULL_HANDLE;

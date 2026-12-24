@@ -1442,6 +1442,10 @@ void Scheduler::InvalidateState() {
     state_tracker.InvalidateCommandBufferState();
 }
 
+u64 Scheduler::InputStateResets() const noexcept {
+    return state_tracker.InputStateResets();
+}
+
 void Scheduler::EndPendingOperations() {
     // Pause, don't reset: a submission can land between a guest's counter reset and its report,
     // and resetting here would drop the samples counted so far (the report then reads too low).

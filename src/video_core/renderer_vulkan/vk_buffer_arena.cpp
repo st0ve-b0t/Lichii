@@ -231,7 +231,7 @@ void BufferArena::BindVertices(u32 first, std::span<const VkBuffer> buffers,
         size_t begin = 0;
         size_t end = count;
         if (!VideoCommon::Nx2Perf::Verify() && first + count <= bound_vertices.size()) {
-            const u64 epoch = scheduler.RecordingEpoch();
+            const u64 epoch = VertexEpoch();
             const auto matches = [&](size_t i) {
                 const auto& cur = bound_vertices[first + i];
                 if (!cur.valid || cur.epoch != epoch || cur.extended != extended ||
@@ -365,8 +365,13 @@ void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 s
     }
 }
 
+u64 BufferArena::VertexEpoch() const noexcept {
+    // Neither count goes down, so the sum changes with either.
+    return scheduler.RecordingEpoch() + (pass_strides ? scheduler.InputStateResets() : 0);
+}
+
 void BufferArena::RebindVerticesIfNewCommandBuffer(u32 enabled_mask) {
-    const u64 epoch = scheduler.RecordingEpoch();
+    const u64 epoch = VertexEpoch();
     if (epoch != last_vertex_epoch) {
         last_vertex_epoch = epoch;
         bound_in_epoch_mask = 0;
@@ -643,7 +648,7 @@ void BufferArena::Exec(const BindIndexBody& body, std::span<const u8>) {
 
 void BufferArena::Exec(const BindVertexBody& body, std::span<const u8>) {
     NoteVerticesBound(body.index, 1);
-    const u64 epoch = scheduler.RecordingEpoch();
+    const u64 epoch = VertexEpoch();
     if (epoch != last_vertex_epoch) {
         last_vertex_epoch = epoch;
         bound_in_epoch_mask = 0;
@@ -690,7 +695,7 @@ void BufferArena::Exec(const BindVerticesBody& body, std::span<const VertexBindi
         return;
     }
     NoteVerticesBound(body.first, count);
-    const u64 epoch = scheduler.RecordingEpoch();
+    const u64 epoch = VertexEpoch();
     if (epoch != last_vertex_epoch) {
         last_vertex_epoch = epoch;
         bound_in_epoch_mask = 0;

@@ -474,6 +474,9 @@ public:
         return recording_epoch;
     }
 
+    /// StateTracker::InputStateResets, for the scheduler's owner.
+    [[nodiscard]] u64 InputStateResets() const noexcept;
+
     /// Returns true when a tick has been triggered by the GPU.
     [[nodiscard]] bool IsFree(u64 tick) const noexcept {
         return master_semaphore->IsFree(tick);

@@ -96,6 +96,12 @@ public:
             (*flags)[index] = true;
         }
         current_topology = INVALID_TOPOLOGY;
+        ++input_state_resets;
+    }
+
+    /// How often a pipeline with static vertex input discarded the dynamic input state.
+    [[nodiscard]] u64 InputStateResets() const noexcept {
+        return input_state_resets;
     }
 
     void InvalidateViewports() {
@@ -336,6 +342,7 @@ private:
     Tegra::Engines::Maxwell3D::DirtyState::Flags default_flags;
     Tegra::Engines::Maxwell3D::DirtyState::Flags invalidation_flags;
     Maxwell::PrimitiveTopology current_topology = INVALID_TOPOLOGY;
+    u64 input_state_resets = 0;
     bool two_sided_stencil = false;
     StencilProperties front{};
     StencilProperties back{};
