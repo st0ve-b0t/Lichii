@@ -6,6 +6,7 @@
 add_executable(tests
     common/addon_config.cpp
     common/atomic_ref.cpp
+    common/critical_path.cpp
     common/thread_worker.cpp
     lichii/vibration_strengths.cpp
     lichii/vulkan_device_selection.cpp
@@ -436,6 +437,7 @@ add_executable(tests
     video_core/turing_macro_effects.cpp
     video_core/turing_macro_ram.cpp
     video_core/ab_cycle.cpp
+    video_core/nx2_timed_test.cpp
     video_core/back_draw_costs.cpp
     video_core/late_read_counts.cpp
     video_core/pending_reports.cpp

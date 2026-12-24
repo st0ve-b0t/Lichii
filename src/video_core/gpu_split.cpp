@@ -46,6 +46,8 @@
 
 namespace VideoCommon {
 
+namespace CriticalPath = Common::CriticalPath;
+
 namespace {
 
 // CheckRenderRead's stamps, hashed by page: the writer, the device page and the low 36 bits of
@@ -610,6 +612,7 @@ void GpuSplit::WaitForSpace(size_t words) {
     const CountedWait counted{DrainSite::RingFull};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     const u64 target = write_position + words - RingWords;
+    const FrontWaitTrace waiting{*this, DrainSite::RingFull, target, false};
     for (u32 spins = 0;; ++spins) {
         consumed_cache = FrontPosition(std::memory_order_acquire);
         if (consumed_cache >= target) {
@@ -629,10 +632,14 @@ void GpuSplit::Publish() {
     if (published_local == write_position) {
         return;
     }
+    if (((published_local ^ write_position) >> TraceShift) != 0) {
+        CriticalPath::Signal(CriticalPath::Channel::SplitRing, write_position);
+    }
     published_local = write_position;
     publish_every = std::min<size_t>(publish_every * 2, PublishEvery);
     published.store(write_position, std::memory_order_seq_cst);
     if (back_waiting.load(std::memory_order_seq_cst)) {
+        CriticalPath::Signal(CriticalPath::Channel::WakeBack);
         wake.fetch_add(1, std::memory_order_seq_cst);
         wake.notify_one();
     }
@@ -653,6 +660,7 @@ void GpuSplit::Drain(DrainSite site) {
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
     const BackIdleTrace::FrontWait idle_trace{WaitState(site)};
     const CountedWait counted{site};
+    const FrontWaitTrace waiting{*this, site, write_position, on_engine};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     // Everything consumed is not enough: the back submits deferred work (Scheduler::DeferFlush)
     // from its idle hook afterwards, and the caller may use the scheduler once this returns.
@@ -1498,6 +1506,7 @@ bool GpuSplit::WaitUntilOnEngine(u64 position, DrainSite site) {
     const CountedWait counted{site};
     wait_target.store(target, std::memory_order_seq_cst);
     Publish();
+    const FrontWaitTrace waiting{*this, site, target, true};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     for (u32 spins = 0;; ++spins) {
         consumed_cache = FrontPosition(std::memory_order_acquire);
@@ -1543,6 +1552,7 @@ bool GpuSplit::WaitFor(u64 target, DrainSite site) {
     std::optional<Clock::time_point> release_ran;
     wait_target.store(past_release ? release : target, std::memory_order_seq_cst);
     Publish();
+    const FrontWaitTrace waiting{*this, site, target, on_engine};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     for (u32 spins = 0;; ++spins) {
         consumed_cache = FrontPosition(std::memory_order_acquire);
@@ -1936,7 +1946,11 @@ void GpuSplit::LendRenderCall(const std::source_location& site, void (*call)(voi
     CheckRenderLocks();
     const Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
     const AbCycle::BackIdle idle;
+    CriticalPath::WaitScope waiting{CriticalPath::Site::BackLend, 0,
+                                    CriticalPath::Recording() ? CriticalPath::CodeSite(site)
+                                                              : u16{}};
     const bool parked = render_follower->Lend(back_entry_start, call, argument);
+    waiting.Pause();
     render_parks += parked ? 1 : 0;
     lend_sites.Note(site, parked);
     // GPURender's raise after the lent packet may have read the back's position from before it
@@ -1950,6 +1964,7 @@ void GpuSplit::RaisePlayed() {
     // A Dekker pair (Fritchii 5fc615545): the back stores "consumed" and then reads GPURender's
     // count, GPURender stores its count and then reads "consumed". Without the fence both could
     // read the other's old value and raise "played" short, and the front waits for good.
+    CriticalPath::PositionWatch::Move move{front_watch, PlayedReached()};
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const u64 target = std::min(consumed.load(std::memory_order_acquire), render_follower->Floor());
     u64 current = played.load(std::memory_order_relaxed);
@@ -1957,19 +1972,45 @@ void GpuSplit::RaisePlayed() {
            !played.compare_exchange_weak(current, target, std::memory_order_seq_cst)) {
     }
     if (current < target) {
+        move.Done();
         NotifyFront();
     }
+}
+
+GpuSplit::FrontWaitTrace::FrontWaitTrace(GpuSplit& split_, DrainSite site, u64 target,
+                                         bool on_engine)
+    : split{split_}, waiting{CriticalPath::Site::FrontDrain, target,
+                             static_cast<u16>(static_cast<u32>(site) + 1)} {
+    if (CriticalPath::Recording()) {
+        split.front_watch.Begin(target, on_engine);
+    }
+}
+
+GpuSplit::FrontWaitTrace::~FrontWaitTrace() {
+    if (CriticalPath::Enabled()) {
+        split.front_watch.End();
+    }
+}
+
+void GpuSplit::StoreConsumed(u64 pos) {
+    CriticalPath::PositionWatch::Move move{front_watch, ConsumedReached()};
+    consumed.store(pos, std::memory_order_seq_cst);
+    move.Done();
 }
 
 bool GpuSplit::RaisePlayedAfterConsumed(u64 pos) {
     // The caller just stored "consumed": the fence orders that store before the reads of
     // GPURender's count (RaisePlayed). A seq_cst store alone doesn't: on AArch64 with RCpc
     // (LDAPR) the count's acquire load can complete before the store is visible.
+    CriticalPath::PositionWatch::Move move{front_watch, PlayedReached()};
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const u64 target = std::min(pos, render_follower->Floor());
     u64 current = played.load(std::memory_order_relaxed);
     while (current < target &&
            !played.compare_exchange_weak(current, target, std::memory_order_seq_cst)) {
+    }
+    if (current < target) {
+        move.Done();
     }
     return current < target;
 }
@@ -2004,7 +2045,11 @@ void GpuSplit::WaitRender(std::source_location site) {
         ++render_joins;
         const Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
         const AbCycle::BackIdle idle;
+        CriticalPath::WaitScope waiting{CriticalPath::Site::BackJoin, 0,
+                                        CriticalPath::Recording() ? CriticalPath::CodeSite(site)
+                                                                  : u16{}};
         const bool parked = render_follower->Wait();
+        waiting.Pause();
         render_parks += parked ? 1 : 0;
         join_sites.Note(site, parked);
     }
@@ -2059,6 +2104,7 @@ void GpuSplit::SiteCounts::Log(const char* what) const {
 
 void GpuSplit::RenderLoop() {
     Common::SetCurrentThreadName("GPURender");
+    CriticalPath::NameThread(CriticalPath::Role::Render);
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
     if (Settings::values.pin_gpu_threads.GetValue()) {
@@ -2481,6 +2527,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     const Common::DkbCpuTrace::Registration cpu_trace{Common::DkbCpuTrace::Role::GpuBack};
     const StutterTrace::ThreadScope stutter_thread{StutterTrace::Thread::Back};
     Common::SetCurrentThreadName("GPUBack");
+    CriticalPath::NameThread(CriticalPath::Role::Back);
+    CriticalPath::NameDetails(CriticalPath::Site::FrontDrain, drain_site_names);
     on_back_thread = true;
     back_running.store(true, std::memory_order_release);
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
@@ -2526,6 +2574,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     };
     system->RegisterHostThread();
     u64 read_position = 0;
+    u64 traced_position = 0;
     const bool idle_trace = BackIdleTrace::Enabled();
     const bool has_render_follower = render_follower.has_value();
     bool is_quiet = back_quiet.load(std::memory_order_relaxed);
@@ -2536,6 +2585,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         if (available == read_position) {
             Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
             AbCycle::BackIdle idle;
+            CriticalPath::WaitScope waiting{CriticalPath::Site::BackQueue};
             if (idle_trace && idle_since == 0) {
                 idle_since = BackIdleTrace::Now();
             }
@@ -2559,12 +2609,17 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                                            .count()));
             }
             if (available == read_position) {
+                const bool asked = hook_requested.load(std::memory_order_relaxed);
                 hook_requested.store(false, std::memory_order_seq_cst);
                 // The front may already see everything consumed: Drain() waits for back_quiet
                 // too, so the deferred submit can't overlap whatever the front does next.
                 bool notified_front = false;
                 if (!is_quiet) {
                     idle.Pause();
+                    waiting.Became(asked ? CriticalPath::Site::BackAsked
+                                         : CriticalPath::Site::BackSpin);
+                    waiting.Pause();
+                    waiting.Became(CriticalPath::Site::BackQueue);
                     if (!Posts(PostedOp::IdleHook)) {
                         WaitRender();
                     }
@@ -2572,6 +2627,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         idle_hook(idle_argument);
                     }
                     idle.Resume();
+                    CriticalPath::Signal(CriticalPath::Channel::WakeFront, read_position);
+                    waiting.Resume();
                     back_quiet.store(true, std::memory_order_seq_cst);
                     is_quiet = true;
                     NotifyFront();
@@ -2600,6 +2657,10 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     Count(g_acquire_stats.back_sleeps);
                     wake.wait(seen, std::memory_order_seq_cst);
                 }
+                if (CriticalPath::Recording() &&
+                    published.load(std::memory_order_acquire) == read_position) {
+                    waiting.Became(CriticalPath::Site::BackAsked);
+                }
                 back_waiting.store(false, std::memory_order_relaxed);
                 continue;
             }
@@ -2607,6 +2668,11 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         if (idle_since != 0) {
             BackIdleTrace::NoteBackIdle(idle_since, BackIdleTrace::Now());
             idle_since = 0;
+        }
+        if (((available ^ traced_position) >> TraceShift) != 0) {
+            traced_position = available;
+            CriticalPath::Received(CriticalPath::Site::BackReceived,
+                                   (available >> TraceShift) << TraceShift);
         }
         u64 last_store = read_position;
         // Before any entry runs, so a front that sees these entries consumed also sees this.
@@ -2692,7 +2758,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         notified_wait_target = wt;
                     }
                     SealFencedEntries(read_position);
-                    consumed.store(read_position, std::memory_order_seq_cst);
+                    StoreConsumed(read_position);
                     if (two_positions) {
                         RaisePlayedAfterConsumed(read_position);
                     }
@@ -2711,7 +2777,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         // No join: the front's waits read "played" with EDEN_NX2_RENDER_PLAYED=1 (FrontPosition),
         // and it takes the scheduler only once the back is quiet (above, after its join).
         SealFencedEntries(read_position);
-        consumed.store(read_position, std::memory_order_seq_cst);
+        StoreConsumed(read_position);
         if (two_positions) {
             RaisePlayedAfterConsumed(read_position);
         }

@@ -23,6 +23,7 @@
 
 #include "common/alignment.h"
 #include "common/common_types.h"
+#include "common/critical_path.h"
 #include "common/dkb_frame_trace.h"
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
@@ -467,6 +468,11 @@ public:
     /// Whether the recording thread submitted `tick` within 20 ms.
     [[nodiscard]] bool WaitForSubmission(u64 tick) const {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{20};
+        if (tick < master_semaphore->CurrentTick()) {
+            return true;
+        }
+        const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::TickRecorded,
+                                                      tick};
         while (tick >= master_semaphore->CurrentTick()) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 return false;
@@ -537,6 +543,7 @@ public:
             auto now = std::chrono::steady_clock::now();
             if (const auto paced = frame_pacer.Next(now, target_fps, game_frame_presents)) {
                 const auto target_time = *paced;
+                const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::Pacing};
                 constexpr auto spin_tail = std::chrono::milliseconds(1);
                 auto sleep_time = target_time - now;
                 if (trace) {
@@ -974,6 +981,7 @@ private:
     DeferredClear deferred_clear;
 
     std::unique_ptr<CommandChunk> chunk;
+    u64 chunks_sent{}; ///< Under queue_mutex
     std::function<void()> on_submit;
 
     State state;

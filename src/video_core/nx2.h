@@ -20,6 +20,7 @@
 #include "common/atomic_ref.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
+#include "common/critical_path.h"
 #include "common/thread.h"
 
 namespace Tegra {
@@ -609,6 +610,16 @@ public:
         return false;
     }
 
+    /// GPU thread: where the semaphore `owner` waits on is in device memory, 0 if it has no slot.
+    [[nodiscard]] u64 AddressOf(const void* owner) const {
+        for (const Slot& slot : slots) {
+            if (slot.owner.load(std::memory_order_relaxed) == owner) {
+                return slot.address;
+            }
+        }
+        return 0;
+    }
+
     /// GPU thread: whether a watched word changed in memory since it was added or since the last
     /// call. Guest CPU stores to a semaphore notify nothing; the thread checks this while it waits.
     [[nodiscard]] bool WordStored() {
@@ -642,6 +653,11 @@ public:
                 if (slot.owner.load(std::memory_order_relaxed) != nullptr &&
                     slot.address == device_address && entry >= slot.first_entry &&
                     Matches(slot, value)) {
+                    if (!slot.latched.load(std::memory_order_relaxed)) {
+                        // Before the latch, which the polling front sees at once.
+                        Common::CriticalPath::Signal(Common::CriticalPath::Channel::Semaphore,
+                                                     device_address);
+                    }
                     slot.latched.store(true, std::memory_order_release);
                     latched = true;
                 }

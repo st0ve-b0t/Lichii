@@ -31,6 +31,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/critical_path.h"
 #include "common/dkb_frame_trace.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
@@ -768,6 +769,12 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         VideoCommon::GpuSplit::RenderThreadOn(), scheduler.BufferArenaEnabled(),
         Scheduler::DeviceSupportsRenderFollower(device));
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
+    if (const double seconds = VideoCommon::Nx2TimedTest::Asked(); seconds != 0.0) {
+        timed_test.emplace(
+            seconds,
+            [](const std::string& line) { LOG_INFO(Render_Vulkan, "Timed test | {}", line); },
+            &Common::CriticalPath::SetMeasuring, &Common::CriticalPath::Settled);
+    }
     if (const char* const plan = VideoCommon::AbCycle::Asked()) {
         u32 base = 0;
         for (size_t index = 0; index < ab_switches.size(); ++index) {
@@ -5865,12 +5872,16 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
     bool written{};
     fence_manager.SyncOperation([&] {
         std::scoped_lock lock{wait_mutex};
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::FenceDone,
+                                     reinterpret_cast<u64>(&written));
         written = true;
         wait_cv.notify_all();
     });
     fence_manager.SignalFence([] {});
     scheduler.FlushDeferred();
     std::unique_lock lock{wait_mutex};
+    const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::FenceDone,
+                                                  reinterpret_cast<u64>(&written)};
     wait_cv.wait(lock, [&written] { return written; });
 }
 
@@ -6861,7 +6872,7 @@ void RasterizerVulkan::TickFrame() {
         } else {
             gpu.RunOnBackThread([this] { TickFrameBackLight(); }, false);
         }
-        if (ab_cycle) {
+        if (ab_cycle || timed_test) {
             gpu.RunOnBackThread(
                 [this, present_ns = VideoCommon::Nx2Profile::Now()] { TickAbCycle(present_ns); },
                 false);
@@ -6871,13 +6882,19 @@ void RasterizerVulkan::TickFrame() {
     RENDER_LEND(TickFrame())
     TickFrameRender();
     TickFrameBackFull();
-    if (ab_cycle) {
+    if (ab_cycle || timed_test) {
         TickAbCycle(VideoCommon::Nx2Profile::Now());
     }
 }
 
 void RasterizerVulkan::TickAbCycle(u64 present_ns) {
     const auto& counts = VideoCommon::BackDrawCosts::g_counts;
+    if (timed_test) {
+        timed_test->Frame(present_ns, counts.draws_before + counts.draws);
+    }
+    if (!ab_cycle) {
+        return;
+    }
     const auto on = ab_cycle->Frame({
         .present_ns = present_ns,
         .draws = counts.draws_before + counts.draws,

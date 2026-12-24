@@ -50,6 +50,8 @@ struct Frame {
     std::chrono::nanoseconds present_spacing{};
     /// The presents that show this frame's game frame: 1 plus the frames generated for it.
     u32 game_frame_presents{1};
+    /// Tegra::FramebufferConfig::present_number
+    u64 present_number{};
 #ifdef EGLANTINE_STREAMLINE
     // DLSS Frame Generation: the guest frame presented and where the guest image is in the frame.
     bool frame_gen{};
@@ -155,6 +157,7 @@ private:
     boost::container::deque<Frame*> present_queue;
     boost::container::deque<Frame*> free_queue;
     std::condition_variable_any frame_cv;
+    u64 frames_queued{}; ///< Under queue_mutex
     std::condition_variable free_cv;
     std::mutex swapchain_mutex;
     std::mutex queue_mutex;

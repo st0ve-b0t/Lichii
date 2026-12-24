@@ -46,6 +46,7 @@ struct FramebufferConfig {
     u32 layer_stack_mask{Service::Nvnflinger::DefaultLayerStackMask};
     ColorSpace color_space{ColorSpace::RGB709};
     u16 linear_unit_luminance{}; // Nits per linear 1.0; typically 80 for scRGB (observed in MKW's SDK).
+    u64 present_number{};        // The guest present it is of, for EDEN_NX2_CRITICAL_PATH.
 };
 
 Common::Rectangle<f32> NormalizeCrop(const FramebufferConfig& framebuffer, u32 texture_width,

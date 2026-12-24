@@ -33,6 +33,7 @@
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
+#include "common/critical_path.h"
 #include "common/logging.h"
 #include "common/nx2_activity.h"
 #include "common/settings.h"
@@ -1085,6 +1086,8 @@ ComputePipeline::ConfigureResult ComputePipeline::FinishConfigure(
         // Wait for the pipeline to be built
         scheduler.Record([this](vk::CommandBuffer) {
             const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PipelineWait};
+            const Common::CriticalPath::WaitScope waiting{
+                Common::CriticalPath::Site::PipelineBuild};
             const auto begin = std::chrono::steady_clock::now();
             if (jobs) {
                 // Raised to NeedNow, and built here unless a driver worker builds it already

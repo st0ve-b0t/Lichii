@@ -30,6 +30,7 @@
 
 #include "common/adpf.h"
 #include "common/alignment.h"
+#include "common/critical_path.h"
 #include "common/display_hdr.h"
 #include "common/div_ceil.h"
 #include "common/dkb_frame_trace.h"
@@ -2286,6 +2287,7 @@ private:
         if (Common::DkbFrameTrace::Enabled()) {
             m_vsync->trace_present.store(m_presents, std::memory_order_relaxed);
         }
+        Common::CriticalPath::Frame(Common::CriticalPath::Mark::GuestPresent, m_presents);
         Core::RecordGuestPresent();
         if (m_presents <= 4 || (m_presents % 600) == 0) {
             LOG_INFO(Service, "nx2:vi2 229 present #{} token={:#x} slot={} image={}", m_presents,
@@ -3182,6 +3184,7 @@ private:
             .linear_unit_luminance = image_format == Nx2NativeImageFormat::Rgba16Float
                                          ? static_cast<u16>((image_word7 >> 8) & 0xFFFF)
                                          : u16{},
+            .present_number = m_presents,
         }};
         std::vector<Nvidia::NvFence> fences;
         if (fence_id < 192) {
