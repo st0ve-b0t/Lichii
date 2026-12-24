@@ -98,6 +98,7 @@ struct Slice {
     double busy_ms{}; ///< per frame, of the thread that runs the draws (GPUBack)
     double idle_ms{};
     std::vector<float> frame_ms;
+    double hitch_ms{}; ///< what its hitches took beyond an ordinary frame, all together
     Spoiled spoiled{Spoiled::No};
 
     [[nodiscard]] double MeanMs() const;
@@ -115,7 +116,9 @@ struct Difference {
     double half95{}; ///< half the 95% interval
     double p{1.0};   ///< of a difference this large by chance
 };
-[[nodiscard]] Difference MeanDifference(std::span<const double> differences);
+/// `shared`: how much larger the variance of the mean is than that of as many independent
+/// differences, for those that share a baseline slice.
+[[nodiscard]] Difference MeanDifference(std::span<const double> differences, double shared = 1.0);
 /// Two-sided p value of Student's t.
 [[nodiscard]] double StudentP(double t, double degrees);
 /// The t whose two-sided p value is `p`.
@@ -124,6 +127,9 @@ struct Difference {
 struct Result {
     size_t slices{};
     size_t spoiled{};
+    size_t hitched{};           ///< of the spoiled ones, by a hitch
+    double hitch_ms{};          ///< a frame, over the good and the hitched slices
+    double hitch_p{1.0};        ///< of this many more hitched slices than the baseline by chance
     double mean_ms{};
     double p50_ms{};
     double p95_ms{};
@@ -134,14 +140,16 @@ struct Result {
     std::optional<Difference> busy;  ///< the back's work against the baseline, ms a frame
 };
 /// By configuration. Each good slice is compared with the good baseline slices before and after
-/// it, within `reach` seconds, weighted by how near they are: a steady drift cancels out.
+/// it, within `reach` seconds, weighted by how near they are: a steady drift cancels out. Slices
+/// between the same two make one pair.
 [[nodiscard]] std::vector<Result> Analyse(std::span<const Slice> slices, size_t configurations,
                                           double reach);
 
-/// The results as lines of text.
+/// The results as lines of text. Verdicts only with `final`: looking every minute until one shows
+/// up would find one by chance too often.
 [[nodiscard]] std::vector<std::string> Table(std::span<const Configuration> configurations,
                                              std::span<const Result> results,
-                                             std::span<const Slice> slices);
+                                             std::span<const Slice> slices, bool final);
 
 struct Options {
     double delay{20.0};
@@ -164,14 +172,19 @@ class Cycle {
 public:
     Cycle(Plan plan, std::span<const Switch> switches, const Options& options,
           std::function<void(const std::string&)> log);
+    /// Puts the switches back as they were at launch, for the next game in this process. The GPU
+    /// threads have stopped by then.
+    ~Cycle();
+    Cycle(const Cycle&) = delete;
+    Cycle& operator=(const Cycle&) = delete;
 
     /// Once a frame. Returns the switches to turn on when they have to change now: the caller sets
     /// them where nothing runs that reads them, and calls Flipped there.
     [[nodiscard]] std::optional<u32> Frame(const Sample& sample);
     void Flipped();
 
-    /// Logs what there is so far.
-    void Report(std::string_view title);
+    /// Logs what there is so far, with verdicts when it is the `final` look at it.
+    void Report(std::string_view title, bool final);
 
 private:
     enum class State : u8 { Waiting, Running };

@@ -26,6 +26,10 @@ constexpr double SteadySpread = 0.08;
 constexpr double ReportSeconds = 60.0;
 constexpr size_t MinFrames = 10;
 constexpr size_t MinPairs = 4;
+/// A setting with this many hitched slices, too many for chance or costly enough to undo its gain,
+/// is not called faster.
+constexpr size_t MinHitched = 2;
+constexpr double HitchChance = 0.05;
 
 [[nodiscard]] std::string_view Trim(std::string_view text) {
     const size_t begin = text.find_first_not_of(" \t\r\n");
@@ -113,6 +117,13 @@ void ForEachPart(std::string_view text, char separator, Function&& function) {
     char* end{};
     const double number = std::strtod(value, &end);
     return end != value && std::isfinite(number) ? std::clamp(number, low, high) : fallback;
+}
+
+/// The chance of `count` or more of `total` when each comes with chance `each`.
+[[nodiscard]] double BinomialAtLeast(size_t count, size_t total, double each) {
+    return count == 0 ? 1.0
+                      : IncompleteBeta(static_cast<double>(count),
+                                       static_cast<double>(total - count) + 1.0, each);
 }
 
 } // Anonymous namespace
@@ -226,17 +237,20 @@ void CheckSlice(Slice& slice, std::span<const double> quarter_draws) {
         slice.spoiled = Spoiled::Short;
         return;
     }
-    const double median = Median({slice.frame_ms.begin(), slice.frame_ms.end()});
-    if (std::ranges::max(slice.frame_ms) > std::max(100.0, 4.0 * median)) {
-        slice.spoiled = Spoiled::Hitch;
-        return;
-    }
     // The back is up to a frame or two ahead of the present that ends a frame, so a quarter's
     // draws are some percent off as it is.
     if (std::ranges::any_of(quarter_draws, [&](double draws) {
             return std::abs(draws - slice.draws) > SceneTolerance * slice.draws;
         })) {
         slice.spoiled = Spoiled::Scene;
+        return;
+    }
+    const double median = Median({slice.frame_ms.begin(), slice.frame_ms.end()});
+    for (const float ms : slice.frame_ms) {
+        if (ms > std::max(100.0, 4.0 * median)) {
+            slice.spoiled = Spoiled::Hitch;
+            slice.hitch_ms += ms - median;
+        }
     }
 }
 
@@ -255,7 +269,8 @@ void CheckScenes(std::span<Slice> slices) {
     const double limit =
         std::clamp(usual, DrawTolerance * median, SceneTolerance * median);
     for (Slice& slice : slices) {
-        if (slice.spoiled == Spoiled::No && std::abs(slice.draws - median) > limit) {
+        if ((slice.spoiled == Spoiled::No || slice.spoiled == Spoiled::Hitch) &&
+            std::abs(slice.draws - median) > limit) {
             slice.spoiled = Spoiled::Scene;
         }
     }
@@ -278,7 +293,7 @@ double StudentT(double p, double degrees) {
     return high;
 }
 
-Difference MeanDifference(std::span<const double> differences) {
+Difference MeanDifference(std::span<const double> differences, double shared) {
     Difference result{.pairs = differences.size()};
     if (differences.empty()) {
         return result;
@@ -293,18 +308,27 @@ Difference MeanDifference(std::span<const double> differences) {
     for (const double difference : differences) {
         squares += (difference - result.mean) * (difference - result.mean);
     }
-    const double error = std::sqrt(squares / (count - 1.0) / count);
-    result.half95 = error * StudentT(0.05, count - 1.0);
-    result.p = error > 0.0 ? StudentP(result.mean / error, count - 1.0)
+    const double error = std::sqrt(squares / (count - 1.0) / count * shared);
+    const double degrees = std::max((count - 1.0) / shared, 1.0);
+    result.half95 = error * StudentT(0.05, degrees);
+    result.p = error > 0.0 ? StudentP(result.mean / error, degrees)
                            : (result.mean != 0.0 ? 0.0 : 1.0);
     return result;
 }
 
 std::vector<Result> Analyse(std::span<const Slice> slices, size_t configurations, double reach) {
+    /// The slices of a configuration between the same two baseline slices.
+    struct Pair {
+        std::array<const Slice*, 2> baselines{};
+        std::array<double, 2> weights{}; ///< sums, as below
+        double frame{};
+        double busy{};
+        double slices{};
+    };
     std::vector<Result> results(configurations);
     std::vector<std::vector<float>> frames(configurations);
-    std::vector<std::vector<double>> frame_differences(configurations);
-    std::vector<std::vector<double>> busy_differences(configurations);
+    std::vector<std::vector<Pair>> pairs(configurations);
+    std::vector<size_t> hitch_frames(configurations);
     const auto middle = [](const Slice& slice) { return (slice.start + slice.end) / 2.0; };
     const auto baseline_near = [&](size_t from, std::ptrdiff_t step) -> const Slice* {
         for (std::ptrdiff_t at = static_cast<std::ptrdiff_t>(from) + step;
@@ -322,8 +346,13 @@ std::vector<Result> Analyse(std::span<const Slice> slices, size_t configurations
     for (size_t index = 0; index < slices.size(); ++index) {
         const Slice& slice = slices[index];
         Result& result = results[slice.configuration];
+        if (slice.spoiled == Spoiled::No || slice.spoiled == Spoiled::Hitch) {
+            result.hitch_ms += slice.hitch_ms;
+            hitch_frames[slice.configuration] += slice.frame_ms.size();
+        }
         if (slice.spoiled != Spoiled::No) {
             ++result.spoiled;
+            result.hitched += slice.spoiled == Spoiled::Hitch ? 1 : 0;
             continue;
         }
         ++result.slices;
@@ -346,16 +375,32 @@ std::vector<Result> Analyse(std::span<const Slice> slices, size_t configurations
         const auto against = [&](double value, double first, double last) {
             return value - (first + (last - first) * weight);
         };
-        frame_differences[slice.configuration].push_back(
-            against(slice.MeanMs(), before->MeanMs(), after->MeanMs()));
-        busy_differences[slice.configuration].push_back(
-            against(slice.busy_ms, before->busy_ms, after->busy_ms));
+        auto& own = pairs[slice.configuration];
+        const std::array baselines{before, after};
+        if (own.empty() || own.back().baselines != baselines) {
+            own.push_back({.baselines = baselines});
+        }
+        Pair& pair = own.back();
+        pair.weights[0] += 1.0 - weight;
+        pair.weights[1] += weight;
+        pair.frame += against(slice.MeanMs(), before->MeanMs(), after->MeanMs());
+        pair.busy += against(slice.busy_ms, before->busy_ms, after->busy_ms);
+        pair.slices += 1.0;
     }
+    const size_t baseline_slices = results[0].slices + results[0].hitched;
     for (size_t index = 0; index < configurations; ++index) {
         Result& result = results[index];
         if (result.slices != 0) {
             result.busy_ms /= static_cast<double>(result.slices);
             result.idle_ms /= static_cast<double>(result.slices);
+        }
+        result.hitch_ms /= static_cast<double>(std::max<size_t>(hitch_frames[index], 1));
+        const size_t own_slices = result.slices + result.hitched;
+        if (index != 0 && own_slices + baseline_slices != 0) {
+            // Were they alike, each hitched slice would be one of the setting's this often.
+            result.hitch_p = BinomialAtLeast(result.hitched, result.hitched + results[0].hitched,
+                                             static_cast<double>(own_slices) /
+                                                 static_cast<double>(own_slices + baseline_slices));
         }
         auto& all = frames[index];
         if (!all.empty()) {
@@ -369,16 +414,44 @@ std::vector<Result> Analyse(std::span<const Slice> slices, size_t configurations
             result.p95_ms = percentile(95);
             result.p99_ms = percentile(99);
         }
-        if (!frame_differences[index].empty()) {
-            result.frame = MeanDifference(frame_differences[index]);
-            result.busy = MeanDifference(busy_differences[index]);
+        auto& own = pairs[index];
+        if (own.empty()) {
+            continue;
         }
+        std::vector<double> frame;
+        std::vector<double> busy;
+        // Pairs next to each other share a baseline slice, so they err alike: with slices of equal
+        // spread, by the product of its weights.
+        double variance = 0.0;
+        double covariance = 0.0;
+        for (size_t at = 0; at < own.size(); ++at) {
+            Pair& pair = own[at];
+            frame.push_back(pair.frame / pair.slices);
+            busy.push_back(pair.busy / pair.slices);
+            pair.weights[0] /= pair.slices;
+            pair.weights[1] /= pair.slices;
+            variance += 1.0 / pair.slices + pair.weights[0] * pair.weights[0] +
+                        pair.weights[1] * pair.weights[1];
+            for (size_t other = 0; other < at; ++other) {
+                for (size_t a = 0; a < 2; ++a) {
+                    for (size_t b = 0; b < 2; ++b) {
+                        covariance += pair.baselines[a] == own[other].baselines[b]
+                                          ? 2.0 * pair.weights[a] * own[other].weights[b]
+                                          : 0.0;
+                    }
+                }
+            }
+        }
+        const double shared = 1.0 + covariance / variance;
+        result.frame = MeanDifference(frame, shared);
+        result.busy = MeanDifference(busy, shared);
     }
     return results;
 }
 
 std::vector<std::string> Table(std::span<const Configuration> configurations,
-                               std::span<const Result> results, std::span<const Slice> slices) {
+                               std::span<const Result> results, std::span<const Slice> slices,
+                               bool final) {
     std::vector<std::string> lines;
     const auto left_out = [&](Spoiled why) {
         return std::ranges::count(slices, why, &Slice::spoiled);
@@ -397,7 +470,7 @@ std::vector<std::string> Table(std::span<const Configuration> configurations,
         width = std::max(width, configuration.name.size());
     }
     lines.push_back(fmt::format("{:<{}} |  fps | frame ms: mean  p50   p95   p99 | GPUBack ms: "
-                                "busy  idle | slices | fps change (95% range)     | GPUBack busy "
+                                "busy  idle | slices | hitches | fps change (95% range)     | GPUBack busy "
                                 "change | verdict",
                                 "setting", width));
     const double base_ms = results[0].mean_ms;
@@ -412,13 +485,16 @@ std::vector<std::string> Table(std::span<const Configuration> configurations,
             continue;
         }
         line += fmt::format(" {:4.1f} |           {:5.2f} {:5.2f} {:5.2f} {:5.2f} |             "
-                            "{:5.2f} {:5.2f} | {:6} |",
+                            "{:5.2f} {:5.2f} | {:6} | {:7} |",
                             1000.0 / result.mean_ms, result.mean_ms, result.p50_ms, result.p95_ms,
-                            result.p99_ms, result.busy_ms, result.idle_ms, result.slices);
+                            result.p99_ms, result.busy_ms, result.idle_ms, result.slices, result.hitched);
+        const bool hitches = result.hitched >= MinHitched && result.hitch_p < HitchChance;
+        constexpr const char* stuttered = ", and it stuttered more than without it";
         if (index == 0) {
             line += fmt::format(" {:<26} | {:<19} | compared with", "", "");
         } else if (!result.frame || result.frame->pairs < MinPairs || base_ms <= 0.0) {
-            line += fmt::format(" {:<26} | {:<19} | too early to tell", "", "");
+            line += fmt::format(" {:<26} | {:<19} | too early to tell{}", "", "",
+                                final && hitches ? stuttered : "");
         } else {
             const Difference& frame = *result.frame;
             const auto fps_percent = [&](double ms) {
@@ -426,13 +502,25 @@ std::vector<std::string> Table(std::span<const Configuration> configurations,
             };
             const bool strictly = frame.p < strict;
             const bool probably = frame.p < 0.05;
-            const char* const verdict = frame.mean < 0.0
-                                            ? (strictly   ? "FASTER"
-                                               : probably ? "probably faster"
-                                                          : "no clear difference")
-                                            : (strictly   ? "SLOWER"
-                                               : probably ? "probably slower"
-                                                          : "no clear difference");
+            const bool undone = result.hitched >= MinHitched &&
+                                result.hitch_ms - results[0].hitch_ms > -frame.mean;
+            std::string verdict = "no clear difference";
+            if (!final) {
+                verdict = "measuring, no verdict yet";
+            } else if (probably && frame.mean < 0.0 && (hitches || undone)) {
+                verdict = "NOT called faster: it stuttered more than without it";
+            } else {
+                if (probably) {
+                    verdict = frame.mean < 0.0 ? (strictly ? "FASTER" : "probably faster")
+                                               : (strictly ? "SLOWER" : "probably slower");
+                }
+                if (hitches) {
+                    verdict += stuttered;
+                } else if (probably && frame.mean < 0.0 && result.hitch_ms > results[0].hitch_ms) {
+                    // Too few to say more, and a rare long stall can cost more than was gained.
+                    verdict += ", but it also stuttered: test it for longer";
+                }
+            }
             line += fmt::format(
                 " {:<26} | {:<19} | {}",
                 fmt::format("{:+.1f}% ({:+.1f}% to {:+.1f}%)", fps_percent(frame.mean),
@@ -478,6 +566,12 @@ Cycle::Cycle(Plan plan_, std::span<const Switch> switches_, const Options& optio
                     options.delay));
 }
 
+Cycle::~Cycle() {
+    for (size_t index = 0; index < switches.size(); ++index) {
+        switches[index].get().Set(((plan.configurations[0].on >> index) & 1) != 0);
+    }
+}
+
 double Cycle::Seconds(u64 ns) const {
     return static_cast<double>(ns - first_ns) / 1e9;
 }
@@ -495,7 +589,7 @@ std::optional<u32> Cycle::Frame(const Sample& sample) {
         const double draws =
             std::accumulate(stretches.begin(), stretches.end(), 0.0) / SteadyStretches;
         if (!slices.empty() && std::abs(draws - scene_draws) > SceneTolerance * scene_draws) {
-            Report("RESULTS of the place before");
+            Report("RESULTS of the place before", true);
             log("This is another place: starting over");
             slices.clear();
             work.assign(work.size(), {});
@@ -540,11 +634,11 @@ std::optional<u32> Cycle::Frame(const Sample& sample) {
     if (!done && measured >= options.minutes * 60.0) {
         done = true;
         reported = measured;
-        Report("FINISHED, final RESULTS");
+        Report("FINISHED, final RESULTS", true);
         log("You can close the game now. It keeps measuring until then");
     } else if (measured - reported >= ReportSeconds) {
         reported = measured;
-        Report("RESULTS so far");
+        Report("RESULTS so far", false);
     }
     return Begin(schedule.Next(), sample);
 }
@@ -599,7 +693,7 @@ bool Cycle::EndSlice() {
         }
     }
     CheckSlice(slice, quarters);
-    if (slice.spoiled == Spoiled::No &&
+    if (slice.spoiled != Spoiled::Short &&
         std::abs(slice.draws - scene_draws) > SceneTolerance * scene_draws) {
         slice.spoiled = Spoiled::Scene;
     }
@@ -642,7 +736,7 @@ void Cycle::Flipped() {
     work_frames_start = frames;
 }
 
-void Cycle::Report(std::string_view title) {
+void Cycle::Report(std::string_view title, bool final) {
     if (slices.empty()) {
         log(fmt::format("{}: nothing measured", title));
         return;
@@ -652,7 +746,7 @@ void Cycle::Report(std::string_view title) {
     const auto results =
         Analyse(checked, plan.configurations.size(), 4.0 * (options.slice + options.warmup));
     log(fmt::format("{} after {:.1f} minutes of testing:", title, measured / 60.0));
-    for (const std::string& line : Table(plan.configurations, results, checked)) {
+    for (const std::string& line : Table(plan.configurations, results, checked, final)) {
         log(line);
     }
     ReportWork();
