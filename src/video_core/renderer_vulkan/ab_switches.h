@@ -8,6 +8,7 @@
 
 #include "common/common_types.h"
 #include "video_core/buffer_cache/back_draw_costs.h"
+#include "video_core/buffer_cache/read_back_waits.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
@@ -17,8 +18,9 @@ namespace Vulkan {
 
 /// The switches EDEN_NX2_AB_CYCLE can flip in a running game. To add one, make it a LiveSwitch and
 /// add its line here. It may only be read by GPUBack and GPURender (FlipSwitches runs with both
-/// between packets), and if it keeps anything from draw to draw that is only right, or only kept
-/// up, while it is on, FlipSwitches must drop that.
+/// between packets), or by other threads too if each read of it stands alone, and if it keeps
+/// anything from draw to draw that is only right, or only kept up, while it is on, FlipSwitches
+/// must drop that.
 inline constexpr std::array ab_switches{
     // Back. Whether a report notes a sync. Noting one is always allowed, and without it the keeps
     // stay right by the switch's own argument, so nothing depends on when it flips.
@@ -49,6 +51,15 @@ inline constexpr std::array ab_switches{
     // too. Does nothing unless Mesh shaders is Compute Fallback, which a launch sets.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_MESH_EMULATION", &UnlentMeshEmulationSwitch,
                                  [] { return g_unlent_draw_costs.mesh_emulations; }},
+    // Guest threads and the back, under the buffer cache's mutex. Guest threads go on while the
+    // switches flip: every read decides for itself, and either way is right at any time
+    // (ReadBackWaits).
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_READBACK_EXACT", &VideoCommon::ReadBackWaits::ExactSwitch,
+        [] { return VideoCommon::ReadBackWaits::g_exact_reads.load(std::memory_order_relaxed); }},
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_READBACK_SUBMIT", &VideoCommon::ReadBackWaits::SubmitSwitch,
+        [] { return VideoCommon::ReadBackWaits::g_early_submits.load(std::memory_order_relaxed); }},
 };
 static_assert(ab_switches.size() <= 32);
 

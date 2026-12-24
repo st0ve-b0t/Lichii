@@ -53,6 +53,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_download_trace.h"
 #include "video_core/nx2_async_readback.h"
+#include "video_core/read_back_sites.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_owed_words.h"
 #include "video_core/nx2_profile.h"
@@ -1305,11 +1306,10 @@ private:
     /// Records a read download of the GPU-modified bytes over `ranges` that no read download
     /// brings yet. `own`: the bytes the read itself asked for (the read check compares them).
     /// A read's download is submitted at once; an early one goes with the GPU thread's next
-    /// submission, or at once too with `submit`.
+    /// submission, or at once too if TakeEarlySubmit says so.
     void RecordReadDownload(std::span<const std::pair<DAddr, u64>> ranges,
                             std::span<const std::pair<DAddr, u64>> own, bool early,
-                            std::span<const std::pair<DAddr, u64>> extra = {},
-                            bool submit = false);
+                            std::span<const std::pair<DAddr, u64>> extra = {});
 
     std::array<std::pair<DAddr, u64>, 2> AdjacentReadRanges(DAddr addr, u64 size);
 
@@ -1327,7 +1327,7 @@ private:
     /// write the cache recorded and no download on its way is over them. The wait would only bring
     /// other bytes of the page, whose read trap is armed again.
     bool PassExactRead(DAddr device_addr, u64 size, DAddr page, u64 page_size);
-    /// Takes whether the early downloads about to be recorded are to be submitted at once.
+    /// Takes whether the early download just recorded is to be submitted at once.
     bool TakeEarlySubmit();
     /// The learned page at `page`, or null.
     ReadBackPage* FindReadBackPage(DAddr page);
@@ -1960,6 +1960,7 @@ private:
         u16 unread_writes{}; ///< GPU writes since its last read
         bool written{};      ///< A GPU write since its last read
         ReadBackWaits::ReadCycle cycle{};
+        VideoCore::ReadBackSites::Write last_write{};
     };
     /// Reads of a page's writes in a row before its writes get early downloads.
     static constexpr u16 EarlyAfterReads = 2;
@@ -1993,9 +1994,10 @@ private:
     u32 pending_early_downloads{};
     u32 early_landing_checks{};
     u32 early_dispatch_checks{};
-    const ReadBackWaits::Switches read_back_switches{};
     ReadBackWaits::Counts read_back_waits{};
+    Common::ScratchBuffer<u32> exact_read_scratch;
     ReadBackWaits::Known read_back_known{}; ///< Of the page NoteReadBack saw last
+    VideoCore::ReadBackSites::Write write_source{}; ///< Of the writes being marked
     bool early_submit_wanted{}; ///< One of early_pages is expected to be waited for
     u32 early_submits_this_frame{};
 

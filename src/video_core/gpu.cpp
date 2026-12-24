@@ -24,6 +24,7 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "core/core.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/core_timing.h"
 #include "core/gpu_dirty_memory_manager.h"
 #include "core/frontend/emu_window.h"
@@ -53,6 +54,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_async_readback.h"
+#include "video_core/read_back_sites.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_backx.h"
 #include "video_core/nx2_profile.h"
@@ -472,6 +474,7 @@ struct GPU::Impl {
                      reads.load(std::memory_order_relaxed));
         }
         namespace AsyncReadback = VideoCore::AsyncReadback;
+        VideoCore::ReadBackSites::t_split = {};
         const u64 request = AsyncReadback::Now();
         const u64 area_size = raster_area.end_address - raster_area.start_address;
         // In flight: an earlier read's downloads cover the area, only FinishRead is left.
@@ -505,6 +508,16 @@ struct GPU::Impl {
         VideoCommon::BackIdleTrace::NoteGuestEvent();
         if (VideoCommon::Nx2Profile::Enabled()) {
             AsyncReadback::MaybeReport();
+            const Kernel::KThread* const thread = Kernel::GetCurrentThreadPointer(system.Kernel());
+            VideoCore::ReadBackSites::g_sites.Note({
+                .address = addr,
+                .size = size,
+                .ns = AsyncReadback::Now() - request,
+                .thread = thread != nullptr && !thread->IsDummyThread() ? thread->GetThreadId() : 0,
+                .write = VideoCore::ReadBackSites::t_write,
+                .split = VideoCore::ReadBackSites::t_split,
+                .foretold = raster_area.in_flight,
+            });
         }
         return raster_area;
     }

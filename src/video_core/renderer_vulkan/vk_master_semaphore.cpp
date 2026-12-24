@@ -227,10 +227,11 @@ MasterSemaphore::WaitSample MasterSemaphore::BeginWaitSample(u64 tick) const {
     return {SteadyNs(), accepted};
 }
 
-void MasterSemaphore::EndWaitSample(WaitSample sample, u64 tick, WaitSource source,
-                                    bool timed_out) const {
+std::optional<std::pair<u64, u64>> MasterSemaphore::EndWaitSample(WaitSample sample, u64 tick,
+                                                                  WaitSource source,
+                                                                  bool timed_out) const {
     if (sample.begin_ns == 0) {
-        return;
+        return std::nullopt;
     }
     const s64 end_ns = SteadyNs();
     const s64 elapsed_ns = end_ns - sample.begin_ns;
@@ -260,7 +261,9 @@ void MasterSemaphore::EndWaitSample(WaitSample sample, u64 tick, WaitSource sour
         const s64 submit_ns = (std::max)(accepted_at, sample.begin_ns) - sample.begin_ns;
         totals.submit_ns += submit_ns;
         totals.completion_ns += elapsed_ns - submit_ns;
+        return std::pair{static_cast<u64>(submit_ns), static_cast<u64>(elapsed_ns - submit_ns)};
     }
+    return std::nullopt;
 }
 
 void MasterSemaphore::ReportWaitSamples(double seconds) {
