@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -43,6 +44,16 @@ struct RecordOptions {
     std::filesystem::path path;
     /// The recording ends after this many presents (180: 3 s at 60 fps).
     u32 presents = 180;
+    /// It also ends once the file has this size, 0 for no limit.
+    u64 max_bytes = u64{8} << 30;
+    /// Record in the order in which the guest did things, with what it waited for, instead of the
+    /// order in which the GPU thread took them: for replays that are timed (docs/nx2/gpu-trace.md).
+    bool guest_order = false;
+    /// In guest order: for so many presents before the recording starts, the frame time is measured
+    /// with nothing recorded yet. A timed replay can be compared with it.
+    u32 measured_presents = 0;
+    /// In guest order: keeps the picture of this present, to compare a replay with.
+    std::optional<u32> picture;
 };
 
 /// Asks the GPU thread to start recording at its next command with no suspended channel. Any
@@ -75,6 +86,17 @@ void OnGpuShutdown();
 void NoteGmmuMap(const Tegra::MemoryManager& memory_manager, const MapLog::Entry& entry);
 void NoteGmmuUnmap(const Tegra::MemoryManager& memory_manager, GPUVAddr gpu_address, u64 size);
 
+/// A command is about to enter the GPU thread's queue, under its lock: `submit` for a command list,
+/// `tick` for a GPU tick.
+void NoteQueued(u64 fence, const Tegra::CommandList* submit, s32 channel, bool tick);
+
+/// A guest thread begins to wait for a syncpoint value (what it wrote before is recorded before the
+/// wait), and has waited for it. Either can be on any thread.
+void NoteGuestWaitBegins();
+void NoteGuestWaited(u32 syncpoint, u32 value);
+/// A guest thread reads memory the GPU wrote: before it is flushed.
+void NoteGuestRead(DAddr address, u64 size);
+
 /// GPU::RequestComposite was asked for this present: it is recorded at the GPU tick after it.
 void NotePresent(std::span<const Tegra::FramebufferConfig> layers,
                  std::span<const Service::Nvidia::NvFence> fences);
@@ -82,7 +104,8 @@ void NotePresent(std::span<const Tegra::FramebufferConfig> layers,
 /// The GPU thread popped a command and is about to run it: `submit` for a command list,
 /// `tick` for a GPU tick (which runs presents). Takes the snapshot when a recording is due and
 /// records the memory the CPU wrote since the last command, then the command.
+/// `fence` is the command's in the queue.
 void OnCommand(Core::System& system, bool channels_pending, const Tegra::CommandList* submit,
-               s32 channel, bool tick);
+               s32 channel, bool tick, u64 fence);
 
 } // namespace VideoCommon::GpuTrace

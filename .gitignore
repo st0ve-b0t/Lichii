@@ -70,3 +70,7 @@ externals/generated
 
 # Python bytecode
 __pycache__/
+
+# GPU traces hold game data (docs/nx2/gpu-trace.md)
+*.lxtrace
+*.lxtrace.part

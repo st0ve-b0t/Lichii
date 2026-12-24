@@ -211,7 +211,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 const auto* const submit = std::get_if<SubmitListCommand>(&next.data);
                 VideoCommon::GpuTrace::OnCommand(
                     system, scheduler.HasPendingChannels(), submit ? &submit->entries : nullptr,
-                    submit ? submit->channel : -1, std::holds_alternative<GPUTickCommand>(next.data));
+                    submit ? submit->channel : -1, std::holds_alternative<GPUTickCommand>(next.data),
+                    next.fence);
             }
             if (split.Active()) {
                 VideoCommon::FrontQmdView::Get().MaybeTakeOver(split);
@@ -350,6 +351,12 @@ u64 ThreadManager::PushCommand(CommandData&& command_data, bool block, bool is_a
     activity.commands_queued.store(fence, std::memory_order_relaxed);
     activity.command_queued_ns.store(Common::Nx2Activity::NowNs(), std::memory_order_relaxed);
     CriticalPath::Signal(CriticalPath::Channel::Command, fence);
+    if (VideoCommon::GpuTrace::g_recording.load(std::memory_order_relaxed)) {
+        const auto* const submit = std::get_if<SubmitListCommand>(&command_data);
+        VideoCommon::GpuTrace::NoteQueued(fence, submit ? &submit->entries : nullptr,
+                                          submit ? submit->channel : -1,
+                                          std::holds_alternative<GPUTickCommand>(command_data));
+    }
     state.queue.EmplaceWait(std::move(command_data), fence, block);
     Tegra::Nx2PendingWake::Get().Notify();
 

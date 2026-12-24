@@ -467,6 +467,13 @@ struct GPU::Impl {
             return {};
         }
         auto raster_area = renderer->ReadRasterizer()->GetFlushArea(addr, size);
+        // Also reads whose data is there already: the first of them, maybe before a recording, made
+        // the caches write it back from then on. Not reads of clean pages (exactly their pages).
+        if (!raster_area.preemtive ||
+            raster_area.end_address - raster_area.start_address >
+                Common::AlignUp(size, Core::DEVICE_PAGESIZE) + Core::DEVICE_PAGESIZE) {
+            VideoCommon::GpuTrace::NoteGuestRead(addr, size);
+        }
         if (raster_area.preemtive) {
             return raster_area;
         }
