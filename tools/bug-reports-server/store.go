@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS reports (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS reports_registered ON reports(registered_at);
 CREATE INDEX IF NOT EXISTS reports_problem ON reports(problem_id);
+CREATE INDEX IF NOT EXISTS reports_program ON reports(program_id, game_title);
 CREATE TABLE IF NOT EXISTS parts (
     report_id TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
     n INTEGER NOT NULL,
@@ -136,16 +137,19 @@ type server struct {
 	db *sql.DB
 	// mu serializes every change to the database and the ZIP directory, so storage accounting, eviction and
 	// deletion never race. Bodies are read before it is taken.
-	mu      sync.Mutex
-	limits  *limiter
-	slots   chan struct{}
-	active  map[string]int
-	slotMu  sync.Mutex
-	wake    chan struct{}
-	now     func() time.Time
-	free    func() (int64, error)
-	login   login
-	readZIP func(context.Context, *os.File) (reading, error)
+	mu     sync.Mutex
+	limits *limiter
+	// automaticLimits is separate, so automatic reports can't use up a player's Ctrl+F12 reports.
+	automaticLimits *limiter
+	slots           chan struct{}
+	active          map[string]int
+	slotMu          sync.Mutex
+	wake            chan struct{}
+	deleted         chan struct{}
+	now             func() time.Time
+	free            func() (int64, error)
+	login           login
+	readZIP         func(context.Context, *os.File) (reading, error)
 }
 
 func openDatabase(path string) (*sql.DB, error) {
@@ -169,8 +173,9 @@ func openServer(c config) (*server, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	s := &server{config: c, db: db, limits: newLimiter(), slots: make(chan struct{}, partSlots),
-		active: map[string]int{}, wake: make(chan struct{}, 1), now: time.Now, readZIP: readInChild}
+	s := &server{config: c, db: db, limits: newLimiter(addressPerHour, addressPerDay),
+		automaticLimits: newLimiter(automaticPerHour, automaticPerDay), slots: make(chan struct{}, partSlots),
+		active: map[string]int{}, wake: make(chan struct{}, 1), deleted: make(chan struct{}, 1), now: time.Now, readZIP: readInChild}
 	s.free = func() (int64, error) {
 		var fs syscall.Statfs_t
 		if err := syscall.Statfs(dir, &fs); err != nil {
@@ -437,8 +442,50 @@ func (s *server) deleteReport(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	select {
+	case s.deleted <- struct{}{}:
+	default:
+	}
 	s.limits.finish(id)
 	return s.removeZIP(id)
+}
+
+// clearDeleted empties the write-ahead log after a delete. secure_delete clears a deleted report in the database, but the
+// log still has its pages as they were. The first run is for a server that stopped before it got to this.
+func (s *server) clearDeleted(ctx context.Context, retry time.Duration) {
+	for {
+		empty, err := s.emptyLog(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("could not empty the database's log: %v", err)
+		}
+		var again <-chan time.Time
+		if !empty {
+			again = time.After(retry)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.deleted:
+		case <-again:
+		}
+	}
+}
+
+// emptyLog reports false when the database is in use. It doesn't wait for that, because uploads would wait with it.
+func (s *server) emptyLog(ctx context.Context) (bool, error) {
+	db, err := openDatabase(filepath.Join(s.dir, databaseName))
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+		return false, err
+	}
+	var busy bool
+	var frames, copied int
+	err = db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &copied)
+	return err == nil && !busy, err
 }
 
 func (s *server) sweep(ctx context.Context) error {

@@ -59,6 +59,8 @@ def card(entry):
         ("max", fmt_list(entry.get("max"))),
         ("mean", fmt_list(entry.get("mean"))),
     ]
+    if "gpu_written" in entry:
+        rows.append(("gpu wrote", "yes" if entry["gpu_written"] else "no"))
     if any(entry.get("nan") or []) or any(entry.get("inf") or []):
         rows.append(("nan/inf", f"{fmt_list(entry.get('nan'))} / {fmt_list(entry.get('inf'))}"))
     table = "".join(f"<tr><th>{k}</th><td>{html.escape(str(v))}</td></tr>" for k, v in rows)

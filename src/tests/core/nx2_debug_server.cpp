@@ -183,6 +183,9 @@ TEST_CASE("Debug frame times measure intervals and retain the ring tail", "[core
     REQUIRE(mixed["intervals_ms"] == json::array({16.7, 33.3}));
     REQUIRE(mixed["stutters"] == 0);
     REQUIRE(mixed["truncated"] == false);
+    std::vector<s64> presents;
+    void(Core::Nx2Debug::ReadFrameTimes(0, 3, 1, 50'000'001, 60.0, 120, &presents));
+    REQUIRE(presents == std::vector<s64>{1, 16'666'668, 50'000'001});
     ring[4] = 150'000'001;
     REQUIRE(read(4, 150'000'001)["stutters"] == 1);
     // An overwritten slot must not make an interval across the missing sample.

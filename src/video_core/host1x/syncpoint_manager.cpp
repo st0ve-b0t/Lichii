@@ -5,6 +5,7 @@
 
 #include <algorithm>
 
+#include "common/critical_path.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "video_core/host1x/syncpoint_manager.h"
@@ -12,6 +13,14 @@
 namespace Tegra {
 
 namespace Host1x {
+
+namespace {
+/// For EDEN_NX2_CRITICAL_PATH: tells the syncpoints and their values apart.
+u64 SyncpointKey(const std::atomic<u32>& syncpoint, u32 value) {
+    return (reinterpret_cast<u64>(&syncpoint) << 32) | value;
+}
+} // Anonymous namespace
+
 
 SyncpointManager::ActionHandle SyncpointManager::RegisterAction(
     std::atomic<u32>& syncpoint, std::list<RegisteredAction>& action_storage, u32 expected_value,
@@ -128,6 +137,11 @@ void SyncpointManager::Increment(std::atomic<u32>& syncpoint, std::condition_var
         // must not see it ahead of the page.
         guest_mirror(*mirrored_id, syncpoint.load(std::memory_order_relaxed) + 1);
     }
+    if (waiters != 0) {
+        Common::CriticalPath::Signal(
+            Common::CriticalPath::Channel::Syncpoint,
+            SyncpointKey(syncpoint, syncpoint.load(std::memory_order_relaxed) + 1));
+    }
     const u32 new_value{syncpoint.fetch_add(1, std::memory_order_acq_rel) + 1};
     if (waiters != 0) {
         wait_cv.notify_all();
@@ -197,6 +211,8 @@ bool SyncpointManager::WaitHost(u32 syncpoint_id, u32 expected_value,
     }
     ++wait_host_waiters;
     SCOPE_EXIT { --wait_host_waiters; };
+    const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::Syncpoint,
+                                                  SyncpointKey(syncpoint, expected_value)};
     wait_host_cv.wait(lk, [&] { return reached() || stop_token.stop_requested(); });
     return reached();
 }
@@ -214,6 +230,8 @@ void SyncpointManager::Wait(std::atomic<u32>& syncpoint, std::condition_variable
     }
     ++waiters;
     SCOPE_EXIT { --waiters; };
+    const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::Syncpoint,
+                                                  SyncpointKey(syncpoint, expected_value)};
     wait_cv.wait(lk, pred);
 }
 

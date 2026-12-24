@@ -357,17 +357,23 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(based.configurations[0].on == zpass);
     CHECK(based.configurations[1].on == (zpass | uploads));
 
-    // The default list is complete: every switch, and all of them together but the one that makes
-    // another of the pins.
+    // The default list: "all" has every group before it but the longer valve, and none of the
+    // switches measured to help nothing.
     const Plan every = Parse(Vulkan::default_ab_plan);
-    const u32 pins = Bit("EDEN_NX2_KEEP_GPU_PINS");
-    const u32 back_only = Bit("EDEN_NX2_PIN_BACK_ONLY");
     CHECK(every.notes.empty());
-    CHECK(every.configurations.size() == 8);
-    CHECK(every.configurations[5].on == pins);
-    CHECK(every.configurations[6].on == (pins | back_only));
-    CHECK(every.configurations.back().on ==
-          ((1U << Vulkan::ab_switches.size()) - 1 - back_only));
+    REQUIRE(every.configurations.size() == 6);
+    const u32 all = every.configurations.back().on;
+    CHECK(every.configurations.back().name == "all");
+    for (size_t index = 1; index < 4; ++index) {
+        CHECK((all & every.configurations[index].on) == every.configurations[index].on);
+    }
+    for (const char* const name :
+         {"EDEN_NX2_KEEP_GPU_PINS", "EDEN_NX2_PIN_BACK_ONLY", "EDEN_NX2_READBACK_EXACT",
+          "EDEN_NX2_READBACK_SUBMIT", "EDEN_NX2_ACQUIRE_VALVE_LONG"}) {
+        CHECK((all & Bit(name)) == 0);
+    }
+    CHECK(Parse("pins-back: PIN_BACK_ONLY, readback: READBACK_EXACT + READBACK_SUBMIT")
+              .configurations.size() == 3);
 }
 
 TEST_CASE("AbCycle: every third slice is the baseline and rounds are complete", "[video_core]") {
@@ -411,14 +417,29 @@ TEST_CASE("AbCycle: Student's t", "[video_core]") {
     CHECK(StudentP(0.0, 5) == Approx(1.0));
     CHECK(StudentP(-2.0, 10) == Approx(StudentP(2.0, 10)));
 
+    // Fewer than five: nothing to cut.
     const std::array differences{-1.0, -2.0, -3.0, -2.0};
-    const Difference difference = MeanDifference(differences);
+    const Difference difference = TrimmedDifference(differences);
     CHECK(difference.pairs == 4);
     CHECK(difference.mean == Approx(-2.0));
     // sd 0.8165, error 0.40825, t(3) 3.18245
     CHECK(difference.half95 == Approx(1.29923).epsilon(1e-4));
     CHECK(difference.p == Approx(0.0163).epsilon(0.01));
-    CHECK(std::isinf(MeanDifference(std::array{1.0}).half95));
+    CHECK(std::isinf(TrimmedDifference(std::array{1.0}).half95));
+}
+
+TEST_CASE("AbCycle: a slow moment does not decide a trimmed difference", "[video_core]") {
+    std::vector<double> differences{-0.6, -0.4, -0.5, -0.7, -0.3, -0.5, -0.6, -0.4, -0.5, -0.5};
+    const Difference calm = TrimmedDifference(differences);
+    CHECK(calm.mean == Approx(-0.5));
+    // Winsorized: three of -0.6, four of -0.5 and three of -0.4, so a squared sum of 0.06.
+    // sqrt(0.06 / 9 * 10) / 6 = 0.04303, t(5) 2.57058
+    CHECK(calm.half95 == Approx(0.11062).epsilon(1e-3));
+    differences[3] = 12.0;
+    const Difference slow = TrimmedDifference(differences);
+    CHECK(slow.mean == Approx(-0.46667).epsilon(1e-3));
+    CHECK(slow.p < 0.01);
+    CHECK(slow.plain > 0.0);
 }
 
 TEST_CASE("AbCycle: pairs cancel a drift and spoiled slices don't count", "[video_core]") {
@@ -438,12 +459,11 @@ TEST_CASE("AbCycle: pairs cancel a drift and spoiled slices don't count", "[vide
         const size_t configuration = index % 3 == 0 ? 0 : 1;
         slices.push_back(slice(configuration, at, 25.0 + 0.1 * at - (configuration ? 0.5 : 0.0)));
     }
-    slices.pop_back(); // both sides of every pair
-    slices.pop_back();
+    // The last two have no baseline slice after them and are not compared.
     slices[4] = slice(1, 20.0, 40.0, 1500.0); // looked elsewhere
     CheckScenes(slices);
     CHECK(slices[4].spoiled == Spoiled::Scene);
-    CHECK(std::ranges::count(slices, Spoiled::No, &Slice::spoiled) == 27);
+    CHECK(std::ranges::count(slices, Spoiled::No, &Slice::spoiled) == 29);
     const auto results = Analyse(slices, 2, 24.0);
     REQUIRE(results[1].frame);
     CHECK(results[1].spoiled == 1);
@@ -459,7 +479,7 @@ TEST_CASE("AbCycle: pairs cancel a drift and spoiled slices don't count", "[vide
         slices[index].draws = 2220.0 + (index % 2 == 0 ? 60.0 : -60.0);
     }
     CheckScenes(slices);
-    CHECK(std::ranges::count(slices, Spoiled::No, &Slice::spoiled) == 28);
+    CHECK(std::ranges::count(slices, Spoiled::No, &Slice::spoiled) == 30);
 }
 
 TEST_CASE("AbCycle: hitches, pauses and a camera that moved and came back", "[video_core]") {
@@ -492,7 +512,7 @@ TEST_CASE("AbCycle: hitches, pauses and a camera that moved and came back", "[vi
 TEST_CASE("AbCycle: a run finds what saves time and what doesn't", "[video_core]") {
     Game game{Vulkan::default_ab_plan};
     game.drift = 0.002; // 2 ms slower after 1000 s
-    game.savings = {{Bit("EDEN_NX2_UPLOAD_RUNS"), 1.0}, {Bit("EDEN_NX2_UNLENT_INPUT_DEDUP"), -1.0}};
+    game.savings = {{Bit("EDEN_NX2_UPLOAD_RUNS"), 1.0}, {Bit("EDEN_NX2_MACRO_DIRECT"), -1.0}};
     game.Run(600.0);
     CHECK(game.Lines("STARTED") == 1);
     CHECK(game.Lines("FINISHED") == 1);
@@ -502,15 +522,16 @@ TEST_CASE("AbCycle: a run finds what saves time and what doesn't", "[video_core]
     CHECK_FALSE(game.Before("FINISHED", "no clear difference"));
     CHECK(game.Before("FINISHED", "no verdict yet"));
     game.cycle.Report("RESULTS at the end", true);
-    CHECK(game.Lines("RESULTS so far") >= 5);
+    CHECK(game.Lines("RESULTS so far") >= 4);
+    CHECK(game.Lines("Slices (") >= 6);
     CHECK(game.Row("work").find("FASTER") != std::string::npos);
-    CHECK(game.Row("draws").find("SLOWER") != std::string::npos);
+    CHECK(game.Row("macros").find("SLOWER") != std::string::npos);
     // A "probably" comes up by chance now and then, a plain verdict hardly ever.
     CHECK(game.Row("mesh").find("FASTER") == std::string::npos);
     CHECK(game.Row("mesh").find("SLOWER") == std::string::npos);
     CHECK(game.Row("off").find("compared with") != std::string::npos);
     // Every setting got its turn, for about as long.
-    CHECK(game.frames_by_setting.size() == 8);
+    CHECK(game.frames_by_setting.size() == 6);
 }
 
 TEST_CASE("AbCycle: it waits for the spot and starts over in another", "[video_core]") {
@@ -577,22 +598,22 @@ TEST_CASE("AbCycle: pairs that share a baseline slice are not independent", "[vi
         differences.push_back((slices[at + 1].MeanMs() + slices[at + 2].MeanMs()) / 2.0 -
                               (slices[at].MeanMs() + slices[at + 3].MeanMs()) / 2.0);
     }
-    const Difference expected = MeanDifference(differences, 1.0 + 2.0 * 9 * 0.25 / 10);
+    const Difference expected = TrimmedDifference(differences, 1.0 + 2.0 * 9 * 0.25 / 10);
     CHECK(results[1].frame->mean == Approx(expected.mean));
     CHECK(results[1].frame->half95 == Approx(expected.half95));
-    CHECK(expected.half95 > MeanDifference(differences).half95);
+    CHECK(expected.half95 > TrimmedDifference(differences).half95);
 }
 
 namespace {
 
-/// What a keeper sees that puts the masks in place half a second after a flip.
+/// What a keeper sees that puts the masks in place 0.3 s after a flip.
 struct FakePins {
     static inline Placement seen{};
     static inline bool pinned{};
     static inline double flipped{};
 
     static void Check(double now, bool asked) {
-        if (asked != pinned && now - flipped > 0.5) {
+        if (asked != pinned && now - flipped > 0.3) {
             pinned = asked;
         }
         ++seen.checks;
@@ -603,6 +624,70 @@ struct FakePins {
 };
 
 } // Anonymous namespace
+
+TEST_CASE("AbCycle: slices differ in length", "[video_core]") {
+    Schedule schedule{5};
+    double sum = 0.0;
+    double low = 2.0;
+    double high = 0.0;
+    for (int slice = 0; slice < 1000; ++slice) {
+        const double length = schedule.Length();
+        sum += length;
+        low = std::min(low, length);
+        high = std::max(high, length);
+    }
+    CHECK(low >= 0.75);
+    CHECK(low < 0.8);
+    CHECK(high <= 1.25);
+    CHECK(high > 1.2);
+    CHECK(sum / 1000.0 == Approx(1.0).epsilon(0.02));
+}
+
+TEST_CASE("AbCycle: closing the game does not count", "[video_core]") {
+    const auto count = [](const Game& game) {
+        const auto line = std::ranges::find_if(game.log.rbegin(), game.log.rend(), [](const auto& text) {
+            return text.find("slices count") != std::string::npos;
+        });
+        REQUIRE(line != game.log.rend());
+        return std::stoi(*line);
+    };
+    SECTION("Before the test is done, the last 15 seconds") {
+        Game game{"UPLOAD_RUNS"};
+        game.Run(120.0);
+        game.cycle.Report("RESULTS so far", false);
+        const int before = count(game);
+        const std::string row = game.Row("UPLOAD_RUNS");
+        game.drift = 0.2; // the menu: 26 ms slower
+        game.Run(10.0);
+        game.cycle.Close();
+        CHECK(game.Lines("RESULTS at the end") == 1);
+        CHECK(count(game) < before);
+        CHECK(count(game) > before - 6);
+    }
+    SECTION("Once it is done, nothing since then") {
+        Game game{"UPLOAD_RUNS", {.delay = 5.0, .minutes = 2.0}};
+        while (game.Lines("FINISHED") == 0) {
+            game.Run(1.0);
+        }
+        const int finished = count(game);
+        const std::string row = game.Row("UPLOAD_RUNS");
+        game.drift = 0.2;
+        game.Run(20.0);
+        game.cycle.Close();
+        CHECK(count(game) == finished);
+        CHECK(game.Row("UPLOAD_RUNS") == row);
+    }
+    SECTION("...unless it went on for a while") {
+        Game game{"UPLOAD_RUNS", {.delay = 5.0, .minutes = 2.0}};
+        while (game.Lines("FINISHED") == 0) {
+            game.Run(1.0);
+        }
+        const int finished = count(game);
+        game.Run(120.0);
+        game.cycle.Close();
+        CHECK(count(game) > finished + 40);
+    }
+}
 
 TEST_CASE("AbCycle: where the back ran is counted by setting, without the warm-up",
           "[video_core]") {

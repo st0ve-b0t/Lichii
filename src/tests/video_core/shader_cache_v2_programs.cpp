@@ -36,6 +36,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/native_lowering.h"
 #include "video_core/nx2_debug_control.h"
+#include "video_core/nx2_refused_shaders.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 #include "video_core/shader_cache_v2/cache.h"
 #include "video_core/shader_cache_v2/cache_file.h"
@@ -478,6 +479,7 @@ TEST_CASE("Shader cache v2: compute environments take recorded programs with eve
     SetEnvironment("EDEN_NX2_REJECT_HASH",
                    fmt::format("{:016x}", Shader::Ampere::NativeProgramKey(rejected.native)));
 
+    VideoCore::Nx2RefusedShaders::Get().Clear();
     NativeComputeFixture fixture;
     traps.inputs.native_code_address = fixture.Place(0x1000, traps.native);
     texture.inputs.native_code_address = fixture.Place(0x2000, texture.native);
@@ -491,6 +493,20 @@ TEST_CASE("Shader cache v2: compute environments take recorded programs with eve
                       Shader::RuntimeError);
     RequireSameCode(*lowered_traps.LoweredNative(), *LowerFresh(traps));
     RequireSameCode(*lowered_texture.LoweredNative(), *LowerFresh(texture));
+
+    // Bug reports list a program that cannot be lowered, without its code, and none of the
+    // programs above.
+    const std::vector<Instruction> unsupported{{{0x000003d0, 0x1234abcd, 0, 0}}, Exit};
+    const GPUVAddr unsupported_address = fixture.Place(0x4000, unsupported);
+    REQUIRE_THROWS_AS(fixture.Environment(unsupported_address, nullptr), Shader::RuntimeError);
+    const auto refused = VideoCore::Nx2RefusedShaders::Get().Snapshot();
+    REQUIRE(refused.shaders.size() == 1);
+    REQUIRE(refused.shaders[0].first ==
+            VideoCore::Nx2RefusedShaders::Key{.native_key =
+                                                  Shader::Ampere::NativeProgramKey(unsupported),
+                                              .stage = Shader::Stage::Compute});
+    REQUIRE(refused.shaders[0].second.ends_with("[op 3d0]"));
+    REQUIRE(refused.shaders[0].second.find("1234abcd") == std::string::npos);
 
     TempDir temp;
     const auto file = temp.path / "cache.bin";

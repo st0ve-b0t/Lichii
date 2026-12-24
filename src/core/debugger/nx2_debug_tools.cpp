@@ -243,11 +243,12 @@ json FrameTimes(ToolState& state, const json& params) {
 } // Anonymous namespace
 
 json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refresh_hz,
-                    size_t recent_limit) {
+                    size_t recent_limit, std::vector<s64>* presents_ns) {
     const u64 capacity = g_nx2_present_times_ns.size();
     bool truncated = after < before || after - before > capacity;
     const u64 first = (std::max)(before + 1, after > capacity ? after - capacity + 1 : u64{1});
     std::vector<double> intervals;
+    std::vector<s64> presents;
     u64 previous = 0;
     for (u64 frame = after; frame >= first; --frame) {
         const u64 timestamp =
@@ -260,13 +261,18 @@ json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refr
         }
         if (previous != 0 && timestamp > previous) {
             intervals.clear();
+            presents.clear();
         } else if (previous != 0) {
             intervals.push_back(static_cast<double>(previous - timestamp) / 1'000'000.0);
         }
+        presents.push_back(static_cast<s64>(timestamp));
         previous = timestamp;
     }
 
     std::ranges::reverse(intervals);
+    if (presents_ns != nullptr) {
+        presents_ns->assign(presents.rbegin(), presents.rend());
+    }
     json recent = json::array();
     for (size_t i = intervals.size() > recent_limit ? intervals.size() - recent_limit : 0;
          i < intervals.size(); ++i) {
@@ -314,7 +320,6 @@ json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refr
             {"intervals_ms", std::move(recent)},
             {"truncated", truncated}};
 }
-
 
 Png CaptureScreenshot(System& system, u32 height, std::chrono::seconds timeout,
                       const std::atomic<bool>& stop) {

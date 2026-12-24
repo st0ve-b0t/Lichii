@@ -31,6 +31,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/critical_path.h"
 #include "common/dkb_frame_trace.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
@@ -768,6 +769,12 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         VideoCommon::GpuSplit::RenderThreadOn(), scheduler.BufferArenaEnabled(),
         Scheduler::DeviceSupportsRenderFollower(device));
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
+    if (const double seconds = VideoCommon::Nx2TimedTest::Asked(); seconds != 0.0) {
+        timed_test.emplace(
+            seconds,
+            [](const std::string& line) { LOG_INFO(Render_Vulkan, "Timed test | {}", line); },
+            &Common::CriticalPath::SetMeasuring, &Common::CriticalPath::Settled);
+    }
     if (const char* const plan = VideoCommon::AbCycle::Asked()) {
         u32 base = 0;
         for (size_t index = 0; index < ab_switches.size(); ++index) {
@@ -964,7 +971,7 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(nullptr, nullptr);
     if (ab_cycle) {
-        ab_cycle->Report("RESULTS at the end", true);
+        ab_cycle->Close();
         ab_cycle.reset(); // puts the switches back
         Common::HoldGpuPins(Common::PinHold::None);
     }
@@ -4788,11 +4795,10 @@ void RasterizerVulkan::NoteGpuWrittenCommandListSynced(DAddr page) {
 
 bool RasterizerVulkan::Nx2ListSlotsSupported() const {
     // A direct dispatch skips a grid over the device's limits; an indirect one must not get one.
-    // The slot's height and depth are 16 bits, and a width over 31 bits is no culling result.
+    // The slot's height and depth are 16 bits, and its width is what the device takes
+    // (Nx2ListIndirect::DispatchWidthBytes).
     const std::array<u32, 3> max_dim{device.GetMaxComputeWorkGroupCount()};
-    // MoltenVK reports 2^30 groups here, its placeholder for a limit Metal does not define.
-    const u32 min_width = device.IsMoltenVK() ? 0x40000000U : 0x7fffffffU;
-    const bool fits = max_dim[0] >= min_width && max_dim[1] >= 0xffffU && max_dim[2] >= 0xffffU;
+    const bool fits = std::ranges::all_of(max_dim, [](u32 dim) { return dim >= 0xffffU; });
     if (static std::atomic<bool> logged{}; !fits && !logged.exchange(true)) {
         LOG_WARNING(Render_Vulkan,
                     "Nx2 list indirect off: the device dispatches at most {}x{}x{} groups",
@@ -5866,12 +5872,16 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
     bool written{};
     fence_manager.SyncOperation([&] {
         std::scoped_lock lock{wait_mutex};
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::FenceDone,
+                                     reinterpret_cast<u64>(&written));
         written = true;
         wait_cv.notify_all();
     });
     fence_manager.SignalFence([] {});
     scheduler.FlushDeferred();
     std::unique_lock lock{wait_mutex};
+    const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::FenceDone,
+                                                  reinterpret_cast<u64>(&written)};
     wait_cv.wait(lock, [&written] { return written; });
 }
 
@@ -6862,7 +6872,7 @@ void RasterizerVulkan::TickFrame() {
         } else {
             gpu.RunOnBackThread([this] { TickFrameBackLight(); }, false);
         }
-        if (ab_cycle) {
+        if (ab_cycle || timed_test) {
             gpu.RunOnBackThread(
                 [this, present_ns = VideoCommon::Nx2Profile::Now()] { TickAbCycle(present_ns); },
                 false);
@@ -6872,13 +6882,19 @@ void RasterizerVulkan::TickFrame() {
     RENDER_LEND(TickFrame())
     TickFrameRender();
     TickFrameBackFull();
-    if (ab_cycle) {
+    if (ab_cycle || timed_test) {
         TickAbCycle(VideoCommon::Nx2Profile::Now());
     }
 }
 
 void RasterizerVulkan::TickAbCycle(u64 present_ns) {
     const auto& counts = VideoCommon::BackDrawCosts::g_counts;
+    if (timed_test) {
+        timed_test->Frame(present_ns, counts.draws_before + counts.draws);
+    }
+    if (!ab_cycle) {
+        return;
+    }
     const auto on = ab_cycle->Frame({
         .present_ns = present_ns,
         .draws = counts.draws_before + counts.draws,

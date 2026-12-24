@@ -46,6 +46,8 @@
 
 namespace VideoCommon {
 
+namespace CriticalPath = Common::CriticalPath;
+
 namespace {
 
 // CheckRenderRead's stamps, hashed by page: the writer, the device page and the low 36 bits of
@@ -223,6 +225,7 @@ void GpuSplit::MaybeStart(Core::System& system_) {
                  g_acquire_fenced ? "on" : "off", g_acquire_order_gequal ? "ordered" : "as sent",
                  g_acquire_order_early ? "once the release landed" : "with a fence of their own");
     }
+    list_trace = BackIdleTrace::Enabled() ? std::make_unique<ListWaitTrace>() : nullptr;
     ring = std::make_unique<u64[]>(RingWords);
     ++starts; // Before the back starts: its holds name entries with it (EntryTag)
     // EDEN_NX2_RENDER_FOLLOWER: record warm direct draws on GPURender. Off by default; the
@@ -526,6 +529,9 @@ void GpuSplit::Stop() {
     last_writer_position = 0;
     last_sync_position = 0;
     synced_writer_position = 0;
+    list_trace.reset();
+    last_writer = {};
+    synced_writer = {};
     queued_sync_release = 0;
     last_entry_start = 0;
     back_entry_start = 0;
@@ -540,13 +546,11 @@ void GpuSplit::Stop() {
     semaphore_writes.clear();
     semaphore_writes.reserve(1024);
     semaphore_writes_limit = 1024;
-    mirror_semaphore_writes.clear();
     early_passes.clear();
     order_open = false;
     order_entry = 0;
     ordered_done = 0;
     back_order_entry = 0;
-    mirror_semaphore_writes_limit = 1024;
     syncpoint_writes.fill({});
     last_any_write = 0;
     last_shim_write = 0;
@@ -608,6 +612,7 @@ void GpuSplit::WaitForSpace(size_t words) {
     const CountedWait counted{DrainSite::RingFull};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     const u64 target = write_position + words - RingWords;
+    const FrontWaitTrace waiting{*this, DrainSite::RingFull, target, false};
     for (u32 spins = 0;; ++spins) {
         consumed_cache = FrontPosition(std::memory_order_acquire);
         if (consumed_cache >= target) {
@@ -627,10 +632,14 @@ void GpuSplit::Publish() {
     if (published_local == write_position) {
         return;
     }
+    if (((published_local ^ write_position) >> TraceShift) != 0) {
+        CriticalPath::Signal(CriticalPath::Channel::SplitRing, write_position);
+    }
     published_local = write_position;
     publish_every = std::min<size_t>(publish_every * 2, PublishEvery);
     published.store(write_position, std::memory_order_seq_cst);
     if (back_waiting.load(std::memory_order_seq_cst)) {
+        CriticalPath::Signal(CriticalPath::Channel::WakeBack);
         wake.fetch_add(1, std::memory_order_seq_cst);
         wake.notify_one();
     }
@@ -651,6 +660,7 @@ void GpuSplit::Drain(DrainSite site) {
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
     const BackIdleTrace::FrontWait idle_trace{WaitState(site)};
     const CountedWait counted{site};
+    const FrontWaitTrace waiting{*this, site, write_position, on_engine};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     // Everything consumed is not enough: the back submits deferred work (Scheduler::DeferFlush)
     // from its idle hook afterwards, and the caller may use the scheduler once this returns.
@@ -733,10 +743,6 @@ void GpuSplit::NoteSemaphoreWrite(u64 device_address, u32 payload, bool known, b
         .ordered = landing == Landing::Ordered,
     };
     const u64 word = device_address & ~u64{3};
-    if (const auto mit = mirror_semaphore_writes.find(word);
-        mit != mirror_semaphore_writes.end() && MayLandOver(mit->second, landing)) {
-        write.LandUnder(mit->second);
-    }
     auto [it, inserted] = semaphore_writes.try_emplace(word, write);
     if (!inserted) {
         if (MayLandOver(it->second, landing)) {
@@ -756,66 +762,12 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedSemaphoreWriteAt(
                                 it->second.fenced, it->second.position};
 }
 
-void GpuSplit::NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known,
-                                        Landing landing) {
-    if (device_address % sizeof(u32) != 0) {
-        const u64 word = device_address & ~u64{3};
-        NoteMirrorSemaphoreWrite(word, 0, false, landing);
-        NoteMirrorSemaphoreWrite(word + sizeof(u32), 0, false, landing);
-        return;
-    }
-    if (mirror_semaphore_writes.size() >= mirror_semaphore_writes_limit) {
-        const u64 front_pos = FrontPosition(std::memory_order_acquire);
-        const u64 landed = fenced_landed.load(std::memory_order_acquire);
-        boost::unordered::erase_if(mirror_semaphore_writes, [front_pos, landed](const auto& entry) {
-            const SemaphoreWrite& w = entry.second;
-            return w.position <= front_pos && (!w.fenced || landed > w.entry);
-        });
-        mirror_semaphore_writes_limit =
-            std::max<size_t>(4096, mirror_semaphore_writes.size() * 2);
-    }
-    SemaphoreWrite write{
-        .position = write_position,
-        .entry = EntryTag(last_entry_start),
-        .payload = payload,
-        .known = known,
-        .at_least = false,
-        .fenced = landing != Landing::AtRun,
-        .ordered = landing == Landing::Ordered,
-    };
-    const u64 word = device_address & ~u64{3};
-    if (const auto sit = semaphore_writes.find(word);
-        sit != semaphore_writes.end() && MayLandOver(sit->second, landing)) {
-        write.LandUnder(sit->second);
-    }
-    auto [it, inserted] = mirror_semaphore_writes.try_emplace(word, write);
-    if (!inserted) {
-        if (MayLandOver(it->second, landing)) {
-            write.LandUnder(it->second);
-        }
-        it->second = write;
-    }
-}
-
-std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedMirrorSemaphoreWriteAt(
-    u64 device_address) const {
-    const auto it = mirror_semaphore_writes.find(device_address & ~u64{3});
-    if (it == mirror_semaphore_writes.end() || InMemory(it->second)) {
+std::optional<u64> GpuSplit::UnlandedEntry(u64 word) const {
+    const auto it = semaphore_writes.find(word);
+    if (it == semaphore_writes.end() || !it->second.fenced || InMemory(it->second)) {
         return std::nullopt;
     }
-    return QueuedSemaphoreWrite{it->second.payload, it->second.known, it->second.at_least,
-                                it->second.fenced, it->second.position};
-}
-
-std::optional<u64> GpuSplit::UnlandedEntry(u64 word) const {
-    std::optional<u64> entry;
-    for (const auto* const writes : {&semaphore_writes, &mirror_semaphore_writes}) {
-        const auto it = writes->find(word);
-        if (it != writes->end() && it->second.fenced && !InMemory(it->second)) {
-            entry = std::max(entry.value_or(0), it->second.entry);
-        }
-    }
-    return entry;
+    return it->second.entry;
 }
 
 void GpuSplit::NoteChannelWord(const void* channel, u64 word, u64 entry) {
@@ -843,15 +795,12 @@ void GpuSplit::NoteChannelRelease(const void* channel, u64 device_address) {
 std::optional<u64> GpuSplit::OrderAfterPass(u64 word) const {
     // What lands by itself is every fenced write there. An ordered one runs before every write
     // ordered after it anyway, so passing on it asks for nothing more.
-    std::optional<u64> entry;
-    for (const auto* const writes : {&semaphore_writes, &mirror_semaphore_writes}) {
-        const auto it = writes->find(word);
-        if (it != writes->end() && it->second.fenced && !it->second.ordered &&
-            !InMemory(it->second)) {
-            entry = std::max(entry.value_or(0), it->second.entry);
-        }
+    const auto it = semaphore_writes.find(word);
+    if (it == semaphore_writes.end() || !it->second.fenced || it->second.ordered ||
+        InMemory(it->second)) {
+        return std::nullopt;
     }
-    return entry;
+    return it->second.entry;
 }
 
 u64 GpuSplit::NoteEarlyPass(const void* channel, u64 device_address, bool order) {
@@ -976,8 +925,6 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
         }
         return SettledWord{memory.Read<u32>(address), std::nullopt};
     }
-    auto& shadow = Tegra::Nx2MirrorShadow::Get();
-    const bool diverted = shadow.Diverts(device_address);
     if (!UnnotedReleasesLanded()) {
         why = AcquireUnsettled::Unnoted;
         return std::nullopt;
@@ -990,23 +937,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
     const bool queue_semaphore_page = Tegra::Nx2InSemaphoreFirstPage(address);
     const u64 any_target =
         queue_semaphore_page ? other_target : (std::min)(last_any_write, write_position);
-    auto queued = QueuedSemaphoreWriteAt(device_address);
-    if (diverted) {
-        if (const auto mirrored = QueuedMirrorSemaphoreWriteAt(device_address)) {
-            if (!queued) {
-                queued = mirrored;
-            } else {
-                const bool mirror_newer = mirrored->position >= queued->position;
-                const auto& earlier = mirror_newer ? *queued : *mirrored;
-                auto merged = mirror_newer ? *mirrored : *queued;
-                if (!merged.fenced && earlier.fenced) {
-                    merged.known = false;
-                    merged.fenced = true;
-                }
-                queued = merged;
-            }
-        }
-    }
+    const auto queued = QueuedSemaphoreWriteAt(device_address);
     if (queued && (!queued->known || queued->at_least)) {
         why = AcquireUnsettled::Unknown;
         return std::nullopt;
@@ -1031,7 +962,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
                 } else {
                     const u32 guest = memory.Read<u32>(address);
                     if (!Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
-                        *current_word = shadow.Read(device_address, guest).value_or(guest);
+                        *current_word = guest;
                     }
                 }
             }
@@ -1043,7 +974,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
             } else {
                 const u32 guest = memory.Read<u32>(address);
                 if (!Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
-                    *cache_only_value = shadow.Read(device_address, guest).value_or(guest);
+                    *cache_only_value = guest;
                 }
             }
         }
@@ -1061,7 +992,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
             if (current_word != nullptr) {
                 const u32 guest = memory.Read<u32>(address);
                 if (!Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
-                    *current_word = shadow.Read(device_address, guest).value_or(guest);
+                    *current_word = guest;
                 }
             }
             why = AcquireUnsettled::Fenced;
@@ -1074,7 +1005,7 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
         why = AcquireUnsettled::Writes;
         return std::nullopt;
     }
-    return SettledWord{shadow.Read(device_address, guest).value_or(guest), std::nullopt};
+    return SettledWord{guest, std::nullopt};
 }
 
 GpuSplit::FencedHold GpuSplit::TrackFencedWrite() {
@@ -1404,7 +1335,7 @@ bool GpuSplit::WaitForWrites(const Tegra::MemoryManager& memory, GPUVAddr addres
                    DrainSite::MacroDmaWrites);
 }
 
-void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
+void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size, ListWriter why, u64 code) {
     if (size == 0) {
         return;
     }
@@ -1420,13 +1351,20 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
     // happened in between) or back.position == write_position (same entry).
     if (placed_head != placed_tail) {
         PlacedWriter& back = placed_writers[(placed_tail - 1) & PlacedWritersMask];
+        const auto rename = [&] {
+            if (list_trace) [[unlikely]] {
+                placed_names[(placed_tail - 1) & PlacedWritersMask] = {why, code};
+            }
+        };
         if (back.position == write_position && begin <= back.end && back.begin <= end) {
             back.begin = std::min(back.begin, begin);
             back.end = std::max(back.end, end);
+            rename();
             return;
         }
         if (back.position > last_sync_position && begin >= back.begin && end <= back.end) {
             back.position = write_position;
+            rename();
             return;
         }
     }
@@ -1441,6 +1379,17 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
             ++placed_head;
         }
         if (placed_tail - placed_head == MaxPlacedWriters) {
+            if (list_trace) [[unlikely]] {
+                const u64 position = placed_writers[placed_head & PlacedWritersMask].position;
+                const ListWriterName name{ListWriter::Evicted,
+                                          placed_names[placed_head & PlacedWritersMask].code};
+                if (position > last_writer_position) {
+                    last_writer = name;
+                }
+                if (position <= last_sync_position && position > synced_writer_position) {
+                    synced_writer = name;
+                }
+            }
             const u64 evicted_pos = placed_writers[placed_head++ & PlacedWritersMask].position;
             last_writer_position = std::max(last_writer_position, evicted_pos);
             if (evicted_pos <= last_sync_position) {
@@ -1448,10 +1397,14 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
             }
         }
     }
+    if (list_trace) [[unlikely]] {
+        placed_names[placed_tail & PlacedWritersMask] = {why, code};
+    }
     placed_writers[placed_tail++ & PlacedWritersMask] = PlacedWriter{begin, end, write_position};
 }
 
-void GpuSplit::NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size) {
+void GpuSplit::NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
+                                ListWriter why, u64 code) {
     if (size == 0) {
         return;
     }
@@ -1459,12 +1412,13 @@ void GpuSplit::NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr add
         NoteWriter();
         return;
     }
-    ForEachDeviceRange(memory, address, size,
-                       [this](DAddr device, u64 bytes) { NotePlacedWriter(device, bytes); });
+    ForEachDeviceRange(memory, address, size, [this, why, code](DAddr device, u64 bytes) {
+        NotePlacedWriter(device, bytes, why, code);
+    });
 }
 
 u64 GpuSplit::PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
-                                  u64 max_position) {
+                                  u64 max_position, u64* writer) {
     if (placed_head == placed_tail || size == 0 || max_position <= consumed_cache) {
         return 0;
     }
@@ -1486,6 +1440,9 @@ u64 GpuSplit::PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr a
                 break; // Entries are strictly ordered by write_position
             }
             if (w.begin < dev_end && dev_begin < w.end) {
+                if (writer != nullptr && w.position > target) {
+                    *writer = i;
+                }
                 target = std::max(target, w.position);
             }
         }
@@ -1502,17 +1459,35 @@ bool GpuSplit::WaitForListCopyWriters(const Tegra::MemoryManager& memory, GPUVAd
 
 bool GpuSplit::WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVAddr address,
                                        u64 size) {
+    if (list_trace) [[unlikely]] {
+        list_trace->Begin();
+    }
     if (last_sync_position <= consumed_cache) {
         return false;
     }
+    u64 writer = 0;
     const u64 placed = synced_writer_position >= last_sync_position
                            ? 0
-                           : PlacedWritersTarget(memory, address, size, last_sync_position);
+                           : PlacedWritersTarget(memory, address, size, last_sync_position,
+                                                 list_trace ? &writer : nullptr);
     const u64 target = std::max(synced_writer_position, placed);
     if (target <= consumed_cache) {
         return false;
     }
-    return WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    if (!list_trace) [[likely]] {
+        return WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    }
+    const ListWriterName name =
+        placed > synced_writer_position ? placed_names[writer & PlacedWritersMask] : synced_writer;
+    const auto start = ListWaitTrace::Clock::now();
+    if (const std::string text = list_trace->Take(start); !text.empty()) {
+        LOG_INFO(HW_GPU, "List writer waits in 10 s by writer and program: {}", text);
+    }
+    const bool waited = WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    if (waited) {
+        list_trace->Add(name, ListWaitTrace::Clock::now() - start);
+    }
+    return waited;
 }
 
 bool GpuSplit::WaitForSyncedWriters() {
@@ -1531,6 +1506,7 @@ bool GpuSplit::WaitUntilOnEngine(u64 position, DrainSite site) {
     const CountedWait counted{site};
     wait_target.store(target, std::memory_order_seq_cst);
     Publish();
+    const FrontWaitTrace waiting{*this, site, target, true};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     for (u32 spins = 0;; ++spins) {
         consumed_cache = FrontPosition(std::memory_order_acquire);
@@ -1576,6 +1552,7 @@ bool GpuSplit::WaitFor(u64 target, DrainSite site) {
     std::optional<Clock::time_point> release_ran;
     wait_target.store(past_release ? release : target, std::memory_order_seq_cst);
     Publish();
+    const FrontWaitTrace waiting{*this, site, target, on_engine};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     for (u32 spins = 0;; ++spins) {
         consumed_cache = FrontPosition(std::memory_order_acquire);
@@ -1969,7 +1946,11 @@ void GpuSplit::LendRenderCall(const std::source_location& site, void (*call)(voi
     CheckRenderLocks();
     const Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
     const AbCycle::BackIdle idle;
+    CriticalPath::WaitScope waiting{CriticalPath::Site::BackLend, 0,
+                                    CriticalPath::Recording() ? CriticalPath::CodeSite(site)
+                                                              : u16{}};
     const bool parked = render_follower->Lend(back_entry_start, call, argument);
+    waiting.Pause();
     render_parks += parked ? 1 : 0;
     lend_sites.Note(site, parked);
     // GPURender's raise after the lent packet may have read the back's position from before it
@@ -1983,6 +1964,7 @@ void GpuSplit::RaisePlayed() {
     // A Dekker pair (Fritchii 5fc615545): the back stores "consumed" and then reads GPURender's
     // count, GPURender stores its count and then reads "consumed". Without the fence both could
     // read the other's old value and raise "played" short, and the front waits for good.
+    CriticalPath::PositionWatch::Move move{front_watch, PlayedReached()};
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const u64 target = std::min(consumed.load(std::memory_order_acquire), render_follower->Floor());
     u64 current = played.load(std::memory_order_relaxed);
@@ -1990,19 +1972,45 @@ void GpuSplit::RaisePlayed() {
            !played.compare_exchange_weak(current, target, std::memory_order_seq_cst)) {
     }
     if (current < target) {
+        move.Done();
         NotifyFront();
     }
+}
+
+GpuSplit::FrontWaitTrace::FrontWaitTrace(GpuSplit& split_, DrainSite site, u64 target,
+                                         bool on_engine)
+    : split{split_}, waiting{CriticalPath::Site::FrontDrain, target,
+                             static_cast<u16>(static_cast<u32>(site) + 1)} {
+    if (CriticalPath::Recording()) {
+        split.front_watch.Begin(target, on_engine);
+    }
+}
+
+GpuSplit::FrontWaitTrace::~FrontWaitTrace() {
+    if (CriticalPath::Enabled()) {
+        split.front_watch.End();
+    }
+}
+
+void GpuSplit::StoreConsumed(u64 pos) {
+    CriticalPath::PositionWatch::Move move{front_watch, ConsumedReached()};
+    consumed.store(pos, std::memory_order_seq_cst);
+    move.Done();
 }
 
 bool GpuSplit::RaisePlayedAfterConsumed(u64 pos) {
     // The caller just stored "consumed": the fence orders that store before the reads of
     // GPURender's count (RaisePlayed). A seq_cst store alone doesn't: on AArch64 with RCpc
     // (LDAPR) the count's acquire load can complete before the store is visible.
+    CriticalPath::PositionWatch::Move move{front_watch, PlayedReached()};
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const u64 target = std::min(pos, render_follower->Floor());
     u64 current = played.load(std::memory_order_relaxed);
     while (current < target &&
            !played.compare_exchange_weak(current, target, std::memory_order_seq_cst)) {
+    }
+    if (current < target) {
+        move.Done();
     }
     return current < target;
 }
@@ -2037,7 +2045,11 @@ void GpuSplit::WaitRender(std::source_location site) {
         ++render_joins;
         const Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
         const AbCycle::BackIdle idle;
+        CriticalPath::WaitScope waiting{CriticalPath::Site::BackJoin, 0,
+                                        CriticalPath::Recording() ? CriticalPath::CodeSite(site)
+                                                                  : u16{}};
         const bool parked = render_follower->Wait();
+        waiting.Pause();
         render_parks += parked ? 1 : 0;
         join_sites.Note(site, parked);
     }
@@ -2092,6 +2104,7 @@ void GpuSplit::SiteCounts::Log(const char* what) const {
 
 void GpuSplit::RenderLoop() {
     Common::SetCurrentThreadName("GPURender");
+    CriticalPath::NameThread(CriticalPath::Role::Render);
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
     if (Settings::values.pin_gpu_threads.GetValue()) {
@@ -2514,6 +2527,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     const Common::DkbCpuTrace::Registration cpu_trace{Common::DkbCpuTrace::Role::GpuBack};
     const StutterTrace::ThreadScope stutter_thread{StutterTrace::Thread::Back};
     Common::SetCurrentThreadName("GPUBack");
+    CriticalPath::NameThread(CriticalPath::Role::Back);
+    CriticalPath::NameDetails(CriticalPath::Site::FrontDrain, drain_site_names);
     on_back_thread = true;
     back_running.store(true, std::memory_order_release);
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
@@ -2559,6 +2574,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     };
     system->RegisterHostThread();
     u64 read_position = 0;
+    u64 traced_position = 0;
     const bool idle_trace = BackIdleTrace::Enabled();
     const bool has_render_follower = render_follower.has_value();
     bool is_quiet = back_quiet.load(std::memory_order_relaxed);
@@ -2569,6 +2585,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         if (available == read_position) {
             Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
             AbCycle::BackIdle idle;
+            CriticalPath::WaitScope waiting{CriticalPath::Site::BackQueue};
             if (idle_trace && idle_since == 0) {
                 idle_since = BackIdleTrace::Now();
             }
@@ -2592,12 +2609,17 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                                            .count()));
             }
             if (available == read_position) {
+                const bool asked = hook_requested.load(std::memory_order_relaxed);
                 hook_requested.store(false, std::memory_order_seq_cst);
                 // The front may already see everything consumed: Drain() waits for back_quiet
                 // too, so the deferred submit can't overlap whatever the front does next.
                 bool notified_front = false;
                 if (!is_quiet) {
                     idle.Pause();
+                    waiting.Became(asked ? CriticalPath::Site::BackAsked
+                                         : CriticalPath::Site::BackSpin);
+                    waiting.Pause();
+                    waiting.Became(CriticalPath::Site::BackQueue);
                     if (!Posts(PostedOp::IdleHook)) {
                         WaitRender();
                     }
@@ -2605,6 +2627,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         idle_hook(idle_argument);
                     }
                     idle.Resume();
+                    CriticalPath::Signal(CriticalPath::Channel::WakeFront, read_position);
+                    waiting.Resume();
                     back_quiet.store(true, std::memory_order_seq_cst);
                     is_quiet = true;
                     NotifyFront();
@@ -2633,6 +2657,10 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     Count(g_acquire_stats.back_sleeps);
                     wake.wait(seen, std::memory_order_seq_cst);
                 }
+                if (CriticalPath::Recording() &&
+                    published.load(std::memory_order_acquire) == read_position) {
+                    waiting.Became(CriticalPath::Site::BackAsked);
+                }
                 back_waiting.store(false, std::memory_order_relaxed);
                 continue;
             }
@@ -2640,6 +2668,11 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         if (idle_since != 0) {
             BackIdleTrace::NoteBackIdle(idle_since, BackIdleTrace::Now());
             idle_since = 0;
+        }
+        if (((available ^ traced_position) >> TraceShift) != 0) {
+            traced_position = available;
+            CriticalPath::Received(CriticalPath::Site::BackReceived,
+                                   (available >> TraceShift) << TraceShift);
         }
         u64 last_store = read_position;
         // Before any entry runs, so a front that sees these entries consumed also sees this.
@@ -2725,7 +2758,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         notified_wait_target = wt;
                     }
                     SealFencedEntries(read_position);
-                    consumed.store(read_position, std::memory_order_seq_cst);
+                    StoreConsumed(read_position);
                     if (two_positions) {
                         RaisePlayedAfterConsumed(read_position);
                     }
@@ -2744,7 +2777,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         // No join: the front's waits read "played" with EDEN_NX2_RENDER_PLAYED=1 (FrontPosition),
         // and it takes the scheduler only once the back is quiet (above, after its join).
         SealFencedEntries(read_position);
-        consumed.store(read_position, std::memory_order_seq_cst);
+        StoreConsumed(read_position);
         if (two_positions) {
             RaisePlayedAfterConsumed(read_position);
         }
@@ -2770,6 +2803,8 @@ void GpuSplit::ReportAcquire() {
         return;
     }
     next = now + std::chrono::seconds{10};
+    // Not taken: the cycle reads it as it grows.
+    static u64 valve_put_off_seen{};
     auto& stats = g_acquire_stats;
     const auto take = [](std::atomic<u64>& counter) {
         return counter.exchange(0, std::memory_order_relaxed);
@@ -2788,8 +2823,6 @@ void GpuSplit::ReportAcquire() {
     const u64 drain_queued = take(stats.drain_queued);
     const u64 queued_unknown = take(stats.queued_unknown);
     const u64 queued_unknown_met = take(stats.queued_unknown_met);
-    const u64 queued_mirrored = take(stats.queued_mirrored);
-    const u64 queued_mirrored_met = take(stats.queued_mirrored_met);
     const u64 trigger_not_met = take(stats.trigger_not_met);
     const u64 trigger_not_met_twice = take(stats.trigger_not_met_twice);
     const u64 valve_drains = take(stats.valve_drains);
@@ -2874,9 +2907,17 @@ void GpuSplit::ReportAcquire() {
              "Front waits for the back in 10 s by site: {}; acquire methods not met without a "
              "drain: {} ({} still not met after it, which drain again to release the fences); "
              "drains for a queued release of unknown value (a reduction or a counter) to a word memory "
-             "already meets: {} of {}; for one to a mirrored word whose fence has yet to run: {} of {}",
+             "already meets: {} of {}",
              sites.empty() ? "none" : sites, trigger_not_met, trigger_not_met_twice,
-             queued_unknown_met, queued_unknown, queued_mirrored_met, queued_mirrored);
+             queued_unknown_met, queued_unknown);
+    LOG_INFO(HW_GPU,
+             "Acquire valve in 10 s (now {} ms): {} drains, {} put off past 1 ms; {} acquires met "
+             "right after one, which had waited {:.1f} ms in all, {:.1f} ms at most",
+             (AcquireValveLongSwitch().On() ? AcquireValveLong : AcquireValve).count(),
+             valve_drains, stats.valve_put_off.load(std::memory_order_relaxed) - valve_put_off_seen,
+             take(stats.valve_met), static_cast<double>(take(stats.valve_met_ns)) / 1e6,
+             static_cast<double>(take(stats.valve_met_max_ns)) / 1e6);
+    valve_put_off_seen = stats.valve_put_off.load(std::memory_order_relaxed);
     const u64 qmd_valued = take(stats.qmd_valued);
     const u64 qmd_waits = take(stats.qmd_waits);
     const u64 qmd_late = take(stats.qmd_late);
@@ -2899,7 +2940,7 @@ void GpuSplit::ReportAcquire() {
         "queued: {}; {} takeovers; table lost: {} mappings, {} GPU-written or unmapped QMD, "
         "{} QMD written after the signal, {} release into a QMD read, {} too many waiting; QMD "
         "reduction bases: {} exact from a queued note, {} exact from memory, {} lower bound, "
-        "{} unknown ({} of them the syncpoint shim or a word mirrored releases go beside)",
+        "{} unknown ({} of them the syncpoint shim)",
         qmd_valued, qmd_waits, qmd_late, qmd_unvalued, qmd_inline_reads, qmd_patched_reads,
         qmd_takeovers, qmd_losses[0], qmd_losses[1], qmd_losses[2], qmd_losses[3], qmd_losses[4],
         bases[0], bases[1], bases[2], bases[3] + bases[4], bases[4]);

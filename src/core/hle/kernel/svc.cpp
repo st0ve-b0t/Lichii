@@ -9,6 +9,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "common/critical_path.h"
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
@@ -2500,6 +2501,7 @@ static void Call64(Core::System& system, u32 imm, std::span<uint64_t, 8> args) {
     }
 }
 void Call(Core::System& system, u32 imm) {
+    Common::CriticalPath::GuestSvc(imm);
     auto& kernel = system.Kernel();
     auto& process = GetCurrentProcess(kernel);
     std::array<uint64_t, 8> args;

@@ -20,16 +20,25 @@ constexpr std::string_view Prefix = "EDEN_NX2_";
 constexpr double SceneTolerance = 0.15;
 /// Slices of the same scene are left out from here on, or beyond the usual spread if that is more.
 constexpr double DrawTolerance = 0.04;
+/// The back is up to this many frames ahead of the present that ends a frame, or not at all, so a
+/// slice may miss their draws or have them too many.
+constexpr double FramesAhead = 2.0;
+/// A slice's draws are looked at in up to four parts of at least this many frames.
+constexpr size_t PartFrames = 25;
 constexpr double StretchSeconds = 2.0;
 constexpr size_t SteadyStretches = 5;
 constexpr double SteadySpread = 0.08;
 constexpr double ReportSeconds = 60.0;
 constexpr size_t MinFrames = 10;
-constexpr size_t MinPairs = 4;
+constexpr size_t MinPairs = 6;
 /// A setting with this many hitched slices, too many for chance or costly enough to undo its gain,
 /// is not called faster.
 constexpr size_t MinHitched = 2;
 constexpr double HitchChance = 0.05;
+/// When the game closes, slices that ended less than this before the last frame don't count, nor
+/// any since the test was done, unless it went on for a while.
+constexpr double ClosingSeconds = 15.0;
+constexpr double WentOnSeconds = 60.0;
 
 [[nodiscard]] std::string_view Trim(std::string_view text) {
     const size_t begin = text.find_first_not_of(" \t\r\n");
@@ -226,20 +235,22 @@ void Schedule::Again(size_t configuration) {
     since_baseline = 2;
 }
 
+double Schedule::Length() {
+    return 0.75 + 0.5 * static_cast<double>(Random() >> 11) / 9007199254740992.0;
+}
+
 double Slice::MeanMs() const {
     return frame_ms.empty() ? 0.0
                             : std::accumulate(frame_ms.begin(), frame_ms.end(), 0.0) /
                                   static_cast<double>(frame_ms.size());
 }
 
-void CheckSlice(Slice& slice, std::span<const double> quarter_draws) {
+void CheckSlice(Slice& slice, std::span<const double> part_draws) {
     if (slice.frame_ms.size() < MinFrames) {
         slice.spoiled = Spoiled::Short;
         return;
     }
-    // The back is up to a frame or two ahead of the present that ends a frame, so a quarter's
-    // draws are some percent off as it is.
-    if (std::ranges::any_of(quarter_draws, [&](double draws) {
+    if (std::ranges::any_of(part_draws, [&](double draws) {
             return std::abs(draws - slice.draws) > SceneTolerance * slice.draws;
         })) {
         slice.spoiled = Spoiled::Scene;
@@ -266,9 +277,12 @@ void CheckScenes(std::span<Slice> slices) {
         value = std::abs(value - median);
     }
     const double usual = 5.0 * 1.4826 * Median(values);
-    const double limit =
-        std::clamp(usual, DrawTolerance * median, SceneTolerance * median);
     for (Slice& slice : slices) {
+        const double ahead =
+            FramesAhead / static_cast<double>(std::max<size_t>(slice.frame_ms.size(), 1));
+        const double limit =
+            std::clamp(usual, std::clamp(ahead, DrawTolerance, SceneTolerance) * median,
+                       SceneTolerance * median);
         if ((slice.spoiled == Spoiled::No || slice.spoiled == Spoiled::Hitch) &&
             std::abs(slice.draws - median) > limit) {
             slice.spoiled = Spoiled::Scene;
@@ -293,23 +307,34 @@ double StudentT(double p, double degrees) {
     return high;
 }
 
-Difference MeanDifference(std::span<const double> differences, double shared) {
+Difference TrimmedDifference(std::span<const double> differences, double shared) {
     Difference result{.pairs = differences.size()};
     if (differences.empty()) {
         return result;
     }
-    const double count = static_cast<double>(differences.size());
-    result.mean = std::accumulate(differences.begin(), differences.end(), 0.0) / count;
-    if (differences.size() < 2) {
+    std::vector<double> sorted{differences.begin(), differences.end()};
+    std::ranges::sort(sorted);
+    const double count = static_cast<double>(sorted.size());
+    result.plain = std::accumulate(sorted.begin(), sorted.end(), 0.0) / count;
+    const size_t cut = sorted.size() / 5;
+    const double kept = static_cast<double>(sorted.size() - 2 * cut);
+    const auto begin = sorted.begin() + static_cast<std::ptrdiff_t>(cut);
+    const auto end = sorted.end() - static_cast<std::ptrdiff_t>(cut);
+    result.mean = std::accumulate(begin, end, 0.0) / kept;
+    if (sorted.size() < 2) {
         result.half95 = std::numeric_limits<double>::infinity();
         return result;
     }
+    std::fill(sorted.begin(), begin, *begin);
+    std::fill(end, sorted.end(), *(end - 1));
+    const double middle = std::accumulate(sorted.begin(), sorted.end(), 0.0) / count;
     double squares = 0.0;
-    for (const double difference : differences) {
-        squares += (difference - result.mean) * (difference - result.mean);
+    for (const double value : sorted) {
+        squares += (value - middle) * (value - middle);
     }
-    const double error = std::sqrt(squares / (count - 1.0) / count * shared);
-    const double degrees = std::max((count - 1.0) / shared, 1.0);
+    const double error =
+        std::sqrt(squares / (count - 1.0) * count * shared) / kept;
+    const double degrees = std::max((kept - 1.0) / shared, 1.0);
     result.half95 = error * StudentT(0.05, degrees);
     result.p = error > 0.0 ? StudentP(result.mean / error, degrees)
                            : (result.mean != 0.0 ? 0.0 : 1.0);
@@ -363,15 +388,13 @@ std::vector<Result> Analyse(std::span<const Slice> slices, size_t configurations
         if (slice.configuration == 0) {
             continue;
         }
-        const Slice* before = baseline_near(index, -1);
-        const Slice* after = baseline_near(index, 1);
-        if (before == nullptr && after == nullptr) {
+        const Slice* const before = baseline_near(index, -1);
+        const Slice* const after = baseline_near(index, 1);
+        if (before == nullptr || after == nullptr) {
             continue;
         }
-        before = before != nullptr ? before : after;
-        after = after != nullptr ? after : before;
-        const double span = middle(*after) - middle(*before);
-        const double weight = span > 0.0 ? (middle(slice) - middle(*before)) / span : 0.0;
+        const double weight =
+            (middle(slice) - middle(*before)) / (middle(*after) - middle(*before));
         const auto against = [&](double value, double first, double last) {
             return value - (first + (last - first) * weight);
         };
@@ -443,8 +466,8 @@ std::vector<Result> Analyse(std::span<const Slice> slices, size_t configurations
             }
         }
         const double shared = 1.0 + covariance / variance;
-        result.frame = MeanDifference(frame, shared);
-        result.busy = MeanDifference(busy, shared);
+        result.frame = TrimmedDifference(frame, shared);
+        result.busy = TrimmedDifference(busy, shared);
     }
     return results;
 }
@@ -509,6 +532,8 @@ std::vector<std::string> Table(std::span<const Configuration> configurations,
                 verdict = "measuring, no verdict yet";
             } else if (probably && frame.mean < 0.0 && (hitches || undone)) {
                 verdict = "NOT called faster: it stuttered more than without it";
+            } else if (probably && frame.mean < 0.0 && frame.plain >= 0.0) {
+                verdict = "NOT called faster: its slow moments cost what it gains";
             } else {
                 if (probably) {
                     verdict = frame.mean < 0.0 ? (strictly ? "FASTER" : "probably faster")
@@ -537,7 +562,7 @@ std::vector<std::string> Table(std::span<const Configuration> configurations,
 Options ReadOptions() {
     Options options;
     options.delay = EnvNumber("EDEN_NX2_AB_CYCLE_DELAY", options.delay, 0.0, 3600.0);
-    options.slice = EnvNumber("EDEN_NX2_AB_CYCLE_SLICE", options.slice, 2.0, 60.0);
+    options.slice = EnvNumber("EDEN_NX2_AB_CYCLE_SLICE", options.slice, 1.5, 60.0);
     options.minutes = EnvNumber("EDEN_NX2_AB_CYCLE_MINUTES", options.minutes, 0.5, 600.0);
     options.min_draws = EnvNumber("EDEN_NX2_AB_CYCLE_MIN_DRAWS", options.min_draws, 0.0, 1e6);
     return options;
@@ -582,6 +607,7 @@ std::optional<u32> Cycle::Frame(const Sample& sample) {
         first_ns = sample.present_ns;
     }
     ++frames;
+    last_ns = sample.present_ns;
     if (state == State::Waiting) {
         if (plan.configurations.size() < 2 || Seconds(sample.present_ns) < options.delay ||
             !Steady(sample)) {
@@ -597,6 +623,7 @@ std::optional<u32> Cycle::Frame(const Sample& sample) {
             placements.assign(placements.size(), {});
             measured = reported = 0.0;
             done = false;
+            logged_slices = 0;
         }
         if (slices.empty()) {
             scene_draws = draws;
@@ -617,7 +644,7 @@ std::optional<u32> Cycle::Frame(const Sample& sample) {
         return std::nullopt;
     }
     samples.push_back(sample);
-    if (into < options.slice) {
+    if (into < slice_seconds) {
         return std::nullopt;
     }
     const bool same_scene = EndSlice();
@@ -636,6 +663,7 @@ std::optional<u32> Cycle::Frame(const Sample& sample) {
     measured += into;
     if (!done && measured >= options.minutes * 60.0) {
         done = true;
+        done_at = Seconds(sample.present_ns);
         reported = measured;
         Report("FINISHED, final RESULTS", true);
         log("You can close the game now. It keeps measuring until then");
@@ -694,16 +722,15 @@ bool Cycle::EndSlice() {
                         static_cast<double>(std::max<u64>(last.ticks - first.ticks, 1));
     slice.idle_ms = idle * slice.MeanMs();
     slice.busy_ms = slice.MeanMs() - slice.idle_ms;
-    std::array<double, 4> quarters{};
-    if (count >= MinFrames) {
-        for (size_t quarter = 0; quarter < quarters.size(); ++quarter) {
-            const size_t begin = count * quarter / quarters.size();
-            const size_t end = count * (quarter + 1) / quarters.size();
-            quarters[quarter] = static_cast<double>(samples[end].draws - samples[begin].draws) /
-                                static_cast<double>(end - begin);
-        }
+    std::array<double, 4> parts{};
+    const size_t num_parts = std::min(count / PartFrames, parts.size());
+    for (size_t part = 0; part < num_parts; ++part) {
+        const size_t begin = count * part / num_parts;
+        const size_t end = count * (part + 1) / num_parts;
+        parts[part] = static_cast<double>(samples[end].draws - samples[begin].draws) /
+                      static_cast<double>(end - begin);
     }
-    CheckSlice(slice, quarters);
+    CheckSlice(slice, std::span{parts}.first(num_parts));
     if (slice.spoiled != Spoiled::Short &&
         std::abs(slice.draws - scene_draws) > SceneTolerance * scene_draws) {
         slice.spoiled = Spoiled::Scene;
@@ -716,6 +743,7 @@ bool Cycle::EndSlice() {
 u32 Cycle::Begin(size_t configuration_, const Sample& sample) {
     configuration = configuration_;
     slice_start_ns = sample.present_ns;
+    slice_seconds = std::max(options.slice * schedule.Length(), 2.0 * options.warmup);
     measuring = false;
     samples.clear();
     return plan.configurations[configuration].on;
@@ -754,6 +782,39 @@ void Cycle::Flipped() {
     work_frames_start = frames;
 }
 
+void Cycle::Close() {
+    const double last = Seconds(last_ns);
+    const double until =
+        done && last - done_at < WentOnSeconds ? done_at : last - ClosingSeconds;
+    std::erase_if(slices, [until](const Slice& slice) { return slice.end > until; });
+    logged_slices = std::min(logged_slices, slices.size());
+    measured = 0.0;
+    for (const Slice& slice : slices) {
+        measured += slice.end - slice.start + options.warmup;
+    }
+    Report("RESULTS at the end", true);
+}
+
+void Cycle::LogSlices() {
+    std::string text;
+    size_t on_line = 0;
+    for (; logged_slices < slices.size(); ++logged_slices) {
+        const Slice& slice = slices[logged_slices];
+        text += fmt::format("{}{} {:.1f} {:.2f} {:.2f} {:.0f}{}", text.empty() ? "" : ", ",
+                            plan.configurations[slice.configuration].name, slice.start,
+                            slice.MeanMs(), slice.busy_ms, slice.draws,
+                            slice.spoiled == Spoiled::No ? "" : " left out");
+        if (++on_line == 20) {
+            log("Slices (setting, second, frame ms, GPUBack busy ms, draws): " + text);
+            text.clear();
+            on_line = 0;
+        }
+    }
+    if (!text.empty()) {
+        log("Slices (setting, second, frame ms, GPUBack busy ms, draws): " + text);
+    }
+}
+
 void Cycle::Report(std::string_view title, bool final) {
     if (slices.empty()) {
         log(fmt::format("{}: nothing measured", title));
@@ -762,7 +823,8 @@ void Cycle::Report(std::string_view title, bool final) {
     std::vector<Slice> checked = slices;
     CheckScenes(checked);
     const auto results =
-        Analyse(checked, plan.configurations.size(), 4.0 * (options.slice + options.warmup));
+        Analyse(checked, plan.configurations.size(), 6.0 * options.slice);
+    LogSlices();
     log(fmt::format("{} after {:.1f} minutes of testing:", title, measured / 60.0));
     for (const std::string& line : Table(plan.configurations, results, checked, final)) {
         log(line);

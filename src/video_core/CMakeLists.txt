@@ -110,6 +110,7 @@ add_library(video_core STATIC
     macro.h
     macro_memo.h
     macro_turing.h
+    macro_turing_direct.h
     fence_manager.h
     frame_gen_choice.h
     front_qmd.h
@@ -147,8 +148,11 @@ add_library(video_core STATIC
     nx2.h
     nx2_ab_cycle.cpp
     nx2_ab_cycle.h
+    nx2_timed_test.h
     nx2_back_idle_trace.cpp
     nx2_back_idle_trace.h
+    nx2_release_trace.cpp
+    nx2_release_trace.h
     nx2_list_macro_trace.cpp
     nx2_list_macro_trace.h
     nx2_mme_capture.cpp
@@ -156,16 +160,21 @@ add_library(video_core STATIC
     nx2_cmdpage_diag.h
     nx2_debug_control.cpp
     nx2_debug_control.h
+    nx2_refused_shaders.cpp
+    nx2_refused_shaders.h
     nx2_fast_draw.cpp
     nx2_fast_draw.h
+    nx2_front_macros.h
     nx2_list_indirect.h
     nx2_list_indirect_stats.h
+    nx2_list_reads.h
     nx2_owed_words.h
     nx2_profile.h
     nx2_render_view.cpp
     nx2_render_view.h
     nx2_stutter_trace.cpp
     nx2_stutter_trace.h
+    nx2_list_wait_trace.h
     nx2_perf.h
     nx2_async_readback.h
     read_back_sites.h

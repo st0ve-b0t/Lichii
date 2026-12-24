@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -7,7 +8,7 @@ import { chromium } from "playwright-core";
 import { publicIssue } from "../web/js/issue.js";
 import { gameTile } from "../web/js/games.js";
 import { captures } from "../web/js/report.js";
-import { buildName, buildRange, gpuName, issueName } from "../web/js/words.js";
+import { buildName, buildRange, gameOptions, gpuName, issueName } from "../web/js/words.js";
 import { startServer } from "./server.mjs";
 
 const axe = await readFile(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
@@ -58,6 +59,7 @@ describe("words", () => {
     assert.equal(buildName({ tag: "nightly-1", name: "Nightly · 22 Dec 2026 · 20:42 UTC" }), "Nightly 22 Dec");
     assert.equal(buildName({ tag: "build-731", name: "Lichii 2026.12.2" }), "2026.12.2");
     assert.equal(buildName({ tag: "build-731", name: "" }), "build-731");
+    assert.equal(buildName({ tag: "build-771", name: "", channel: "dev" }), "Test build 771");
     const nightly = (d) => ({ tag: d, name: `Nightly · ${d} Dec 2026 · 00:41 UTC` });
     assert.equal(buildRange({ count: 2, first: nightly(22), last: nightly(23) }), "Nightly 22 Dec, 23 Dec");
     assert.equal(buildRange({ count: 5, first: { tag: "build-731", name: "Lichii 2026.12.2" }, last: nightly(23) }), "2026.12.2 to nightly 23 Dec");
@@ -70,7 +72,15 @@ describe("words", () => {
     assert.equal(issueName("javascript:alert(1)"), "");
     assert.equal(gameTile("0400C3F00006E000", "").short, "MKW");
     assert.equal(gameTile("0400000000000000", "The Legend of Zelda: Ocarina of Time").short, "LZOT");
+    assert.equal(gameTile("0100DCA0064A6000", "Luigi's Mansion 3").short, "LM3");
+    assert.equal(gameTile("0400E95004038001", "Xenoblade Chronicles 2 – Nintendo Switch 2 Edition").short, "XC2");
     assert.equal(gameTile("", "").short, "?");
+  });
+
+  it("tells games with the same name apart in the filter", () => {
+    const games = [["01003BC0000A0000", "Splatoon 2"], ["", ""], ["0100F8F0000A2000", "Splatoon 2"], ["0100C2500FC20000", "Splatoon 3"]];
+    assert.deepEqual(gameOptions(games.map(([program_id, title]) => ({ program_id, title }))), [["", "All games"],
+      ["01003BC0000A0000", "Splatoon 2 (01003BC0000A0000)"], ["0100F8F0000A2000", "Splatoon 2 (0100F8F0000A2000)"], ["0100C2500FC20000", "Splatoon 3"]]);
   });
 
   it("only shows capture images from the frame folder", () => {
@@ -475,6 +485,59 @@ describe("sending to Capy", () => {
     await button(page, "Send to Capy").click();
     await page.getByRole("dialog", { name: "Brief for Capy" }).getByText("Today's limit of 2 sends is reached.").waitFor();
     assert.equal(calls.length, 3);
+    await done();
+  });
+});
+
+describe("automatic reports", () => {
+  let server;
+  let crash;
+  let launch;
+  before(async () => {
+    server = await startServer({ seed: false });
+    const send = async (change) => {
+      const body = { schema: 1, kind: "crash", day: new Date().toISOString().slice(0, 10), build: { tag: "nightly-0123456789", commit: "0123456789".repeat(4), channel: "nightly", id: "ab".repeat(20) },
+        platform: { os: "linux", os_version: "Ubuntu 24.04", arch: "x86_64" }, game: { program_id: "0400C3F00006E000", version: "1.4.0" }, state: "running",
+        hardware: { cpu: "AMD Ryzen 5 5600", memory_gib: 16, gpu: "NVIDIA GeForce RTX 3060", gpu_driver: "621.47", gpu_api: "1.4.312" },
+        failure: { code: "SIGSEGV", where: "", thread: "GPU", frames: [{ module: "lichii", offset: "0x1c4e7a2" }, { module: "libc.so", offset: "0x10" }] }, settings: { use_vsync: 2, mesh_shaders: false }, ...change };
+      const answer = await fetch(`${server.uploads}/v1/auto-reports`, { method: "POST", headers: { Authorization: `Bearer ${randomBytes(32).toString("base64url")}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(answer.status, 201, await answer.clone().text());
+      return (await answer.json()).id;
+    };
+    crash = await send({});
+    launch = await send({ kind: "launch_failed", state: "loading", failure: { code: "video_core", where: "", thread: "", frames: [] }, settings: {} });
+  });
+  after(() => server?.stop());
+
+  it("shows what they hold and asks for no ZIP, log or screenshot", async () => {
+    for (const viewport of [DESKTOP, PHONE]) {
+      const { page, done } = await open(server, `/reports/${crash}`, { viewport });
+      await page.getByRole("heading", { level: 1, name: "Crash at lichii+0x1c4e7a2" }).waitFor();
+      await page.getByText("Sent automatically").waitFor();
+      await page.getByText("AMD Ryzen 5 5600").waitFor();
+      await page.getByText("16 GiB RAM").waitFor();
+      await page.locator(".frames .hot", { hasText: "+0x1c4e7a2" }).waitFor();
+      await page.locator(".settings", { hasText: "mesh_shaders" }).waitFor();
+      assert.equal(await page.getByText("Download ZIP").count(), 0);
+      assert.equal(await page.getByText("The screenshot went with the ZIP").count(), 0);
+      await audit(page);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/automatic-${viewport.width}.png`, fullPage: true });
+      await done();
+    }
+  });
+
+  it("lists them and shows their problems without a log", async () => {
+    const { page, done } = await open(server, "/reports");
+    assert.equal(await page.locator(".report-row", { hasText: "Automatic report" }).count(), 2);
+    for (const [id, title, what] of [[crash, "Where it crashed", "Crashed"], [launch, "Why it didn't start", "Didn't start"]]) {
+      const { problem } = await api(server, `/reports/${id}`);
+      await page.goto(`${server.url}/problems/${problem.id}`);
+      await page.getByRole("heading", { name: title }).waitFor();
+      await page.locator(".happened", { hasText: what }).first().waitFor();
+      assert.equal(await page.getByRole("button", { name: "Log from the ZIP" }).count(), 0);
+      await audit(page);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/automatic-problem-${what}.png`, fullPage: true });
+    }
     await done();
   });
 });

@@ -667,7 +667,10 @@ bool UsesCooperativeHmma(const Profile& profile, const IR::Program& program);
 /// Appends the shared memory of the 16x16x16 or 8x16x16 HMMA path to a program that runs it, and
 /// returns the word where it starts.
 std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Program& program);
-std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program);
+/// The multiply-adds whose D stays a matrix for the next one's C. With within_block, only where
+/// both are in the same block.
+std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program,
+                                                           bool within_block);
 std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
     const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results);
 std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(

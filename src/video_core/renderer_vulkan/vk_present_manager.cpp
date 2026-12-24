@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <thread>
 
+#include "common/critical_path.h"
 #include "common/display_hdr.h"
 #include "common/dkb_frame_trace.h"
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -33,6 +35,8 @@
 
 namespace Vulkan {
 
+namespace CriticalPath = Common::CriticalPath;
+
 
 namespace {
 
@@ -45,6 +49,10 @@ static_assert(MAX_FRAMES_IN_FLIGHT <= LSFG_MAX_TARGETS);
 // Sleeps until the deadline, without spinning: it may pass by up to a timer tick (about 0.5 ms
 // on Windows), well within a refresh, and the next deadline counts from this one.
 void SleepUntil(std::chrono::steady_clock::time_point deadline) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+        return;
+    }
+    const CriticalPath::WaitScope waiting{CriticalPath::Site::Pacing};
     while (true) {
         const auto left = deadline - std::chrono::steady_clock::now();
         if (left <= std::chrono::steady_clock::duration::zero()) {
@@ -263,22 +271,30 @@ Frame* PresentManager::GetRenderFrame() {
     // Wait for free presentation frames
     const auto waiting = std::chrono::steady_clock::now();
     std::unique_lock lock{free_mutex};
-    free_cv.wait(lock, [this] { return !free_queue.empty(); });
+    if (free_queue.empty()) {
+        const CriticalPath::WaitScope no_frame{CriticalPath::Site::PresentFrame};
+        free_cv.wait(lock, [this] { return !free_queue.empty(); });
+    }
 
     // Take the frame from the queue
     Frame* frame = free_queue.front();
     free_queue.pop_front();
 
     // Wait for the presentation to be finished so all frame resources are free
-    if (frame->present_done.Wait() == VK_ERROR_DEVICE_LOST) {
-        device.ReportLoss();
+    {
+        const CriticalPath::WaitScope in_use{CriticalPath::Site::PresentDone};
+        if (frame->present_done.Wait() == VK_ERROR_DEVICE_LOST) {
+            device.ReportLoss();
+        }
     }
     blocked_time.fetch_add((std::chrono::steady_clock::now() - waiting).count(),
                            std::memory_order_relaxed);
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::FreeFrame, waiting);
     frame->present_done.Reset();
     frame->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     frame->present_spacing = {};
     frame->game_frame_presents = 1;
+    frame->present_number = 0;
 #ifdef EGLANTINE_STREAMLINE
     frame->frame_gen = false;
 #endif
@@ -295,6 +311,7 @@ void PresentManager::Present(Frame* frame) {
     if (use_present_thread) {
         scheduler.Record([this, frame](vk::CommandBuffer) {
             std::unique_lock lock{queue_mutex};
+            CriticalPath::Signal(CriticalPath::Channel::PresentQueue, ++frames_queued);
             present_queue.push_back(frame);
             frame_cv.notify_one();
         });
@@ -454,6 +471,8 @@ void PresentManager::WaitPresent() {
 
 void PresentManager::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
+    CriticalPath::NameThread(CriticalPath::Role::Present);
+    u64 frames_taken = 0;
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
     if (Settings::values.pin_gpu_threads.GetValue()) {
@@ -462,7 +481,10 @@ void PresentManager::PresentThread(std::stop_token token) {
     while (!token.stop_requested()) {
         std::unique_lock lock{queue_mutex};
         // Wait for presentation frames
-        frame_cv.wait(lock, token, [this] { return !present_queue.empty(); });
+        {
+            const CriticalPath::WaitScope waiting{CriticalPath::Site::PresentQueue, ++frames_taken};
+            frame_cv.wait(lock, token, [this] { return !present_queue.empty(); });
+        }
         if (!token.stop_requested()) {
             // Take the frame and notify anyone waiting
             Frame* frame = present_queue.front();
@@ -503,6 +525,7 @@ void PresentManager::PresentThread(std::stop_token token) {
 
             // Free the frame for reuse
             std::scoped_lock fl{free_mutex};
+            CriticalPath::Signal(CriticalPath::Channel::FreeFrame);
             free_queue.push_back(frame);
             free_cv.notify_one();
         }
@@ -726,7 +749,9 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     }
 
     if (host_vsync) {
+        const auto waiting = std::chrono::steady_clock::now();
         WaitForDisplay();
+        Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Acquire, waiting);
     }
     // Bounded like CopyToSwapchain: a surface that keeps going out of date (or an acquire that
     // keeps timing out) must not hold this frame for ever. The swapchain stays marked outdated,
@@ -873,7 +898,13 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     {
         const Swapchain::WaitScope waiting{swapchain, "swapchain copy submit",
                                            swapchain.GetImageIndex(), scheduler.CurrentTick()};
+        CriticalPath::WaitScope locking{CriticalPath::Site::QueueLock};
         std::scoped_lock submit_lock{scheduler.submit_mutex};
+        locking.Pause();
+        const CriticalPath::WorkScope submitting{CriticalPath::Site::QueueSubmit};
+        SCOPE_EXIT {
+            CriticalPath::Signal(CriticalPath::Channel::QueueLock);
+        };
         switch (const VkResult result =
                     device.GetGraphicsQueue().Submit(submit_info, *frame->present_done)) {
         case VK_SUCCESS:
@@ -904,7 +935,11 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
         .generation = swapchain.Generation(),
         .id = host_vsync && swapchain.WaitsForDisplay() ? ++last_present_id : 0,
     };
-    record.accepted = swapchain.Present(render_semaphore, record.id);
+    {
+        const CriticalPath::WorkScope presenting{CriticalPath::Site::QueuePresent};
+        record.accepted = swapchain.Present(render_semaphore, record.id);
+    }
+    CriticalPath::Frame(CriticalPath::Mark::Presented, frame->present_number);
 #ifdef EGLANTINE_STREAMLINE
     if (frame->frame_gen) {
         Streamline::FrameGenAfterPresent(frame->frame_gen_frame.index);
@@ -930,6 +965,7 @@ void PresentManager::WaitForDisplay() {
     constexpr std::chrono::milliseconds Timeout{100};
     const u64 target = last_present_id - 1;
     {
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::SwapchainImage};
         std::unique_lock lock{shown_mutex};
         if (!shown_cv.wait_for(lock, Timeout, [this, target] {
                 return completed_present_id.load(std::memory_order_acquire) >= target;

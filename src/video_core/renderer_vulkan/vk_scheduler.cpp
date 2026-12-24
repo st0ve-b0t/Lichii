@@ -27,12 +27,14 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/dkb_cpu_trace.h"
+#include "common/nx2_activity.h"
 #include "common/thread.h"
 #include "common/thread_cpu_clock.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/gpu_pass_table.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_release_trace.h"
 #include "video_core/renderer_vulkan/color_compression.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
@@ -46,6 +48,8 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
+
+namespace CriticalPath = Common::CriticalPath;
 
 static_assert(VideoCommon::GpuPassTable::NoFormat == VideoCore::Surface::PixelFormat::Invalid);
 
@@ -248,8 +252,8 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
       command_pool{std::make_unique<CommandPool>(*master_semaphore, device)},
       upload_batch{std::make_unique<UploadBatch>()} {
 
-    // The submission timestamps also feed the performance overlay's GPU %, so they exist
-    // without EDEN_DKB_FRAME_TRACE; nothing is written to them until a sample is asked for.
+    // The submission timestamps also feed the performance overlay's GPU % and bug reports, so they
+    // exist without EDEN_DKB_FRAME_TRACE.
     const auto physical = device.GetPhysical();
     trace_timestamp_bits =
         physical.GetQueueFamilyProperties()[device.GetGraphicsFamily()].timestampValidBits;
@@ -432,6 +436,7 @@ bool Scheduler::WaitSubmitted(u64 tick) {
     }
     auto& split = VideoCommon::GpuSplit::Get();
     split.RequestIdleHook();
+    const CriticalPath::WaitScope waiting{CriticalPath::Site::TickRecorded, tick};
     // No time limit: the back can spend seconds on one entry (a large shader's translation),
     // and a fence reported as submitted before it is would release its downloads too early.
     const auto start = std::chrono::steady_clock::now();
@@ -488,6 +493,7 @@ void Scheduler::WaitWorker() {
     JoinRecorders();
     DispatchWork();
 
+    const CriticalPath::WaitScope waiting{CriticalPath::Site::WorkerDrain};
     // Ensure the queue is drained.
     {
         std::unique_lock ql{queue_mutex};
@@ -511,19 +517,24 @@ Scheduler::FrameMark Scheduler::NextFrameMark() {
     if (Common::DkbFrameTrace::Enabled() || VideoCommon::GpuPassTable::Enabled()) {
         return FrameMark::Both;
     }
-    u32 marks = gpu_busy_marks.load(std::memory_order_relaxed);
-    if (marks == 0 ||
-        !gpu_busy_marks.compare_exchange_strong(marks, marks - 1, std::memory_order_relaxed)) {
+    if (gpu_busy_started) {
+        gpu_busy_started = false;
+        return FrameMark::End;
+    }
+    if (!trace_query_pool || !gpu_busy_rate.Ready(std::chrono::steady_clock::now())) {
         return FrameMark::None;
     }
-    return marks == 2 ? FrameMark::Start : FrameMark::End;
+    gpu_busy_started = true;
+    return FrameMark::Start;
 }
 
 void Scheduler::MarkFrameEnd(u64 frame, FrameMark mark) {
     JoinRecorders();
-    Record([this, frame, mark](vk::CommandBuffer) {
+    // The worker submits late frames back to back, so its own clock can't tell how long one took.
+    Record([this, frame, mark, now_ns = Common::Nx2Activity::NowNs()](vk::CommandBuffer) {
         trace_frame_end = frame;
         trace_frame_mark = mark;
+        trace_frame_end_ns = now_ns;
     });
 }
 
@@ -599,6 +610,7 @@ void Scheduler::DispatchWork() {
         bool wake;
         {
             std::scoped_lock ql{queue_mutex};
+            CriticalPath::Signal(CriticalPath::Channel::Chunk, ++chunks_sent);
             work_queue.push(std::move(chunk));
             wake = worker_waiting;
         }
@@ -901,6 +913,8 @@ bool Scheduler::UpdateDescriptorBufferChunk(u32 descriptor_chunk) {
 
 void Scheduler::WorkerThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("VulkanWorker");
+    CriticalPath::NameThread(CriticalPath::Role::Worker);
+    u64 chunks_taken = 0;
     const Common::DkbCpuTrace::Registration trace_thread{Common::DkbCpuTrace::Role::VulkanWorker};
     const VideoCommon::StutterTrace::ThreadScope stutter_thread{
         VideoCommon::StutterTrace::Thread::Worker};
@@ -932,6 +946,8 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // Wait for work.
             {
                 const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::WorkerIdle};
+                const CriticalPath::WaitScope waiting{CriticalPath::Site::WorkerQueue,
+                                                      ++chunks_taken};
                 work_cv.wait(lk, stop_token, [&] {
                     worker_waiting = !TryPopQueue(work);
                     return !worker_waiting;
@@ -1529,7 +1545,10 @@ void Scheduler::TraceGpuSubmission() {
         }
         busy_ticks += busy_end - busy_start;
         const double busy_ms = static_cast<double>(busy_ticks) * trace_timestamp_period / 1e6;
-        if (trace_gpu_publish && trace_gpu_skipped == 0) {
+        // Timestamps that are all equal measured nothing.
+        if (trace_gpu_publish && trace_gpu_skipped == 0 && busy_ticks != 0) {
+            Common::Nx2Activity::NoteGpuSample({trace_sample_begin_ns, trace_sample_end_ns,
+                                                static_cast<s64>(busy_ms * 1e6)});
             std::scoped_lock lock{gpu_busy_mutex};
             gpu_busy = GpuBusySample{busy_ms, std::chrono::steady_clock::now()};
         }
@@ -1635,6 +1654,7 @@ void Scheduler::StartSubmitThread() {
         },
         [] {
             Common::SetCurrentThreadName("VulkanSubmit");
+            CriticalPath::NameThread(CriticalPath::Role::Submit);
             Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
             Common::SetCurrentThreadToPerformanceCores();
             if (Settings::values.pin_gpu_threads.GetValue()) {
@@ -1674,7 +1694,9 @@ void Scheduler::SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_c
                               VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 tick) {
     const bool profile = VideoCommon::Nx2Profile::Enabled();
     const u64 lock_start = profile ? VideoCommon::Nx2Profile::Now() : 0;
+    CriticalPath::WaitScope waiting{CriticalPath::Site::QueueLock};
     std::scoped_lock lock{submit_mutex};
+    waiting.Pause();
     u64 call_start{};
     u64 cpu_start{};
     u64 sleeps_start{};
@@ -1685,8 +1707,13 @@ void Scheduler::SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_c
         cpu_start = Common::CurrentThreadCpuTimeNs().value_or(0);
         call_start = VideoCommon::Nx2Profile::Now();
     }
-    const VkResult result = master_semaphore->SubmitQueue(cmdbuf, upload_cmdbuf, signal_semaphore,
-                                                          wait_semaphore, tick);
+    const VkResult result = [&] {
+        const CriticalPath::WorkScope submitting{CriticalPath::Site::QueueSubmit, tick};
+        return master_semaphore->SubmitQueue(cmdbuf, upload_cmdbuf, signal_semaphore,
+                                             wait_semaphore, tick);
+    }();
+    CriticalPath::Signal(CriticalPath::Channel::QueueLock);
+    VideoCommon::ReleaseTrace::NoteSubmitted(tick);
     if (profile) {
         const u64 call_end = VideoCommon::Nx2Profile::Now();
         const u64 cpu_end = Common::CurrentThreadCpuTimeNs().value_or(0);
@@ -1720,6 +1747,8 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     EndPendingOperations();
     InvalidateState();
 
+    // Before the tick moves: who polls for it sees it at once.
+    CriticalPath::Signal(CriticalPath::Channel::TickRecorded, master_semaphore->CurrentTick());
     const u64 signal_value = master_semaphore->NextTick();
     VideoCommon::BackIdleTrace::NoteGpuWork(signal_value);
     Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
@@ -1783,14 +1812,17 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             if (trace_gpu_sampling) {
                 trace_gpu_pending = true;
                 trace_gpu_sampling = false;
+                trace_sample_end_ns = trace_frame_end_ns;
                 // A start mark while sampling means the end mark was lost: the sample spans
                 // more than one frame.
                 trace_gpu_publish = trace_frame_mark != FrameMark::Start;
             }
             if (trace_query_pool && !trace_gpu_failed && !trace_gpu_pending &&
                 trace_frame_mark != FrameMark::End &&
-                trace_gpu_rate.Ready(std::chrono::steady_clock::now())) {
+                (trace_frame_mark == FrameMark::Start ||
+                 trace_gpu_rate.Ready(std::chrono::steady_clock::now()))) {
                 trace_sample_frame = trace_frame_end + 1;
+                trace_sample_begin_ns = trace_frame_end_ns;
                 trace_gpu_sampling = true;
             }
             trace_frame_end = 0;

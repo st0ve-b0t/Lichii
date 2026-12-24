@@ -35,6 +35,7 @@
 #include "core/debugger/nx2_zip.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2_debug_control.h"
@@ -69,12 +70,14 @@ textures and shaders: keep it private to the maintainers.
 - bundle.json: start here. Build, game, GPU, what the frame capture holds, frame times, and the
   parts left out to stay under the size limit ("dropped").
 - system.json, settings.txt, mods.json: the machine, every setting (with this game's overrides),
-  and the game's update, DLC and mods.
+  and the game's update, DLC and mods. mod_files.json: the names and sizes of the enabled mods'
+  files.
 - threads-host.txt: every thread of Lichii with its call stack, looked at three times half a second
   apart. Frames are module+offset: resolve them with llvm-symbolizer and this build's symbols.
 - threads-guest.txt: every thread of the game with what it waits for and its call stack.
 - activity.json: the last frame, the GPU queue, what is waiting on the driver now and for how long,
   pipeline builds, audio streams and video decoders. memory.json: RAM and GPU memory in use.
+- refused_shaders.json: the shaders Lichii could not translate since the game started, and why.
 - events.txt: what happened in the session: boots, pauses, changed settings, sleep.
 - frame_history.json: frames per second and the longest frame of each second, up to five minutes.
 - crashes/: the crash lines and the end of the log of earlier sessions that crashed.
@@ -85,7 +88,8 @@ textures and shaders: keep it private to the maintainers.
   from the full-precision data.
 - frame/shaders/: shaders.jsonl lists each pipeline the frame used, with its key, SPIR-V and
   native programs (named as EDEN_NX2_SHADER_DUMP names them).
-- frame_times.json: guest present intervals over the last seconds.
+- frame_times.json: guest present intervals over the last seconds, how long each frame waited for
+  the display, and how busy the graphics card was.
 - logs/: eden_log.txt and eden_log.txt.old. A trimmed one keeps the first warnings and errors of
   each kind from the part that was cut.
 
@@ -160,8 +164,9 @@ std::vector<u8> Bytes(std::string_view text) {
     return {text.begin(), text.end()};
 }
 
-/// The game's name and version, and its update, DLC and mods. Reads the game's files.
-json GameReport(System& system, u64 program_id) {
+/// The game's name and version, its update, DLC and mods, and the mods' files, which can take long
+/// to list. Reads the game's files.
+json GameReport(System& system, u64 program_id, const TimedPart<json>::Early& early) {
     const FileSys::PatchManager patches{program_id, system.GetFileSystemController(),
                                         system.GetContentProvider()};
     std::string title;
@@ -174,15 +179,22 @@ json GameReport(System& system, u64 program_id) {
     FileSys::VirtualFile update_raw;
     void(system.GetAppLoader().ReadUpdateRaw(update_raw));
     json mods = json::array();
-    for (const FileSys::Patch& patch : patches.GetPatches(update_raw)) {
-        mods.push_back({{"name", patch.name},
+    const auto installed = patches.GetPatches(update_raw);
+    for (const FileSys::Patch& patch : installed) {
+        mods.push_back({{"name", Redact(patch.name)},
                         {"version", patch.version},
                         {"type", PatchTypeName(patch.type)},
                         {"enabled", patch.enabled}});
     }
-    return {{"title", title},
-            {"version", system.GetAppLoader().ReadBootVersion(system)},
-            {"mods", std::move(mods)}};
+    json report = {{"title", title},
+                   {"version", system.GetAppLoader().ReadBootVersion(system)},
+                   {"mods", std::move(mods)},
+                   {"mod_files", nullptr}};
+    early(report);
+    const auto& files = system.GetFileSystemController();
+    report["mod_files"] = ModFilesReport(installed, files.GetModificationLoadRoot(program_id),
+                                         files.GetSDMCModificationLoadRoot(program_id));
+    return report;
 }
 
 std::string ReadText(const std::filesystem::path& path) {
@@ -338,6 +350,9 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     const s64 now_ns = Common::Nx2Activity::NowNs();
     const s64 last_present_ns = Common::Nx2Activity::LastGuestPresentNs();
     activity = ActivityReport(now_ns);
+    if (powered) {
+        refused_shaders = RefusedShadersReport();
+    }
     events = EventsReport(now_ns);
     frame_history = FrameHistory(
         Common::Nx2Activity::GuestPresentsSince(now_ns - FRAME_HISTORY_SECONDS * 1'000'000'000), now_ns);
@@ -353,10 +368,14 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     settings = SettingsReport();
     const u64 presents = g_nx2_present_count.load(std::memory_order_relaxed);
     const u64 capacity = g_nx2_present_times_ns.size();
+    const s64 begin_ns = now_ns - static_cast<s64>(FRAME_TIME_SECONDS) * 1'000'000'000;
+    std::vector<s64> presents_ns;
     frame_times = ReadFrameTimes(presents > capacity ? presents - capacity : 0, presents,
-                                 static_cast<u64>(now_ns) - FRAME_TIME_SECONDS * 1'000'000'000ULL,
-                                 static_cast<u64>(now_ns), 60.0, capacity);
+                                 static_cast<u64>(begin_ns), static_cast<u64>(now_ns), 60.0,
+                                 capacity, &presents_ns);
     frame_times["seconds"] = FRAME_TIME_SECONDS;
+    frame_times["gpu_load"] = GpuLoadReport(begin_ns, now_ns);
+    frame_times["display_wait"] = DisplayWaitReport(presents_ns);
 
     TimedPart<std::string> host_part{10s, [](const TimedPart<std::string>::Early& early) {
         return Nx2Sampler::StackSnapshot(3, 500, early);
@@ -391,6 +410,7 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
                         {"ram_mib", Common::GetMemInfo().TotalPhysicalMemory / MiB}};
     system_report = {{"system", report["system"]}, {"docked", Settings::IsDockedMode()}};
     mods = json::array();
+    mod_files = json::array();
     if (!powered) {
         report["game"] = nullptr;
         report["gpu"] = nullptr;
@@ -411,8 +431,8 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     }};
     const u64 program_id = system.GetApplicationProcessProgramID();
     TimedPart<json> game_part{
-        10s, [use, program_id, &game_system = system](const TimedPart<json>::Early&) {
-            return GameReport(game_system, program_id);
+        10s, [use, program_id, &game_system = system](const TimedPart<json>::Early& early) {
+            return GameReport(game_system, program_id, early);
         }};
 
     const bool vulkan =
@@ -460,12 +480,13 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     system_report["features"] = std::move(features);
     system_report["extensions"] = device.extensions;
 
-    json game = {{"title", ""}, {"version", ""}, {"mods", json::array()}};
+    json game = {{"title", ""}, {"version", ""}, {"mods", json::array()}, {"mod_files", nullptr}};
     take("host threads", host_part, host_threads);
     take("guest threads", guest_part, guest_threads);
     take("GPU memory", gpu_memory_part, memory["gpu"]);
     take("game, update, DLC and mods", game_part, game);
     mods = std::move(game["mods"]);
+    mod_files = std::move(game["mod_files"]);
     report["game"] = {{"title", game["title"]},
                       {"program_id", fmt::format("{:016X}", program_id)},
                       {"version", game["version"]},
@@ -554,11 +575,23 @@ BugBundle::Result BugBundle::Write(std::string_view description, std::optional<u
 
     add("system.json", Bytes(system_report.dump(2)), true);
     add("settings.txt", Bytes(settings), true);
-    add("mods.json", Bytes(mods.dump(2)), true);
+    // A file name on Linux can be any bytes.
+    constexpr auto replace_invalid = json::error_handler_t::replace;
+    add("mods.json", Bytes(mods.dump(2, ' ', false, replace_invalid)), true);
+    const auto mod_files_text = Bytes(mod_files.dump(1, ' ', false, replace_invalid));
+    if (!add("mod_files.json", mod_files_text, true)) {
+        drop("mod file list", 1, mod_files_text.size());
+    }
     add("frame_times.json", Bytes(frame_times.dump(2)), true);
     add("frame_history.json", Bytes(frame_history.dump()), true);
     add("activity.json", Bytes(activity.dump(2)), true);
     add("memory.json", Bytes(memory.dump(2)), true);
+    if (!refused_shaders.is_null()) {
+        const auto refused_text = Bytes(refused_shaders.dump(1, ' ', false, replace_invalid));
+        if (!add("refused_shaders.json", refused_text, true)) {
+            drop("refused shader list", 1, refused_text.size());
+        }
+    }
     add("events.txt", Bytes(events), true);
     for (const auto& [name, text] : {std::pair{"threads-host.txt", &host_threads},
                                      std::pair{"threads-guest.txt", &guest_threads}}) {
@@ -688,11 +721,13 @@ BugBundle::Result BugBundle::Write(std::string_view description, std::optional<u
     // Only that there is one: a dump holds raw memory with user names in it.
     report["crash_dump_on_pc"] = dump_time == 0 ? json{} : json(UtcStamp(dump_time));
     report["frame"] = std::move(frame);
+    const json& load = frame_times["gpu_load"];
     report["frame_times"] = {{"seconds", FRAME_TIME_SECONDS},
                              {"frames", frame_times.value("frames", 0)},
                              {"fps", frame_times.value("fps", 0.0)},
                              {"p99_ms", frame_times.value("p99_ms", 0.0)},
-                             {"stutters", frame_times.value("stutters", 0)}};
+                             {"stutters", frame_times.value("stutters", 0)},
+                             {"gpu_load_percent", load.is_object() ? load["percent"] : load}};
     report["size_limit"] = limit;
     report["incomplete"] = incomplete;
     report["dropped"] = std::move(dropped);

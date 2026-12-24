@@ -47,6 +47,8 @@ type insight struct {
 	problems []*problemRow
 	// game counts all reports per program and build, to tell what is new in a build.
 	game map[[2]string]int
+	// titles has a title for each program. An automatic report about an unlisted game has none, so it comes from others.
+	titles map[string]string
 }
 
 func (s *server) insight(ctx context.Context, zone *time.Location) (*insight, error) {
@@ -55,7 +57,7 @@ func (s *server) insight(ctx context.Context, zone *time.Location) (*insight, er
 		return nil, err
 	}
 	defer tx.Rollback()
-	in := &insight{now: s.now().In(zone), game: map[[2]string]int{}}
+	in := &insight{now: s.now().In(zone), game: map[[2]string]int{}, titles: map[string]string{}}
 	if in.builds, err = loadBuilds(ctx, tx); err != nil {
 		return nil, err
 	}
@@ -89,8 +91,12 @@ func (s *server) insight(ctx context.Context, zone *time.Location) (*insight, er
 			&f.driver, &f.os, &f.system, &f.stored, &f.screenshot); err != nil {
 			return nil, err
 		}
+		f.title = cmp.Or(listedTitle(f.program), f.title)
 		in.facts = append(in.facts, f)
 		in.game[[2]string{f.program, f.tag}]++
+		if f.title != "" {
+			in.titles[f.program] = f.title
+		}
 		if p := byID[f.problem]; p != nil {
 			p.facts = append(p.facts, f)
 		}
@@ -176,6 +182,8 @@ func happened(kind string) string {
 		return "froze"
 	case "loading":
 		return "stuck_at_loading"
+	case kindLaunchFailed:
+		return "failed_to_start"
 	}
 	return "player_report"
 }
@@ -245,7 +253,7 @@ func (in *insight) gameTitle(facts []fact, program string) string {
 		return f.title
 	})
 	if len(titles) == 0 {
-		return ""
+		return in.titles[program]
 	}
 	return titles[0].Name
 }

@@ -23,6 +23,7 @@
 
 #include "common/alignment.h"
 #include "common/common_types.h"
+#include "common/critical_path.h"
 #include "common/dkb_frame_trace.h"
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
@@ -121,13 +122,10 @@ public:
 
     enum class FrameMark : u8 { None, Start, End, Both };
     /// GPU thread, once per present: the frame-end mark this present gets. EDEN_DKB_FRAME_TRACE
-    /// marks every present; otherwise only the two presents after RequestGpuBusySample.
+    /// marks every present; otherwise two presents in a row once a second, which times the frame
+    /// between them on the host GPU.
     [[nodiscard]] FrameMark NextFrameMark();
     void MarkFrameEnd(u64 frame, FrameMark mark);
-    /// Any thread: asks for one host GPU timestamp sample of the frame after the next present.
-    void RequestGpuBusySample() {
-        gpu_busy_marks.store(2, std::memory_order_relaxed);
-    }
     /// Host GPU busy time of the last sampled frame, nullopt when none was taken in 3 s.
     [[nodiscard]] std::optional<double> GpuBusyMs() const;
     void TraceGraphicsPipeline(const std::array<u64, 6>& hashes);
@@ -470,6 +468,11 @@ public:
     /// Whether the recording thread submitted `tick` within 20 ms.
     [[nodiscard]] bool WaitForSubmission(u64 tick) const {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{20};
+        if (tick < master_semaphore->CurrentTick()) {
+            return true;
+        }
+        const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::TickRecorded,
+                                                      tick};
         while (tick >= master_semaphore->CurrentTick()) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 return false;
@@ -540,6 +543,7 @@ public:
             auto now = std::chrono::steady_clock::now();
             if (const auto paced = frame_pacer.Next(now, target_fps, game_frame_presents)) {
                 const auto target_time = *paced;
+                const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::Pacing};
                 constexpr auto spin_tail = std::chrono::milliseconds(1);
                 auto sleep_time = target_time - now;
                 if (trace) {
@@ -954,7 +958,12 @@ private:
     /// The pending sample covers exactly one frame, so its busy time can be shown.
     bool trace_gpu_publish{};
 
-    std::atomic<u32> gpu_busy_marks{};
+    s64 trace_frame_end_ns{};
+    s64 trace_sample_begin_ns{};
+    s64 trace_sample_end_ns{};
+
+    Common::DkbFrameTrace::RateLimit gpu_busy_rate;
+    bool gpu_busy_started{};
     struct GpuBusySample {
         double ms;
         std::chrono::steady_clock::time_point taken;
@@ -972,6 +981,7 @@ private:
     DeferredClear deferred_clear;
 
     std::unique_ptr<CommandChunk> chunk;
+    u64 chunks_sent{}; ///< Under queue_mutex
     std::function<void()> on_submit;
 
     State state;

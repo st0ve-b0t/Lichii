@@ -6,6 +6,7 @@
 add_executable(tests
     common/addon_config.cpp
     common/atomic_ref.cpp
+    common/critical_path.cpp
     common/thread_worker.cpp
     lichii/vibration_strengths.cpp
     lichii/vulkan_device_selection.cpp
@@ -39,6 +40,7 @@ add_executable(tests
     video_core/nx2_stutter_trace.cpp
     video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
+    video_core/release_trace.cpp
     video_core/read_back_sites.cpp
     video_core/list_macro_trace.cpp
     video_core/host_mip_limits.cpp
@@ -71,6 +73,7 @@ add_executable(tests
     core/nx2_debug_server.cpp
     core/nx2_zip.cpp
     core/nx2_bug_bundle_order.cpp
+    core/nx2_freeze_watch.cpp
     core/nx2_report_parts.cpp
     core/nx2_report_text.cpp
     core/nx2_frames_ahead.cpp
@@ -79,6 +82,7 @@ add_executable(tests
     core/nx2_syncpoint_allocator.cpp
     core/nvdrv_syncpoint_complete.cpp
     core/nvmap_device_share.cpp
+    core/nx2_closed_session_mappings.cpp
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/ldn_lan_protocol.cpp
@@ -248,6 +252,8 @@ add_executable(tests
     video_core/split_fence_wait.cpp
     video_core/nx2_written_pages.cpp
     video_core/command_snapshot_suspensions.cpp
+    video_core/nx2_list_reads.cpp
+    video_core/nx2_list_slot_reads.cpp
     video_core/render_follower_sessions.cpp
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
@@ -338,6 +344,8 @@ add_executable(tests
     common/fixed_string_buffer.cpp
     common/fs_iterate.cpp
     common/fs_utf8_path.cpp
+    common/crash_record.cpp
+    frontend_common/automatic_report.cpp
     frontend_common/bug_report_upload.cpp
     frontend_common/install_keys.cpp
     frontend_common/play_time.cpp
@@ -411,6 +419,7 @@ add_executable(tests
     video_core/vp9_range_encoder.cpp
     video_core/nx2_gpu_mapping.cpp
     video_core/vertex_repack.cpp
+    video_core/vk_texel_buffer_format.cpp
     video_core/vk_texel_buffer_range.cpp
     video_core/ampere_lowering.cpp
     video_core/ampere_register_pressure.cpp
@@ -426,9 +435,11 @@ add_executable(tests
     video_core/ampere_uniform_immediate_shift.cpp
     video_core/ampere_bindless_surfaces.cpp
     video_core/native_macro_fifo.cpp
+    video_core/turing_macro_direct.cpp
     video_core/turing_macro_effects.cpp
     video_core/turing_macro_ram.cpp
     video_core/ab_cycle.cpp
+    video_core/nx2_timed_test.cpp
     video_core/back_draw_costs.cpp
     video_core/late_read_counts.cpp
     video_core/pending_reports.cpp
@@ -741,6 +752,7 @@ add_test(NAME shader_jobs_tests COMMAND shader_jobs_tests)
 # -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread, then build and run
 # shader_translation_tests.
 add_executable(shader_translation_tests
+    video_core/ampere_outlaws_forms.cpp
     video_core/constant_buffer_binding_bound.cpp
     video_core/maxwell_half_rounding.cpp
     video_core/sparse_gather_operands.cpp
@@ -749,6 +761,7 @@ add_executable(shader_translation_tests
     video_core/stage_translation.cpp
     video_core/tcs_invocation_id.cpp
     video_core/undeclared_resource_access.cpp
+    ../video_core/nx2_refused_shaders.cpp
     ../video_core/shader_jobs.cpp
     video_core/texture_handle_program_depth.cpp
     video_core/storage_atomic_exchange64.cpp
@@ -813,6 +826,12 @@ if (NOT ANDROID)
 endif()
 
 target_sources(shader_translation_tests PRIVATE video_core/isberd_register_index.cpp)
+
+# Crashes on purpose for common/crash_record.cpp.
+add_executable(crash_helper common/crash_helper.cpp)
+target_link_libraries(crash_helper PRIVATE common ${PLATFORM_LIBRARIES})
+target_compile_definitions(tests PRIVATE CRASH_HELPER="$<TARGET_FILE:crash_helper>")
+add_dependencies(tests crash_helper)
 
 # needed for vma
 if (NOT MSVC)

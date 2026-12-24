@@ -22,6 +22,7 @@
 #include "common/scratch_buffer.h"
 #include "video_core/engines/engine_interface.h"
 #include "video_core/engines/puller.h"
+#include "video_core/nx2_list_reads.h"
 
 namespace Core {
 class System;
@@ -400,6 +401,8 @@ public:
     bool resumed_list_read{};
     /// When the channel suspended on pending_list_tick (EDEN_NX2_LIST_MACRO_TRACE), else 0.
     u64 list_trace_wait_start{};
+    /// Times the GPU-written entry the front reads itself, while its counters are on.
+    Nx2ListIndirect::ListReadTimer list_read_timer;
 
     // Not bitfields: the fence thread sets synced, and a bitfield write would rewrite the byte it
     // shares with dma_increment_once and signal_sync (#479).

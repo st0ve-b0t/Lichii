@@ -21,8 +21,12 @@
 
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
+#include "common/critical_path.h"
+#include "common/critical_path_position.h"
 #include "common/spin_recursive_mutex.h"
+#include "video_core/live_switch.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_list_wait_trace.h"
 #include "video_core/nx2_render_follower.h"
 #include "video_core/late_read_counts.h"
 #include "video_core/page_filter.h"
@@ -70,7 +74,7 @@ enum class DrainSite : u32 {
 /// Why the front can't tell what an equal or mask acquire's word holds once the back ran what was
 /// sent (GpuSplit::SettledWordAt), counted with the acquires.
 enum class AcquireUnsettled : u32 {
-    Elsewhere, ///< Acquires read it from the syncpoint shim or the mirror shadow
+    Elsewhere, ///< Acquires read it from the syncpoint shim
     Unknown,   ///< The last release noted there has an unknown value or a lower bound
     Writes,    ///< The back has yet to run another write sent there, or one after the note
     Unnoted,   ///< A release the front did not note may land yet
@@ -95,7 +99,7 @@ enum class QmdBase : u32 {
     ExactMemory, ///< Memory: every write sent there landed
     LowerBound,  ///< At least that: a write sent there may still land over memory
     Unknown,
-    Diverted, ///< Unknown: the syncpoint shim, or a word mirrored releases go beside
+    Diverted, ///< Unknown: the syncpoint shim
     Count,
 };
 
@@ -124,12 +128,15 @@ struct AcquireStats {
     std::atomic<u64> drain_queued{};    ///< ...a queued release to it is unknown or doesn't meet it
     std::atomic<u64> queued_unknown{};  ///< Of drain_queued: its value is unknown (a reduction)
     std::atomic<u64> queued_unknown_met{}; ///< ...and the word in memory already meets the acquire
-    /// Of drain_queued: a release to a mirrored word whose fence has yet to run
-    std::atomic<u64> queued_mirrored{};
-    std::atomic<u64> queued_mirrored_met{}; ///< ...and the word already meets the acquire
     std::atomic<u64> trigger_not_met{};    ///< Acquire methods not met without a drain (NotMet)
     std::atomic<u64> trigger_not_met_twice{}; ///< ...still not met after it: fences drain again
     std::atomic<u64> valve_drains{}; ///< Of drained: polls of an unmet acquire, once per 1 ms
+    /// Drains EDEN_NX2_ACQUIRE_VALVE_LONG put off past 1 ms. Counted in every run.
+    std::atomic<u64> valve_put_off{};
+    /// Acquires found met right after a valve drain and its fences: at most those only it can end
+    std::atomic<u64> valve_met{};
+    std::atomic<u64> valve_met_ns{};     ///< How long those had waited in all
+    std::atomic<u64> valve_met_max_ns{}; ///< ...and the longest
     std::atomic<u64> polls{};     ///< Polls that keep waiting without a drain
     std::atomic<u64> acquire_polls{}; ///< Polls of suspended channels waiting on an acquire
     std::atomic<u64> list_polls{};    ///< ...and on a command list copy the GPU writes
@@ -173,6 +180,15 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(OrderedWrite::Count)> ordered{};
 };
 inline AcquireStats g_acquire_stats;
+/// EDEN_NX2_ACQUIRE_VALVE_LONG=1: a waiting acquire drains once per 4 ms, not once per 1 ms. It
+/// never passes one earlier. One that only a drain can end still ends, up to 3 ms later.
+inline LiveSwitch& AcquireValveLongSwitch() {
+    static LiveSwitch valve_long{"EDEN_NX2_ACQUIRE_VALVE_LONG"};
+    return valve_long;
+}
+inline constexpr std::chrono::milliseconds AcquireValve{1};
+inline constexpr std::chrono::milliseconds AcquireValveLong{4};
+
 /// Whether g_acquire_stats counts, as of the split's last start.
 inline bool g_acquire_counting{};
 /// EDEN_NX2_ACQUIRE_FENCED=1: an equal or mask acquire met by the last release sent to its word
@@ -994,6 +1010,10 @@ public:
             instance.NoteOwner(false, where, site);
         }
     }
+    /// The uses RenderOwned and JoinRender counted on the back since the split started.
+    [[nodiscard]] u64 RenderObjectUsesOnBack() const noexcept {
+        return owner_on_e.load(std::memory_order_relaxed);
+    }
     /// Entry points of the back's objects (the buffer cache, the pipeline lookup): a use on
     /// GPURender outside a lent call is counted (owner on R, must be 0).
     static void BackOwned(const char* where,
@@ -1026,6 +1046,7 @@ public:
     }
     /// Any thread: has the scheduler owner call its flush hook soon, or at once if it sleeps.
     void RequestIdleHook() {
+        TraceAsk();
         if (render_flush_active.load(std::memory_order_acquire)) {
             render_flush_requested.store(true, std::memory_order_seq_cst);
             if (render_sleeping.load(std::memory_order_seq_cst)) {
@@ -1043,6 +1064,7 @@ public:
     /// Front: ends the back's idle spin so it runs its idle hook and marks back_quiet at once,
     /// while also signaling GPURender's flush hook when active.
     void RequestBackQuiet() {
+        TraceAsk();
         if (render_flush_active.load(std::memory_order_acquire)) {
             render_flush_requested.store(true, std::memory_order_seq_cst);
             if (render_sleeping.load(std::memory_order_seq_cst)) {
@@ -1398,12 +1420,18 @@ public:
     }
 
     /// Compute or copy work was just sent: what can write GPU-written command lists.
-    void NoteWriter() {
+    /// `why` and `code` only name it for the list waits' trace.
+    void NoteWriter(ListWriter why = ListWriter::Method, u64 code = 0) {
         last_writer_position = write_position;
+        if (list_trace) [[unlikely]] {
+            last_writer = {why, code};
+        }
     }
     /// Placed compute SSBO or copy destination range: avoids stalling unrelated command lists.
-    void NotePlacedWriter(DAddr device_begin, u64 size);
-    void NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
+    void NotePlacedWriter(DAddr device_begin, u64 size, ListWriter why = ListWriter::Placed,
+                          u64 code = 0);
+    void NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
+                          ListWriter why = ListWriter::Placed, u64 code = 0);
     /// Waits until the back executed the compute and copy work sent so far (not what came after).
     /// Returns whether any of it was still queued.
     bool WaitForWriters();
@@ -1411,6 +1439,12 @@ public:
     bool WaitForListCopyWriters(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// Waits for synced unplaced writers plus any synced placed writer overlapping [address, address + size).
     bool WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
+    /// The list WaitForSyncedListWrites was last asked about is on pages the GPU wrote.
+    void NoteListWritten() {
+        if (list_trace) [[unlikely]] {
+            list_trace->NoteWritten();
+        }
+    }
     /// A host-level wait was just sent (a syncpoint acquire, a host WFI, a GP entry with its sync
     /// bit; semaphore acquires drain, or note it when a release still queued meets them): the
     /// guest's GPU work before it is complete before the commands after it are fetched.
@@ -1419,6 +1453,9 @@ public:
     void NoteSync(u64 queued_release = 0) {
         last_sync_position = write_position;
         synced_writer_position = last_writer_position;
+        if (list_trace) [[unlikely]] {
+            synced_writer = last_writer;
+        }
         queued_sync_release = queued_release;
     }
     /// Waits until the back executed the work sent before the last NoteSync. Returns whether any
@@ -1457,11 +1494,6 @@ public:
     /// The last write sent to the semaphore word at `device_address`, if it may not be in memory
     /// yet.
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
-        u64 device_address) const;
-    /// Records a mirrored semaphore release into `device_address` (used to settle diverted words
-    /// without draining when Nx2MirrorShadow holds mirrored values).
-    void NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known, Landing landing);
-    [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedMirrorSemaphoreWriteAt(
         u64 device_address) const;
     /// Records a queued syncpoint increment for `id` (syncpoint shim reads settle without draining
     /// while no increment for that id is in flight).
@@ -1628,7 +1660,7 @@ public:
     /// The entry just sent (Writes::Noted) writes [address, address + size) of `memory`.
     void NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// The same for a release to [address, address + size) whose words are each noted with
-    /// NoteSemaphoreWrite / NoteMirrorSemaphoreWrite. Placed apart from other writes so one
+    /// NoteSemaphoreWrite. Placed apart from other writes so one
     /// release leaves neighboring words in the same granule clear (OtherWritesTarget). Readers
     /// wait for both.
     void NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
@@ -1871,8 +1903,45 @@ private:
     [[nodiscard]] bool Reached(u64 target, bool on_engine, std::memory_order order) const {
         return on_engine ? ReachedOnEngine(target, order) : FrontPosition(order) >= target;
     }
+    // EDEN_NX2_CRITICAL_PATH
+    /// Before the hooks are asked for: a thread that polls sees it at once.
+    static void TraceAsk() {
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::AskFlush);
+    }
+    /// Positions are noted once in this many bits of ring words.
+    static constexpr u32 TraceShift = 11;
+    /// The front waits for `target` while this lives.
+    class FrontWaitTrace {
+    public:
+        FrontWaitTrace(GpuSplit& split, DrainSite site, u64 target, bool on_engine);
+        ~FrontWaitTrace();
+        FrontWaitTrace(const FrontWaitTrace&) = delete;
+        FrontWaitTrace& operator=(const FrontWaitTrace&) = delete;
+
+    private:
+        GpuSplit& split;
+        Common::CriticalPath::WaitScope waiting;
+    };
+    Common::CriticalPath::PositionWatch front_watch;
+    /// For stores to "played": whether they let the front go.
+    [[nodiscard]] auto PlayedReached() const {
+        return [this](u64 target, bool on_engine) {
+            return (on_engine || two_positions) &&
+                   Reached(target, on_engine, std::memory_order_seq_cst);
+        };
+    }
+    /// ...to "consumed", which a front that reads "played" does not see.
+    [[nodiscard]] auto ConsumedReached() const {
+        return [this](u64 target, bool on_engine) {
+            return (on_engine || !two_positions) &&
+                   Reached(target, on_engine, std::memory_order_seq_cst);
+        };
+    }
+
     /// The back after storing "consumed", GPURender after each packet: raises "played".
     void RaisePlayed();
+    /// The back: publishes `pos` as consumed.
+    void StoreConsumed(u64 pos);
     /// Variant called on the back immediately after a seq_cst store of `pos` to `consumed`.
     bool RaisePlayedAfterConsumed(u64 pos);
 
@@ -1930,8 +1999,6 @@ private:
     /// The front's NoteSemaphoreWrite, by word address.
     Common::unordered_map<u64, SemaphoreWrite> semaphore_writes;
     size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
-    Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
-    size_t mirror_semaphore_writes_limit = 4096;
     /// By channel and word address, the entry whose fenced writes must have landed
     /// (SemaphoreWrite::entry) before memory holds what the channel released there or passed on.
     Common::unordered_map<std::pair<const void*, u64>, u64> early_passes;
@@ -1986,10 +2053,15 @@ private:
         u64 position{};
     };
     u64 PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
-                            u64 max_position);
+                            u64 max_position, u64* writer = nullptr);
     u64 placed_head{};
     u64 placed_tail{};
     std::array<PlacedWriter, MaxPlacedWriters> placed_writers{};
+    /// EDEN_NX2_BACK_IDLE_TRACE=1: names the writers above for the list waits, else null.
+    std::unique_ptr<ListWaitTrace> list_trace;
+    ListWriterName last_writer{};   ///< What sent last_writer_position
+    ListWriterName synced_writer{}; ///< What sent synced_writer_position
+    std::array<ListWriterName, MaxPlacedWriters> placed_names{};
     /// Consecutive const_buffer.buffer[0..15] writes being gathered (CbDataWrite).
     static constexpr u32 MaxCbWords = 64;
     Tegra::Engines::EngineInterface* cb_engine{};

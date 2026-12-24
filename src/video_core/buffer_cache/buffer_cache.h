@@ -24,6 +24,7 @@
 #endif
 #include <fmt/ranges.h>
 
+#include "common/critical_path.h"
 #include "common/range_sets.inc"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/compute_write_grid.h"
@@ -1259,6 +1260,8 @@ void BufferCache<P>::PlayUnlentReadDownload(
             tick = queued ? runtime.QueueForHostRead() : runtime.SubmitForHostRead();
         }
         download.pending->staging = staging;
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::ReadRecorded,
+                                     reinterpret_cast<u64>(download.pending.get()));
         download.pending->tick.store(tick, std::memory_order_release);
         download.pending->tick.notify_all();
     }
@@ -1300,7 +1303,11 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
     if (pending) {
         lock.unlock();
         const u64 wait_start = VideoCore::AsyncReadback::Now();
-        pending->tick.wait(0, std::memory_order_acquire);
+        {
+            const Common::CriticalPath::WaitScope waiting{
+                Common::CriticalPath::Site::ReadRecorded, reinterpret_cast<u64>(pending.get())};
+            pending->tick.wait(0, std::memory_order_acquire);
+        }
         VideoCore::ReadBackSites::t_split.record_ns = VideoCore::AsyncReadback::Now() - wait_start;
         const u64 resolved = pending->tick.load(std::memory_order_acquire);
         if (resolved != 0 && resolved != ~u64{0} && !runtime.IsFree(resolved)) {
@@ -5749,7 +5756,10 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
         device_addr + size <= cu_memo.device_addr + cu_memo.size &&
         memory_tracker.CleanSince(cu_memo.ext_cpu_serial, cu_memo.tracked_write_serial,
                                   device_addr, size)) [[likely]] {
-        cu_memo.tracked_write_serial = tracked_serial;
+        // A smaller range says nothing about writes to the rest of the memo's range.
+        if (cu_memo.device_addr == device_addr && cu_memo.size == size) {
+            cu_memo.tracked_write_serial = tracked_serial;
+        }
         return true;
     }
     if (Nx2Perf::Verify()) {

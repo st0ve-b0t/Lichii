@@ -118,8 +118,8 @@ class Exception final : public std::exception {
 public:
     /// Construct the exception with a result.
     /// @pre result != VK_SUCCESS
-    explicit Exception(VkResult result_) : result{result_} {}
-    virtual ~Exception() = default;
+    explicit Exception(VkResult result_);
+    ~Exception() override;
 
     const char* what() const noexcept override;
     VkResult GetResult() const noexcept {
@@ -1001,6 +1001,11 @@ class CommandPool : public Handle<VkCommandPool, VkDevice, DeviceDispatch> {
 public:
     CommandBuffers Allocate(std::size_t num_buffers,
                             VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY) const;
+
+    /// Frees a command buffer allocated from this pool.
+    void Free(VkCommandBuffer cmdbuf) const {
+        Check(vk::Free(owner, handle, cmdbuf, *dld));
+    }
 
     /// Set object name.
     void SetObjectNameEXT(const char* name) const;

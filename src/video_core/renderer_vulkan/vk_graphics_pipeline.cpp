@@ -22,6 +22,7 @@
 
 #include "common/bit_field.h"
 #include "common/cityhash.h"
+#include "common/critical_path.h"
 #include "common/zstd_compression.h"
 #include "video_core/renderer_vulkan/fast_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
@@ -3885,6 +3886,8 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                 scheduler.Record([this](vk::CommandBuffer) {
                     const VideoCommon::Nx2Profile::Scope scope{
                         VideoCommon::Nx2Profile::Zone::PipelineWait};
+                    const Common::CriticalPath::WaitScope waiting{
+                        Common::CriticalPath::Site::PipelineBuild};
                     build->Wait(!worker_only_build);
                 });
             }
@@ -3966,6 +3969,8 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
         scheduler.Record([this](vk::CommandBuffer) {
             const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PipelineWait};
             const auto begin = std::chrono::steady_clock::now();
+            const Common::CriticalPath::WaitScope waiting{
+                Common::CriticalPath::Site::PipelineBuild};
             build->Wait(!worker_only_build);
             hold_time_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - begin)

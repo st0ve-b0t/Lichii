@@ -232,7 +232,8 @@ struct GlyphData {
     std::int16_t lsb;
 };
 
-/// The outline of glyph `id` and its horizontal metrics, or nullopt if missing or unreadable.
+/// The outline of glyph `id` (empty for a space) and its horizontal metrics, or nullopt if missing or
+/// unreadable.
 std::optional<GlyphData> ReadGlyph(const Font& font, std::uint16_t id) {
     const View head = font.Table("head");
     const View loca = font.Table("loca");
@@ -253,7 +254,7 @@ std::optional<GlyphData> ReadGlyph(const Font& font, std::uint16_t id) {
     };
     const std::size_t begin = location(id);
     const std::size_t end = location(id + 1);
-    if (end < begin || end > glyf.size() || end - begin < 10) {
+    if (end < begin || end > glyf.size() || (end != begin && end - begin < 10)) {
         return std::nullopt;
     }
     const std::size_t metrics = Be16(hhea, 34);
@@ -283,6 +284,9 @@ struct GlyphLimits {
 };
 
 std::optional<GlyphLimits> SimpleGlyphLimits(View outline) {
+    if (outline.empty()) {
+        return GlyphLimits{};
+    }
     const std::int16_t contours = static_cast<std::int16_t>(Be16(outline, 0));
     if (contours <= 0 || outline.size() < 12 + static_cast<std::size_t>(contours) * 2) {
         return std::nullopt;
@@ -382,7 +386,7 @@ Bytes MergeGlyphs(View base_data, View donor_data, std::span<const std::uint32_t
     }
 
     // Metrics: every glyph gets a full (advance, side bearing) pair so the new advances fit.
-    const auto widen = [&](View metrics, View header, std::uint16_t fallback_advance,
+    const auto widen = [&](View metrics, View header,
                            const auto& new_values) -> std::optional<Bytes> {
         const std::size_t long_count = Be16(header, 34);
         if (long_count == 0 || metrics.size() < long_count * 4) {
@@ -406,7 +410,7 @@ Bytes MergeGlyphs(View base_data, View donor_data, std::span<const std::uint32_t
             }
         }
         for (const auto& value : new_values) {
-            Put16(out, value.first ? value.first : fallback_advance);
+            Put16(out, value.first);
             Put16(out, static_cast<std::uint16_t>(value.second));
         }
         return out;
@@ -415,7 +419,7 @@ Bytes MergeGlyphs(View base_data, View donor_data, std::span<const std::uint32_t
     for (const auto& item : added) {
         horizontal.emplace_back(item.glyph.advance, item.glyph.lsb);
     }
-    const auto hmtx = widen(base->Table("hmtx"), hhea, 1024, horizontal);
+    const auto hmtx = widen(base->Table("hmtx"), hhea, horizontal);
     if (!hmtx) {
         return {};
     }
@@ -428,7 +432,7 @@ Bytes MergeGlyphs(View base_data, View donor_data, std::span<const std::uint32_t
         // The donor has no vertical metrics: a full em advance, top side bearing 0.
         std::vector<std::pair<std::uint16_t, std::int16_t>> vertical(
             added.size(), {Be16(head, 18), std::int16_t{0}});
-        vmtx = widen(base->Table("vmtx"), vhea, Be16(head, 18), vertical);
+        vmtx = widen(base->Table("vmtx"), vhea, vertical);
         if (!vmtx) {
             return {};
         }

@@ -13,12 +13,14 @@ import (
 type limiter struct {
 	mu      sync.Mutex
 	seed    maphash.Seed
+	perHour int
+	perDay  int
 	created map[uint64][]time.Time
 	open    map[string]uint64
 }
 
-func newLimiter() *limiter {
-	return &limiter{seed: maphash.MakeSeed(), created: map[uint64][]time.Time{}, open: map[string]uint64{}}
+func newLimiter(perHour, perDay int) *limiter {
+	return &limiter{seed: maphash.MakeSeed(), perHour: perHour, perDay: perDay, created: map[uint64][]time.Time{}, open: map[string]uint64{}}
 }
 
 // sender reads the address Cloudflare puts on each request, or the peer's when there is none.
@@ -53,7 +55,7 @@ func (l *limiter) check(sender uint64, now time.Time) error {
 	for _, rule := range []struct {
 		count  int
 		window time.Duration
-	}{{addressPerDay, 24 * time.Hour}, {addressPerHour, time.Hour}} {
+	}{{l.perDay, 24 * time.Hour}, {l.perHour, time.Hour}} {
 		if len(times) < rule.count {
 			continue
 		}
@@ -64,6 +66,7 @@ func (l *limiter) check(sender uint64, now time.Time) error {
 	return nil
 }
 
+// add counts a new report. An id is an upload that stays open until finish; an automatic report arrives whole and has none.
 func (l *limiter) add(sender uint64, id string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -73,8 +76,10 @@ func (l *limiter) add(sender uint64, id string, now time.Time) {
 		}
 	}
 	times := append(l.created[sender], now)
-	l.created[sender] = times[max(0, len(times)-addressPerDay):]
-	l.open[id] = sender
+	l.created[sender] = times[max(0, len(times)-l.perDay):]
+	if id != "" {
+		l.open[id] = sender
+	}
 }
 
 func (l *limiter) finish(id string) {

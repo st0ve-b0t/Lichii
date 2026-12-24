@@ -6,6 +6,7 @@ export const HAPPENED = {
   crash: ["Crashed", "warning-circle", "accent-light"],
   freeze: ["Froze", "pause", "info"],
   stuck: ["Stuck at loading", "circle-notch", "warning"],
+  launch: ["Didn't start", "x", "warning"],
   player: ["Player report", "chat-circle", "purple"],
 };
 
@@ -40,7 +41,7 @@ export function tile(game, size) {
   const { short, background } = gameTile(game?.program_id, clean(game?.title));
   const dark = background === "#12131a";
   const big = size >= 88;
-  const name = clean(game?.title) || "No game";
+  const name = clean(game?.title) || (game?.program_id ? "Unknown game" : "No game");
   const text = big ? name : short;
   const font = big ? (text.length > 22 ? 12 : 15) : Math.round(size * (short.length > 3 ? 0.27 : 0.31));
   return h("span", {

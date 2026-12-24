@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/assert.h"
+#include "common/critical_path.h"
 #include "core/core.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/control/scheduler.h"
@@ -75,7 +76,7 @@ bool Scheduler::ResumePending(GPU& gpu) {
             if (!dma_pusher.HasPendingAcquire() || !dma_pusher.CanResumeAcquire()) {
                 continue;
             }
-            if (VideoCommon::BackIdleTrace::Enabled()) {
+            if (VideoCommon::BackIdleTrace::Enabled() || Common::CriticalPath::Enabled()) {
                 dma_pusher.NoteResumed();
             }
             VideoCommon::BackIdleTrace::SetFrontState(

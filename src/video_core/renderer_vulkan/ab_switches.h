@@ -10,9 +10,11 @@
 #include "common/thread.h"
 #include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/buffer_cache/read_back_waits.h"
+#include "video_core/gpu_split.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_front_macros.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/vertex_input_cache.h"
 
@@ -86,6 +88,15 @@ inline constexpr std::array ab_switches{
     // The front and the guest cores share the other cores instead of being pinned as well.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_PIN_BACK_ONLY", &PinBackOnlySwitch, nullptr,
                                  KeepGpuPinsName},
+    // The front, at each poll of a waiting acquire by itself: only when it drains next.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_ACQUIRE_VALVE_LONG", &VideoCommon::AcquireValveLongSwitch,
+        [] { return VideoCommon::g_acquire_stats.valve_put_off.load(std::memory_order_relaxed); }},
+    // The front, which goes on while the switches flip: each macro call decides for itself, and
+    // both ways leave the same state.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_MACRO_DIRECT", &VideoCommon::FrontMacros::DirectSwitch,
+        [] { return VideoCommon::FrontMacros::g_direct_calls.load(std::memory_order_relaxed); }},
 };
 static_assert(ab_switches.size() <= 32);
 
@@ -96,16 +107,16 @@ inline constexpr std::array ab_launch_only{
                                      "it decides how images are created, and they stay that way"},
 };
 
-/// EDEN_NX2_AB_CYCLE=1. Grouped by what they save, so that each gets enough slices in one run.
-/// "mesh" does nothing unless Mesh shaders is Compute Fallback.
+/// EDEN_NX2_AB_CYCLE=1. Grouped by what they save, so that each gets enough slices in one run: in
+/// 9 minutes about +/-1.2% each for four settings, +/-1.5% for six. KEEP_GPU_PINS, PIN_BACK_ONLY
+/// and the READBACK switches are for a plan that names them: measured in Ocarina of Time on a Steam
+/// Machine, they made it slower or changed nothing. "mesh" does nothing unless Mesh shaders is
+/// Compute Fallback.
 inline constexpr const char* default_ab_plan =
-    "work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
-    "draws: UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
-    "mesh: UNLENT_MESH_EMULATION, readback: READBACK_EXACT + READBACK_SUBMIT, "
-    "pins: KEEP_GPU_PINS, pins-back: KEEP_GPU_PINS + PIN_BACK_ONLY, "
-    "all: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + UNLENT_IMAGES_ACROSS_FRAMES + "
-    "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + UNLENT_MESH_EMULATION + READBACK_EXACT + "
-    "READBACK_SUBMIT + KEEP_GPU_PINS";
+    "mesh: UNLENT_MESH_EMULATION, work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
+    "macros: MACRO_DIRECT, valve: ACQUIRE_VALVE_LONG, "
+    "all: UNLENT_MESH_EMULATION + ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
+    "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + MACRO_DIRECT";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

@@ -168,7 +168,8 @@ NvResult nvhost_as_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> i
                     },
                     [this](u64 gpu_address, u64 cpu_address, u64 size) {
                         Nx2Map(gpu_address, cpu_address, size, true);
-                    });
+                    },
+                    container.GetSession(nx2_session)->asid.id);
             }
             return result;
         }

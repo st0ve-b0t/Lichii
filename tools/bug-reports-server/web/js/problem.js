@@ -10,7 +10,7 @@ import { buildDetail, buildName, fixedIn, gameName, gpuName, HAPPENED_KIND, inTe
 const NEWEST = 5;
 const SHOWN_FRAMES = 7;
 const SHOWN_SHARES = 6;
-const KIND_TITLE = { crashed: "Where it crashed", froze: "Where it froze", stuck_at_loading: "What the log says", player_report: "What the log says" };
+const KIND_TITLE = { crashed: "Where it crashed", froze: "Where it froze", stuck_at_loading: "What the log says", failed_to_start: "Why it didn't start", player_report: "What the log says" };
 
 function builds(problem) {
   const start = problem.started_in;
@@ -47,7 +47,7 @@ function stackPanel(problem, failure) {
       h("span", { class: "grow" }), code && h("span", { class: "mono quiet" }, code)),
     failure.frames.length ? list : h("p", { class: "log-lines untrusted pad" }, clean(failure.line)),
     h("div", { class: "panel-foot" }, more, h("span", { class: "grow" }),
-      h("span", { class: "quiet" }, failure.frames.length ? "Module and offset only. Function names aren't available yet" : `Line ${count(failure.line_number)} of the ${failure.session === "previous" ? "previous" : "current"} session's log`)));
+      h("span", { class: "quiet" }, failure.frames.length ? "Module and offset only. Function names aren't available yet" : failure.session === "automatic" ? "From an automatic report, which has no log" : `Line ${count(failure.line_number)} of the ${failure.session === "previous" ? "previous" : "current"} session's log`)));
 }
 
 /** The few log lines around the failure, read when the tab opens. */
@@ -66,6 +66,7 @@ function failureSection(problem) {
     return h("section", { class: "section" }, sectionHead(title), h("div", { class: "missing" }, icon("info", 22, "secondary"),
       h("p", { class: "body" }, "None of the logs name a known failure. ", problem.happened === "stuck_at_loading" || problem.happened === "froze" ? "What each thread was waiting for isn't recorded yet." : "Open a report to read its log.")));
   }
+  if (failure.session === "automatic") return h("section", { class: "section" }, sectionHead(title), stackPanel(problem, failure));
   const body = h("div", {}, stackPanel(problem, failure));
   const tabs = [["stack", failure.frames.length ? "Stack" : "Failure"], ["log", "Log from the ZIP"]].map(([key, label], i) =>
     h("button", { type: "button", "aria-pressed": i ? "false" : "true", on: { click: async () => {

@@ -17,6 +17,7 @@
 #include "common/bit_util.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "common/critical_path.h"
 #include "common/fiber.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -1385,6 +1386,8 @@ namespace Kernel {
             return;
         }
 
+        const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::KernelWait,
+                                                      m_thread_id};
         // Block until runnable is no longer false.
         std::unique_lock lock{m_dummy_thread_mutex};
         m_dummy_thread_cv.wait(lock, [this] { return m_dummy_thread_runnable; });

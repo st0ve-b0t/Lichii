@@ -30,10 +30,11 @@ class Scheduler;
 /// The split GPU thread's back's slots for GPU-written command list words the host GPU takes
 /// over (Nx2ListIndirect). A slot is SlotBytes of device-local memory: the list's words as the
 /// back found them at the list's place (the snapshot, raw), and at DispatchOffset the same three
-/// as DispatchNativeCompute takes a grid: width, height & 0xffff, depth & 0xffff (a
-/// VkDispatchIndirectCommand). Holds keep a slot from being used again: the front's while its
-/// macros' words hold the slot's placeholders, the back's while a QMD's grid or a word compute
-/// dispatches bind as constant buffer data holds them.
+/// as DispatchNativeCompute takes a grid: width (its low 16 bits on a device with a lower limit,
+/// DispatchWidthBytes), height & 0xffff, depth & 0xffff (a VkDispatchIndirectCommand). Holds keep
+/// a slot from being used again: the front's while its macros' words hold the slot's placeholders,
+/// the back's while a QMD's grid or a word compute dispatches bind as constant buffer data holds
+/// them.
 ///
 /// The words the front's inline uploads put placeholders in are owed words: while one holds its
 /// placeholder in guest memory, a host GPU read of it from the buffer cache or a uniform stream
@@ -51,8 +52,9 @@ class Nx2ListSlots {
     static constexpr u32 DispatchOffset = 16;
 
     explicit Nx2ListSlots(MemoryAllocator& memory_allocator_, Scheduler& scheduler_,
-                          BufferArena& arena_)
-        : memory_allocator{memory_allocator_}, scheduler{scheduler_}, arena{arena_} {}
+                          BufferArena& arena_, u32 width_bytes_)
+        : memory_allocator{memory_allocator_}, scheduler{scheduler_}, arena{arena_},
+          width_bytes{width_bytes_} {}
 
     /// Whether the slots' buffers exist: their first fill records on the scheduler.
     [[nodiscard]] bool Ready() const {
@@ -299,6 +301,7 @@ private:
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
     BufferArena& arena;
+    const u32 width_bytes; ///< Of the width word at DispatchOffset (DispatchWidthBytes)
     vk::Buffer buffer;
     vk::Buffer readback; ///< Read's, host-visible
     vk::Buffer landing;  ///< The owed slot words, host-visible: SlotWordBytes a slot

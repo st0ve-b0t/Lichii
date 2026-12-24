@@ -10,6 +10,7 @@
 #include <thread>
 
 #include <ranges>
+#include "common/critical_path.h"
 #include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "video_core/nx2.h"
@@ -94,6 +95,10 @@ MasterSemaphore::MasterSemaphore(const Device& device_)
                  watchdog.count());
     }
 
+    if (Common::CriticalPath::Enabled()) {
+        watch_thread = std::jthread([this](std::stop_token token) { WatchThread(token); });
+    }
+
     if (!Settings::values.renderer_debug) {
         return;
     }
@@ -137,6 +142,7 @@ void MasterSemaphore::Refresh() {
     } while (!gpu_tick.compare_exchange_weak(this_tick, counter, std::memory_order_release,
                                              std::memory_order_relaxed));
     if (counter > this_tick) {
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::GpuTick, counter);
         Common::Nx2Activity::NoteGpuTick(counter);
         Tegra::Nx2PendingWake::Get().OnGpuTick(counter);
         VideoCommon::BackIdleTrace::NoteGpuDone(counter);
@@ -152,6 +158,7 @@ void MasterSemaphore::Wait(u64 tick) {
 
         const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::GpuWait};
         const Common::Nx2Activity::WorkScope waiting{Common::Nx2Activity::Work::GpuWait, tick};
+        const Common::CriticalPath::WaitScope traced{Common::CriticalPath::Site::GpuTick, tick};
         u64 last_tick = gpu_tick.load(std::memory_order_relaxed);
         while (gpu_tick.load(std::memory_order_acquire) < tick) {
             gpu_tick.wait(last_tick, std::memory_order_acquire);
@@ -176,6 +183,7 @@ void MasterSemaphore::Wait(u64 tick) {
     // return VK_ERROR_DEVICE_LOST from the wait (NVIDIA 580 after Xid 69 on Pascal, #2396).
     const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::GpuWait};
     const Common::Nx2Activity::WorkScope waiting{Common::Nx2Activity::Work::GpuWait, tick};
+    const Common::CriticalPath::WaitScope traced{Common::CriticalPath::Site::GpuTick, tick};
     try {
         u64 last_known = KnownGpuTick();
         auto last_progress = std::chrono::steady_clock::now();
@@ -548,6 +556,7 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
         }
 
         fence.Wait();
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::GpuTick, host_tick);
         fence.Reset();
 
         {
@@ -559,6 +568,28 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
         gpu_tick.notify_one();
         Tegra::Nx2PendingWake::Get().OnGpuTick(host_tick);
         VideoCommon::BackIdleTrace::NoteGpuDone(host_tick);
+    }
+}
+
+void MasterSemaphore::WatchThread(std::stop_token token) {
+    Common::SetCurrentThreadName("GpuTickWatch");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+    Common::CriticalPath::NameThread(Common::CriticalPath::Role::GpuWatch);
+    u64 passed = 0;
+    try {
+        while (!token.stop_requested()) {
+            if (!Common::CriticalPath::Recording()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                passed = semaphore.GetCounter();
+                continue;
+            }
+            if (semaphore.Wait(passed + 1, 5'000'000)) {
+                passed = semaphore.GetCounter();
+                Common::CriticalPath::Signal(Common::CriticalPath::Channel::GpuTick, passed);
+            }
+        }
+    } catch (const vk::Exception&) {
+        // The device was lost: the threads that need it report it.
     }
 }
 

@@ -5,9 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,7 +51,7 @@ func (s *testServer) advance(d time.Duration) {
 
 func testConfig(dir string) config {
 	return config{dir: dir, maxBytes: 1 << 20, partBytes: 1000, storeBytes: 1 << 30, dailyBytes: 1 << 30, minFree: 1 << 20,
-		retention: 90 * 24 * time.Hour, localLogin: true}
+		retention: 90 * 24 * time.Hour, automaticDaily: 50, localLogin: true}
 }
 
 func startServer(t *testing.T, c config) *testServer {
@@ -146,11 +144,6 @@ type sender struct {
 	data    []byte
 	address string
 	body    map[string]any
-}
-
-func digestOf(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }
 
 func newKey() string {

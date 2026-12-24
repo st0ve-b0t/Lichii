@@ -34,7 +34,7 @@ constexpr u32 Gf100BindClassMask = 0xffff;
 constexpr u32 Gf100BindValidMask =  0x1f0000 | Gf100BindClassMask;
 
 // Reads a semaphore word as a GPU acquire sees it, flushing a GPU-written copy out of the buffer
-// cache first. A mirrored release the guest memory does not hold counts (Nx2MirrorShadow).
+// cache first.
 u32 ReadSemaphoreWord(DmaPusher& dma_pusher, GPUVAddr address) {
     const auto device = dma_pusher.memory_manager.GpuToCpuAddress(address);
     if (device && dma_pusher.rasterizer->MustFlushRegion(*device, sizeof(u32),
@@ -45,11 +45,7 @@ u32 ReadSemaphoreWord(DmaPusher& dma_pusher, GPUVAddr address) {
             },
             VideoCommon::DrainSite::SemaphoreFlush);
     }
-    const u32 guest = dma_pusher.memory_manager.Read<u32>(address);
-    if (!device) {
-        return guest;
-    }
-    return Nx2MirrorShadow::Get().Read(*device, guest).value_or(guest);
+    return dma_pusher.memory_manager.Read<u32>(address);
 }
 
 // With the GPU thread split (gpu_split.h) the rasterizer belongs to the back thread: work that
@@ -199,12 +195,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         if (why == VideoCommon::AcquireUnsettled::Fenced && VideoCommon::g_acquire_fenced) {
             // The last release sent there decides, as it does a greater-or-equal acquire below.
             // The word may go down again, but no release newer than this one is queued.
-            const auto direct = split.QueuedSemaphoreWriteAt(*device);
-            const auto mirrored = Nx2MirrorShadow::Get().Diverts(*device)
-                                      ? split.QueuedMirrorSemaphoreWriteAt(*device)
-                                      : std::nullopt;
-            const auto& last =
-                mirrored && (!direct || mirrored->position >= direct->position) ? mirrored : direct;
+            const auto last = split.QueuedSemaphoreWriteAt(*device);
             if (last && last->known && !last->at_least && acquire.Matches(last->payload)) {
                 auto& passed_entry = dma_pusher.puller.passed_entry;
                 passed_entry = std::max(
@@ -259,27 +250,9 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         VideoCommon::Count(stats.unsettled[static_cast<size_t>(why)]);
         return AcquireCheck::Drain;
     }
-    auto queued = split.QueuedSemaphoreWriteAt(*device);
-    const bool diverted = Nx2MirrorShadow::Get().Diverts(*device);
-    if (diverted) {
-        if (const auto mirrored = split.QueuedMirrorSemaphoreWriteAt(*device)) {
-            if (!queued) {
-                queued = mirrored;
-            } else {
-                const bool mirror_newer = mirrored->position >= queued->position;
-                const auto& earlier = mirror_newer ? *queued : *mirrored;
-                auto merged = mirror_newer ? *mirrored : *queued;
-                if (!merged.fenced && earlier.fenced) {
-                    merged.known = false;
-                    merged.fenced = true;
-                }
-                queued = merged;
-            }
-        }
-    }
+    const auto queued = split.QueuedSemaphoreWriteAt(*device);
     const auto read_current = [&] {
-        const u32 guest = dma_pusher.memory_manager.Read<u32>(acquire.address);
-        return diverted ? Nx2MirrorShadow::Get().Read(*device, guest).value_or(guest) : guest;
+        return dma_pusher.memory_manager.Read<u32>(acquire.address);
     };
     if (queued) {
         if (queued->known && acquire.Matches(queued->payload)) {
@@ -292,25 +265,6 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
             }
             release = queued->position;
             return AcquireCheck::MetByQueued;
-        }
-        if (diverted && queued->fenced) {
-            if (!acquire.Matches(read_current())) {
-                if (queued->known && !queued->at_least) {
-                    if (!split.Ran(queued->position)) {
-                        split.Publish();
-                    }
-                    return AcquireCheck::NotMet;
-                }
-                if (resumed_poll && split.Ran(queued->position)) {
-                    return AcquireCheck::NotMet;
-                }
-            }
-            VideoCommon::Count(stats.drain_queued);
-            VideoCommon::Count(stats.queued_mirrored);
-            if (VideoCommon::g_acquire_counting && acquire.Matches(read_current())) {
-                VideoCommon::Count(stats.queued_mirrored_met);
-            }
-            return AcquireCheck::Drain;
         }
         // Else a fenced release the back ran whose fence has yet to run decides nothing: memory
         // does, as once it landed.
@@ -447,18 +401,41 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
             return true;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now - pending_acquire->last_drain < std::chrono::milliseconds{1}) {
+        const auto since_drain = now - pending_acquire->last_drain;
+        const bool put_off = since_drain >= VideoCommon::AcquireValve &&
+                             since_drain < VideoCommon::AcquireValveLong &&
+                             VideoCommon::AcquireValveLongSwitch().On();
+        if (put_off && !pending_acquire->valve_put_off) {
+            pending_acquire->valve_put_off = true;
+            stats.valve_put_off.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (since_drain < VideoCommon::AcquireValve || put_off) {
             VideoCommon::Count(stats.polls);
             VerifyWithoutDrain(dma_pusher, *pending_acquire, check);
             return false;
         }
         valve = true;
+        pending_acquire->valve_put_off = false;
         VideoCommon::Count(stats.valve_drains);
         break;
     }
     case AcquireCheck::Drain:
         break;
     }
+    const auto note_valve_met = [&] {
+        if (valve && VideoCommon::g_acquire_counting) {
+            const u64 waited =
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - pending_acquire->since)
+                                     .count());
+            VideoCommon::Count(stats.valve_met);
+            VideoCommon::Count(stats.valve_met_ns, waited);
+            // Only this thread raises it.
+            if (waited > stats.valve_met_max_ns.load(std::memory_order_relaxed)) {
+                stats.valve_met_max_ns.store(waited, std::memory_order_relaxed);
+            }
+        }
+    };
     VideoCommon::Count(stats.drained);
     // The release may still be queued for the split GPU thread's back half (and the caches
     // ReadSemaphoreWord asks are its state).
@@ -473,9 +450,11 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
                      dma_pusher.channel_state.bind_id, pending_acquire->address,
                      pending_acquire->value, current);
         }
+        note_valve_met();
         return true;
     }
     if (!awaits && pending_acquire->Matches(current)) {
+        note_valve_met();
         return true;
     }
     // With delayed fence operations (Balanced or Accurate fences, accurate GPU), a release
@@ -497,6 +476,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
         if (Nx2SemaphoreWaiters::Get().Latched(this) ||
             (!awaits && pending_acquire->Matches(
                             ReadSemaphoreWord(dma_pusher, pending_acquire->address)))) {
+            note_valve_met();
             return true;
         }
     }
@@ -649,7 +629,10 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         const auto properties = g_nx2_ampere && (regs.semaphore_trigger & (1U << 24)) != 0
                                     ? VideoCommon::QueryPropertiesFlags::IsAFence
                                     : VideoCommon::QueryPropertiesFlags::HasTimeout;
-        const GPUVAddr mirror = g_nx2_ampere ? Nx2SemaphoreMirror(sequence_address) : 0;
+        GPUVAddr mirror = g_nx2_ampere ? Nx2SemaphoreMirror(sequence_address) : 0;
+        if (mirror != 0 && Nx2DirectReleaseWords::Get().Contains(mirror)) {
+            mirror = 0;
+        }
         if (mirror != 0) {
             LOG_DEBUG(HW_GPU, "Switch 2 semaphore {:#x}={:#x} mirrored to {:#x}", sequence_address, payload, mirror);
         }
@@ -675,15 +658,10 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         if (auto& split = VideoCommon::GpuSplit::Get(); mirror != 0 && split.Active()) {
             const u64 size = four_words ? 16 : 4;
             split.NoteSemaphoreRelease(dma_pusher.memory_manager, mirror, size);
-            const auto device = dma_pusher.memory_manager.GpuToCpuAddress(mirror);
-            // It lands in guest memory as the release does, unless mirrored releases into the
-            // word go to Nx2MirrorShadow (which only grows): unvalued, it keeps QMD reductions
-            // there from taking memory for their base until it landed.
-            if (device) {
-                split.NoteMirrorSemaphoreWrite(*device, payload, true, landing);
-                if (!Nx2MirrorShadow::Get().Diverts(*device)) {
-                    split.NoteUnknownWrites(*device, size, landing);
-                }
+            // Unvalued: it lands in guest memory as the release does, unless a direct release makes
+            // the word its own first (Nx2DirectReleaseWords).
+            if (const auto device = dma_pusher.memory_manager.GpuToCpuAddress(mirror)) {
+                split.NoteUnknownWrites(*device, size, landing);
             }
         }
     } else if (g_nx2_ampere) {

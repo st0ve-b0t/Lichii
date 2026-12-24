@@ -23,6 +23,7 @@
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/nx2_ab_cycle.h"
+#include "video_core/nx2_timed_test.h"
 #include "video_core/ocarina_camera.h"
 #include "video_core/ocarina_upscale.h"
 #include "video_core/oot_network.h"
@@ -861,6 +862,7 @@ private:
     u64 unlend_clear_candidates{};
     u64 unlent_frame_ticks{};
     std::optional<VideoCommon::AbCycle::Cycle> ab_cycle;
+    std::optional<VideoCommon::Nx2TimedTest> timed_test;
     float depth_bias_slope_scale = 1.0f;
     std::array<u32, 2> unclipped_rt_extent{};
     VertexInputState recorded_vertex_input;

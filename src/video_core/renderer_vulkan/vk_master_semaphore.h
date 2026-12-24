@@ -79,6 +79,8 @@ private:
                               u64 host_tick);
 
     void WaitThread(std::stop_token token);
+    /// EDEN_NX2_CRITICAL_PATH: notes when the host GPU passes each tick.
+    void WatchThread(std::stop_token token);
 
     vk::Fence GetFreeFence();
 
@@ -115,6 +117,7 @@ private:
     std::atomic<u64> present_tick{0}; ///< Latest accepted submission that signals for a present.
     std::atomic<s64> present_ns{0};
     std::atomic<u64> present_submits{0};
+    std::jthread watch_thread; ///< Last: it uses the semaphore
 };
 
 } // namespace Vulkan

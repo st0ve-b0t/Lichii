@@ -13,6 +13,7 @@
 
 #include <fmt/ranges.h>
 
+#include "common/critical_path.h"
 #include "common/display_hdr.h"
 #include "common/logging.h"
 #include <ranges>
@@ -325,6 +326,8 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     const auto acquired = trace ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
 
+    const Common::CriticalPath::WorkScope composing{Common::CriticalPath::Site::Composite};
+    frame->present_number = framebuffers.empty() ? 0 : framebuffers.front().present_number;
     const HdrPresent output = UpdateHdrPresent();
     frame->color_space = output.color_space;
 
