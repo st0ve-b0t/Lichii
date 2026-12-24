@@ -17,7 +17,9 @@
 
 // EDEN_NX2_TIMED_TEST=<seconds>: tells a player who measures something when it starts and when the
 // time is up, in log lines a script can follow (STARTED, PAUSED, FINISHED). The time runs while the
-// picture is steady: about the same draws every frame. EDEN_NX2_CRITICAL_PATH records only then.
+// picture is steady: about the same draws every frame. A picture that never gets there is measured
+// all the same after some minutes, and until then the player hears why nothing happens (WAITING).
+// EDEN_NX2_CRITICAL_PATH records only while the time runs.
 namespace VideoCommon {
 
 class Nx2TimedTest {
@@ -72,19 +74,34 @@ public:
                 stretches.pop_front();
             }
             const auto [low, high] = std::ranges::minmax(stretches);
-            if (stretches.size() < SteadyStretches || low < MinDraws || high - low > 0.05 * low) {
+            waited += length;
+            in_game = per_frame < MinDraws ? 0.0 : in_game + length;
+            const bool full = stretches.size() == SteadyStretches && low >= MinDraws;
+            const bool steady = full && high - low <= 0.05 * low;
+            anyway = full && !steady &&
+                     in_game >= (high - low <= 0.3 * low ? RoughSeconds : AnywaySeconds);
+            if (!steady && !anyway) {
+                if (waited >= next_reminder) {
+                    next_reminder += ReminderSeconds;
+                    Remind(per_frame);
+                }
                 return;
             }
             scene_draws = per_frame;
             state = State::Running;
-            log(fmt::format("STARTED at {:.0f} draws a frame: stand still for {:.0f} s", per_frame,
+            log(fmt::format("STARTED at {:.0f} draws a frame{}: stand still for {:.0f} s", per_frame,
+                            anyway ? ", although the picture never got steady" : "",
                             seconds - measured));
             Measure(true);
             return;
         }
-        if (std::abs(per_frame - scene_draws) > 0.15 * scene_draws) {
+        // One that never was steady only stops for a menu or a loading screen.
+        if (anyway ? per_frame < MinDraws
+                   : std::abs(per_frame - scene_draws) > 0.15 * scene_draws) {
             Measure(false);
             stretches.clear();
+            waited = in_game = 0.0;
+            next_reminder = ReminderSeconds;
             state = State::Waiting;
             log("PAUSED: the picture changed. Go back to the spot and stand still");
             return;
@@ -102,7 +119,20 @@ private:
     static constexpr double StretchSeconds = 2.0;
     static constexpr size_t SteadyStretches = 5;
     static constexpr double MinDraws = 1000.0; ///< Fewer are a menu or a loading screen
+    static constexpr double ReminderSeconds = 60.0;
+    static constexpr double RoughSeconds = 120.0;  ///< In the game, before a rough picture will do
+    static constexpr double AnywaySeconds = 240.0; ///< ...and any picture
 
+    void Remind(double draws) {
+        if (draws < MinDraws) {
+            log(fmt::format("WAITING for the game: only {:.0f} draws a frame, so this looks like a "
+                            "menu or a loading screen. Load the save and go to the test spot",
+                            draws));
+        } else {
+            log("WAITING for a steady picture: go to the test spot, stand still and leave the "
+                "camera alone. If it stays like this, it measures anyway in a few minutes");
+        }
+    }
     void Begin(u64 present_ns, u64 draws) {
         stretch_ns = present_ns;
         stretch_draws = draws;
@@ -125,6 +155,10 @@ private:
     u32 stretch_frames{};
     double scene_draws{};
     double measured{};
+    double waited{};  ///< Since the start or the last pause
+    double in_game{}; ///< Of it, without menus: since the last one
+    double next_reminder{ReminderSeconds};
+    bool anyway{}; ///< Started without a steady picture
 };
 
 } // namespace VideoCommon
