@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -32,6 +33,7 @@ constexpr size_t NoSlot = ~size_t{0};
 constexpr size_t RecentBuilds = 128;
 constexpr size_t SlowestBuilds = 32;
 constexpr size_t MaxEvents = 400;
+constexpr size_t MaxGpuSamples = 64;
 
 struct alignas(64) WorkSlot {
     std::atomic<Work> work{Work::None};
@@ -53,10 +55,30 @@ std::array<std::atomic<s64>, 32768> g_presents{};
 std::atomic<u64> g_present_count{};
 std::atomic<s64> g_session_start_ns{};
 
+struct SpanSlot {
+    std::atomic<s64> end_ns{};
+    std::atomic<s64> ns{};
+};
+struct SpanRing {
+    std::array<SpanSlot, 8192> slots;
+    std::atomic<u64> count{};
+};
+std::array<SpanRing, DisplayWaits> g_display_waits;
+
 std::atomic<const char*> g_load_stage{""};
 std::atomic<u64> g_load_value{};
 std::atomic<u64> g_load_total{};
 std::atomic<s64> g_load_ns{};
+
+std::atomic<Phase> g_phase{Phase::None};
+struct alignas(64) CoreRuns {
+    std::atomic<u64> count{};
+    std::atomic<bool> inside{};
+};
+std::array<CoreRuns, 8> g_guest_runs;
+std::atomic<u64> g_guest_read_bytes{};
+std::atomic<u64> g_pipelines_built{};
+std::atomic<u32> g_picture_holds{};
 
 struct BuildLog {
     std::mutex mutex;
@@ -81,6 +103,15 @@ EventLog& EventStore() {
     return *log;
 }
 
+struct GpuSampleLog {
+    std::mutex mutex;
+    std::deque<GpuSample> samples;
+};
+GpuSampleLog& GpuSampleStore() {
+    static GpuSampleLog* const log = new GpuSampleLog;
+    return *log;
+}
+
 struct MeterList {
     std::mutex mutex;
     std::vector<Meter*> meters;
@@ -91,6 +122,7 @@ MeterList& MeterStore() {
 }
 
 void FinishBuild(const Build& build) {
+    g_pipelines_built.fetch_add(1, std::memory_order_relaxed);
     BuildLog& log = Log();
     std::scoped_lock lock{log.mutex};
     ++log.finished;
@@ -312,6 +344,49 @@ s64 LastGuestPresentNs() noexcept {
     return ns >= SessionStartNs() ? ns : 0;
 }
 
+void NoteDisplayWait(DisplayWait wait, std::chrono::steady_clock::time_point began) noexcept {
+    const s64 now = NowNs();
+    const s64 began_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(began.time_since_epoch()).count();
+    SpanRing& ring = g_display_waits[static_cast<size_t>(wait)];
+    SpanSlot& slot =
+        ring.slots[ring.count.fetch_add(1, std::memory_order_relaxed) % ring.slots.size()];
+    slot.ns.store(now - began_ns, std::memory_order_relaxed);
+    slot.end_ns.store(now, std::memory_order_release);
+}
+
+std::vector<Span> DisplayWaitsSince(DisplayWait wait, s64 begin_ns) {
+    std::vector<Span> spans;
+    begin_ns = (std::max)(begin_ns, SessionStartNs());
+    for (const SpanSlot& slot : g_display_waits[static_cast<size_t>(wait)].slots) {
+        const s64 end_ns = slot.end_ns.load(std::memory_order_acquire);
+        if (end_ns != 0 && end_ns >= begin_ns) {
+            spans.push_back({end_ns, slot.ns.load(std::memory_order_relaxed)});
+        }
+    }
+    std::ranges::sort(spans, {}, &Span::end_ns);
+    return spans;
+}
+
+void NoteGpuSample(const GpuSample& sample) {
+    GpuSampleLog& log = GpuSampleStore();
+    std::scoped_lock lock{log.mutex};
+    log.samples.push_back(sample);
+    if (log.samples.size() > MaxGpuSamples) {
+        log.samples.pop_front();
+    }
+}
+
+std::vector<GpuSample> GpuSamplesSince(s64 begin_ns) {
+    begin_ns = (std::max)(begin_ns, SessionStartNs());
+    GpuSampleLog& log = GpuSampleStore();
+    std::scoped_lock lock{log.mutex};
+    std::vector<GpuSample> samples;
+    std::ranges::copy_if(log.samples, std::back_inserter(samples),
+                         [begin_ns](const GpuSample& sample) { return sample.end_ns >= begin_ns; });
+    return samples;
+}
+
 void NoteLoadStage(const char* stage, u64 value, u64 total) noexcept {
     g_load_value.store(value, std::memory_order_relaxed);
     g_load_total.store(total, std::memory_order_relaxed);
@@ -323,6 +398,65 @@ LoadStage CurrentLoadStage() noexcept {
     return {
         g_load_stage.load(std::memory_order_acquire), g_load_value.load(std::memory_order_relaxed),
         g_load_total.load(std::memory_order_relaxed), g_load_ns.load(std::memory_order_relaxed)};
+}
+
+void SetPhase(Phase phase) noexcept {
+    g_phase.store(phase, std::memory_order_relaxed);
+}
+
+Phase CurrentPhase() noexcept {
+    return g_phase.load(std::memory_order_relaxed);
+}
+
+void NoteGuestCode(size_t core, bool inside) noexcept {
+    CoreRuns& runs = g_guest_runs[core % g_guest_runs.size()];
+    runs.inside.store(inside, std::memory_order_relaxed);
+    if (inside) {
+        // Only this thread writes it.
+        runs.count.store(runs.count.load(std::memory_order_relaxed) + 1,
+                         std::memory_order_relaxed);
+    }
+}
+
+bool InGuestCode() noexcept {
+    return std::ranges::any_of(g_guest_runs, [](const CoreRuns& core) {
+        return core.inside.load(std::memory_order_relaxed);
+    });
+}
+
+void NoteGuestRead(u64 bytes) noexcept {
+    g_guest_read_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+Movement CurrentMovement() noexcept {
+    Movement now{.guest_read_bytes = g_guest_read_bytes.load(std::memory_order_relaxed),
+                 .pipelines_built = g_pipelines_built.load(std::memory_order_relaxed),
+                 .gpu_ticks = g_gpu.completed_tick.load(std::memory_order_relaxed),
+                 .gpu_commands = g_gpu.commands_done.load(std::memory_order_relaxed)};
+    for (const CoreRuns& core : g_guest_runs) {
+        now.guest_runs += core.count.load(std::memory_order_relaxed);
+    }
+    return now;
+}
+
+PictureHold::~PictureHold() {
+    End();
+}
+
+void PictureHold::Begin() noexcept {
+    if (!held.exchange(true, std::memory_order_relaxed)) {
+        g_picture_holds.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void PictureHold::End() noexcept {
+    if (held.exchange(false, std::memory_order_relaxed)) {
+        g_picture_holds.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+bool PictureHeld() noexcept {
+    return g_picture_holds.load(std::memory_order_relaxed) != 0;
 }
 
 Meter::Meter(const char* kind_, std::string name_, const Labels& labels_)
@@ -385,6 +519,7 @@ std::vector<Event> Events() {
 void BeginSession(std::string text) {
     g_session_start_ns.store(NowNs(), std::memory_order_relaxed);
     NoteLoadStage("", 0, 0);
+    SetPhase(Phase::Loading);
     ResetGpu();
     CheckForSleep();
     AddEvent(std::move(text));

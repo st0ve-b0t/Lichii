@@ -47,5 +47,5 @@ export async function startServer({ seed = true, hostile = false, env = {} } = {
       throw error;
     }
   }
-  return { url, sample, stop };
+  return { url, uploads: `http://${uploads}`, sample, stop };
 }

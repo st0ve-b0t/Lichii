@@ -303,6 +303,7 @@ bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
                                                        *present_semaphores[frame_index],
                                                        VK_NULL_HANDLE, &image_index);
     }();
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Acquire, began);
     switch (ClassifyAcquire(result)) {
     case AcquireAction::Present:
         is_suboptimal |= result == VK_SUBOPTIMAL_KHR;
@@ -383,6 +384,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
     bool accepted = false;
     const auto began = std::chrono::steady_clock::now();
     const VkResult result = present_queue.Present(present_info);
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Present, began);
     const PresentResult outcome = ClassifyPresent(result);
     is_outdated |= RecreateAfterPresent(outcome);
     switch (outcome) {

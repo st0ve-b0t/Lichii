@@ -201,7 +201,6 @@ void PerformanceOverlay::updateStats(const Core::PerfStatsResults& results,
     m_cpuSnapshot = cpu_snapshot;
 
     auto& renderer = system.GPU().Renderer();
-    renderer.RequestGpuBusySample();
     const auto gpu_ms = renderer.GetGpuBusyMs();
     m_gpuPercent.reset();
     if (gpu_ms && m_frameMs && *m_frameMs > 0) {

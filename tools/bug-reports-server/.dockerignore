@@ -3,4 +3,5 @@
 !go.mod
 !go.sum
 !web
+!titles.tsv
 *_test.go

@@ -70,7 +70,7 @@ enum class DrainSite : u32 {
 /// Why the front can't tell what an equal or mask acquire's word holds once the back ran what was
 /// sent (GpuSplit::SettledWordAt), counted with the acquires.
 enum class AcquireUnsettled : u32 {
-    Elsewhere, ///< Acquires read it from the syncpoint shim or the mirror shadow
+    Elsewhere, ///< Acquires read it from the syncpoint shim
     Unknown,   ///< The last release noted there has an unknown value or a lower bound
     Writes,    ///< The back has yet to run another write sent there, or one after the note
     Unnoted,   ///< A release the front did not note may land yet
@@ -95,7 +95,7 @@ enum class QmdBase : u32 {
     ExactMemory, ///< Memory: every write sent there landed
     LowerBound,  ///< At least that: a write sent there may still land over memory
     Unknown,
-    Diverted, ///< Unknown: the syncpoint shim, or a word mirrored releases go beside
+    Diverted, ///< Unknown: the syncpoint shim
     Count,
 };
 
@@ -124,9 +124,6 @@ struct AcquireStats {
     std::atomic<u64> drain_queued{};    ///< ...a queued release to it is unknown or doesn't meet it
     std::atomic<u64> queued_unknown{};  ///< Of drain_queued: its value is unknown (a reduction)
     std::atomic<u64> queued_unknown_met{}; ///< ...and the word in memory already meets the acquire
-    /// Of drain_queued: a release to a mirrored word whose fence has yet to run
-    std::atomic<u64> queued_mirrored{};
-    std::atomic<u64> queued_mirrored_met{}; ///< ...and the word already meets the acquire
     std::atomic<u64> trigger_not_met{};    ///< Acquire methods not met without a drain (NotMet)
     std::atomic<u64> trigger_not_met_twice{}; ///< ...still not met after it: fences drain again
     std::atomic<u64> valve_drains{}; ///< Of drained: polls of an unmet acquire, once per 1 ms
@@ -994,6 +991,10 @@ public:
             instance.NoteOwner(false, where, site);
         }
     }
+    /// The uses RenderOwned and JoinRender counted on the back since the split started.
+    [[nodiscard]] u64 RenderObjectUsesOnBack() const noexcept {
+        return owner_on_e.load(std::memory_order_relaxed);
+    }
     /// Entry points of the back's objects (the buffer cache, the pipeline lookup): a use on
     /// GPURender outside a lent call is counted (owner on R, must be 0).
     static void BackOwned(const char* where,
@@ -1458,11 +1459,6 @@ public:
     /// yet.
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
         u64 device_address) const;
-    /// Records a mirrored semaphore release into `device_address` (used to settle diverted words
-    /// without draining when Nx2MirrorShadow holds mirrored values).
-    void NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known, Landing landing);
-    [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedMirrorSemaphoreWriteAt(
-        u64 device_address) const;
     /// Records a queued syncpoint increment for `id` (syncpoint shim reads settle without draining
     /// while no increment for that id is in flight).
     void NoteSyncpointIncrement(u32 id, Landing landing);
@@ -1628,7 +1624,7 @@ public:
     /// The entry just sent (Writes::Noted) writes [address, address + size) of `memory`.
     void NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// The same for a release to [address, address + size) whose words are each noted with
-    /// NoteSemaphoreWrite / NoteMirrorSemaphoreWrite. Placed apart from other writes so one
+    /// NoteSemaphoreWrite. Placed apart from other writes so one
     /// release leaves neighboring words in the same granule clear (OtherWritesTarget). Readers
     /// wait for both.
     void NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
@@ -1930,8 +1926,6 @@ private:
     /// The front's NoteSemaphoreWrite, by word address.
     Common::unordered_map<u64, SemaphoreWrite> semaphore_writes;
     size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
-    Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
-    size_t mirror_semaphore_writes_limit = 4096;
     /// By channel and word address, the entry whose fenced writes must have landed
     /// (SemaphoreWrite::entry) before memory holds what the channel released there or passed on.
     Common::unordered_map<std::pair<const void*, u64>, u64> early_passes;

@@ -229,7 +229,11 @@ public:
     std::array<TextureBufferBinding, NUM_TEXTURE_BUFFERS> compute_texture_buffers;
 
     std::array<u32, NUM_STAGES> enabled_uniform_buffer_masks{};
-    std::array<u32, NUM_STAGES> unresolved_uniform_buffers{};
+    /// Every slot starts unresolved: a slot a shader enables without a bind resolves to the null
+    /// buffer before it is used (BindHostGraphicsUniformBuffer).
+    std::array<u32, NUM_STAGES> unresolved_uniform_buffers{
+        ~u32{0}, ~u32{0}, ~u32{0}, ~u32{0}, ~u32{0},
+    };
     u32 enabled_compute_uniform_buffer_mask = 0;
 
     const UniformBufferSizes* uniform_buffer_sizes{};

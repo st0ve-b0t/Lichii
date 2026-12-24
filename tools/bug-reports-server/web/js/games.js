@@ -22,6 +22,9 @@ const KNOWN = {
   "0400B7C00933A000": ["PK4", MINT],
   "01006F8002326000": ["ACNH", WHITE],
   "040074F013262001": ["XC3", DARK],
+  "0400486024DEC000": ["OoT", MINT],
+  "01007EF00011E000": ["BotW", MINT],
+  "04007EF00011E001": ["BotW", MINT],
 };
 
 const SMALL_WORDS = new Set(["the", "of", "and", "a", "an", "in", "to", "for", "nintendo", "switch", "edition"]);
@@ -29,7 +32,7 @@ const SMALL_WORDS = new Set(["the", "of", "and", "a", "an", "in", "to", "for", "
 export function gameTile(programId, title) {
   const known = KNOWN[programId];
   if (known) return { short: known[0], background: known[1] };
-  const words = (title ?? "").match(/[\p{L}\p{N}]+/gu) ?? [];
+  const words = (title ?? "").replace(/ – Nintendo Switch 2 Edition.*/, "").match(/[\p{L}\p{N}]+(?:'\p{L}+)*/gu) ?? [];
   const main = words.filter((word) => !SMALL_WORDS.has(word.toLowerCase()));
   const short = (main.length ? main : words).map((word) => (/^\d+$/.test(word) ? word : [...word][0].toUpperCase()));
   let hash = 0;

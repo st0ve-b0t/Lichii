@@ -121,13 +121,10 @@ public:
 
     enum class FrameMark : u8 { None, Start, End, Both };
     /// GPU thread, once per present: the frame-end mark this present gets. EDEN_DKB_FRAME_TRACE
-    /// marks every present; otherwise only the two presents after RequestGpuBusySample.
+    /// marks every present; otherwise two presents in a row once a second, which times the frame
+    /// between them on the host GPU.
     [[nodiscard]] FrameMark NextFrameMark();
     void MarkFrameEnd(u64 frame, FrameMark mark);
-    /// Any thread: asks for one host GPU timestamp sample of the frame after the next present.
-    void RequestGpuBusySample() {
-        gpu_busy_marks.store(2, std::memory_order_relaxed);
-    }
     /// Host GPU busy time of the last sampled frame, nullopt when none was taken in 3 s.
     [[nodiscard]] std::optional<double> GpuBusyMs() const;
     void TraceGraphicsPipeline(const std::array<u64, 6>& hashes);
@@ -954,7 +951,12 @@ private:
     /// The pending sample covers exactly one frame, so its busy time can be shown.
     bool trace_gpu_publish{};
 
-    std::atomic<u32> gpu_busy_marks{};
+    s64 trace_frame_end_ns{};
+    s64 trace_sample_begin_ns{};
+    s64 trace_sample_end_ns{};
+
+    Common::DkbFrameTrace::RateLimit gpu_busy_rate;
+    bool gpu_busy_started{};
     struct GpuBusySample {
         double ms;
         std::chrono::steady_clock::time_point taken;

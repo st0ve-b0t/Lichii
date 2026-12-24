@@ -254,13 +254,14 @@ constexpr u32 HmmaTileStride = 12;
 Id EmitCooperativeTensorMulAdd(EmitContext& ctx, const CooperativeHmmaTypes& types,
                                u32 scratch_word, const IR::Inst& inst, Id a, Id b, Id c) {
     // A chained accumulator stays a matrix (its source kept D as one), and a zero accumulator is a
-    // constant matrix: neither goes through the C tile. A D that only feeds the next C is not
-    // stored and read back.
+    // constant matrix where the driver takes one: neither goes through the C tile. A D that only
+    // feeds the next C is not stored and read back.
     const IR::Inst* chained_source{ChainedAccumulatorSource(inst)};
     if (chained_source && !ctx.hmma_chained_results.contains(chained_source)) {
         chained_source = nullptr;
     }
-    const bool zero_c{!chained_source && HasZeroAccumulator(inst)};
+    const bool zero_c{!chained_source && !ctx.profile.has_broken_cooperative_hmma_chains &&
+                      HasZeroAccumulator(inst)};
     const bool keep_d_matrix{ctx.hmma_chained_results.contains(&inst)};
     // The second of a pair was computed with the first.
     if (const auto paired = ctx.hmma_paired_results.find(&inst);
@@ -336,6 +337,11 @@ Id EmitCooperativeTensorMulAdd(EmitContext& ctx, const CooperativeHmmaTypes& typ
     if (c_from_tile) {
         store(tile_c, row_lo, ctx.OpCompositeExtract(u32ty, c, 0));
         store(tile_c, row_hi, ctx.OpCompositeExtract(u32ty, c, 1));
+        if (partner) {
+            // Only zero accumulators pair here: columns 8-15 are the partner's.
+            store(tile_c, add(row_lo, imm(4)), ctx.u32_zero_value);
+            store(tile_c, add(row_hi, imm(4)), ctx.u32_zero_value);
+        }
     }
     SubgroupBarrier(ctx);
     const Id stride = imm(row);
@@ -874,16 +880,20 @@ bool HmmaEmissionOrderHolds(
     return true;
 }
 
-std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program) {
+std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program,
+                                                           bool within_block) {
     std::unordered_set<const IR::Inst*> results;
     for (const auto* block : program.blocks) {
+        std::unordered_set<const IR::Inst*> earlier;
         for (const auto& inst : block->Instructions()) {
             if (inst.GetOpcode() != IR::Opcode::TensorMulAdd) {
                 continue;
             }
-            if (const IR::Inst* const source = ChainedAccumulatorSource(inst)) {
+            if (const IR::Inst* const source = ChainedAccumulatorSource(inst);
+                source && (!within_block || earlier.contains(source))) {
                 results.insert(source);
             }
+            earlier.insert(&inst);
         }
     }
     return results;

@@ -72,6 +72,7 @@ void FrontendApplet::PushInteractiveOutData(std::shared_ptr<IStorage> storage) {
 }
 
 void FrontendApplet::Exit() {
+    picture_hold.End();
     auto applet_ = applet.lock();
     {
         std::scoped_lock lk{applet_->lock};

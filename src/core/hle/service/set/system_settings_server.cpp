@@ -486,7 +486,14 @@ bool ISystemSettingsServer::StoreSettingsFile(std::filesystem::path& path, auto&
     }
     file.close();
 
-    std::filesystem::rename(settings_tmp_file, settings_base.replace_extension("dat"));
+    const auto settings_file = settings_base.replace_extension("dat");
+    std::error_code error;
+    std::filesystem::rename(settings_tmp_file, settings_file, error);
+    if (error) {
+        LOG_ERROR(Service_SET, "Failed to replace {}: {}",
+                  Common::FS::PathToUTF8String(settings_file), error.message());
+        return false;
+    }
 
     return true;
 }

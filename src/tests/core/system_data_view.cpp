@@ -675,6 +675,42 @@ TEST_CASE("Native HOME SET uses a scratch profile without changing shared settin
     CHECK(SnapshotProfile(nand) != before);
 }
 
+TEST_CASE("System settings survive a save that cannot replace their file",
+          "[core][system_settings]") {
+    using namespace Service::PSC::Time;
+    using namespace Service::Set;
+
+    SysmixTests::Context context;
+    auto& system = context.system;
+    const auto record = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
+                        "system/save/8000000000000050/settings.dat";
+    const LocationName blocked_zone{"America/Los_Angeles"};
+    const LocationName saved_zone{"Europe/Amsterdam"};
+    const LocationName default_zone{"UTC"};
+    LocationName zone{};
+
+    {
+        const auto settings = CreateSettingsServers(system, {});
+        REQUIRE(settings.system->GetDeviceTimeZoneLocationName(&zone).IsSuccess());
+        REQUIRE(zone == default_zone);
+
+        // No file replaces a folder that has something in it, on any system.
+        REQUIRE(std::filesystem::remove(record));
+        REQUIRE(std::filesystem::create_directories(record / "in_use"));
+        CHECK(settings.system->SetDeviceTimeZoneLocationName(blocked_zone).IsSuccess());
+        REQUIRE(settings.system->GetDeviceTimeZoneLocationName(&zone).IsSuccess());
+        CHECK(zone == blocked_zone);
+        REQUIRE(std::filesystem::remove_all(record) == 2);
+
+        CHECK(settings.system->SetDeviceTimeZoneLocationName(saved_zone).IsSuccess());
+        CHECK(std::filesystem::is_regular_file(record));
+    }
+
+    const auto reopened = CreateSettingsServers(system, {});
+    REQUIRE(reopened.system->GetDeviceTimeZoneLocationName(&zone).IsSuccess());
+    CHECK(zone == saved_zone);
+}
+
 TEST_CASE("System data is selected before NS loads fonts and SET serves firmware version",
           "[core][native_home_system_data]") {
     SysmixTests::Context context;

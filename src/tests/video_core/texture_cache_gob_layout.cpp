@@ -180,13 +180,15 @@ struct TestRuntime {
     bool HasNativeBgr() const {
         return false;
     }
-    // Reached by UpdateRenderTargets' paths; none of these tests copies or converts images.
+    // Reached by UpdateRenderTargets' paths; none of these tests converts images.
     bool CutsAttachmentlessRenderArea() const noexcept {
         return false;
     }
     // TransitionImageLayout and CanUploadMSAA are the pool's, above.
-    void CopyImage(auto&, auto&, auto) {
-        FAIL("Unexpected image copy");
+    std::optional<std::vector<VideoCommon::ImageCopy>> image_copies;
+    void CopyImage(auto&, auto&, std::span<const VideoCommon::ImageCopy> copies) {
+        REQUIRE(image_copies.has_value());
+        image_copies->insert(image_copies->end(), copies.begin(), copies.end());
     }
     void CopyImageMSAA(auto&, auto&, auto) {
         FAIL("Unexpected multisampled image copy");
@@ -497,6 +499,10 @@ struct TextureCacheTestAccess {
         return cache.FindOrInsertImage(info, gpu_addr, RelaxedOptions{}, &retry);
     }
     template <class C>
+    static ImageId Join(C& cache, const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr) {
+        return cache.JoinImages(info, gpu_addr, cpu_addr);
+    }
+    template <class C>
     static void WriteGpu(C& cache, ImageId id, std::vector<u8> bytes) {
         auto& image = cache.slot_images[id];
         image.gpu_bytes = std::move(bytes);
@@ -569,10 +575,14 @@ struct TextureCacheTestAccess {
         cache.slot_images[right].overlapping_images.push_back(left);
     }
     template <class C>
-    static void Delete(C& cache, ImageId id) {
+    static void RegisterAllocation(C& cache, ImageId id) {
         const auto alloc = cache.slot_image_allocs.insert();
         cache.image_allocs_table.emplace(cache.slot_images[id].gpu_addr, alloc);
         cache.slot_image_allocs[alloc].images.push_back(id);
+    }
+    template <class C>
+    static void Delete(C& cache, ImageId id) {
+        RegisterAllocation(cache, id);
         cache.UnregisterImage(id);
         cache.DeleteImage(id);
     }
@@ -734,6 +744,79 @@ struct RemapRasterizer final : NullRasterizer {
 };
 
 } // namespace
+
+TEST_CASE("Joining a render target from inside a layered image preserves the layer pitch",
+          "[video_core][texture_cache][join_layer_pitch]") {
+    using namespace VideoCommon;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    Fixture fixture;
+    fixture.runtime.image_copies.emplace();
+
+    ImageInfo existing = MakeInfo();
+    existing.size = {32, 32, 1};
+    existing.format = VideoCore::Surface::PixelFormat::R16G16B16A16_FLOAT;
+    existing.block = {0, 2, 0};
+    existing.resources = {3, 4};
+    existing.layer_stride = CalculateLayerStride(existing);
+    existing.maybe_unaligned_layer_stride = CalculateLayerSize(existing);
+    const ImageId array = Access::Insert(*fixture.cache, existing, gpu_addr, cpu_addr);
+    Access::RegisterAllocation(*fixture.cache, array);
+    Access::WriteGpu(*fixture.cache, array, {});
+
+    Tegra::Engines::Maxwell3D::Regs::RenderTargetConfig rt{};
+    rt.width = existing.size.width;
+    rt.height = existing.size.height;
+    rt.format = Tegra::RenderTargetFormat::R16G16B16A16_FLOAT;
+    rt.tile_mode.block_height.Assign(existing.block.height);
+    rt.depth.Assign(1);
+    const ImageInfo target{rt, Tegra::Texture::MsaaMode::Msaa1x1};
+    const ImageId joined = Access::Join(*fixture.cache, target, gpu_addr + existing.layer_stride,
+                                       cpu_addr + existing.layer_stride);
+    const auto& image = Access::Image(*fixture.cache, joined);
+    CHECK(image.gpu_addr == gpu_addr);
+    CHECK(image.info.resources == existing.resources);
+    CHECK(image.info.layer_stride == existing.layer_stride);
+    CHECK(image.info.maybe_unaligned_layer_stride == existing.maybe_unaligned_layer_stride);
+    CHECK(image.guest_size_bytes == CalculateGuestSizeInBytes(existing));
+    const auto base = image.TryFindBase(gpu_addr + existing.layer_stride);
+    REQUIRE(base.has_value());
+    CHECK(base->layer == 1);
+    CHECK(base->level == 0);
+    REQUIRE(fixture.runtime.image_copies->size() == 3);
+    for (const auto& copy : *fixture.runtime.image_copies) {
+        CHECK(copy.src_subresource.num_layers == 4);
+        CHECK(copy.dst_subresource.num_layers == 4);
+    }
+    CHECK(fixture.runtime.uploaded.empty());
+}
+
+TEST_CASE("An interior mip cannot supply missing pitch to a larger render target",
+          "[video_core][texture_cache][join_layer_pitch]") {
+    using namespace VideoCommon;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    ImageInfo existing = MakeInfo();
+    existing.size = {32, 32, 1};
+    existing.format = VideoCore::Surface::PixelFormat::R16G16B16A16_FLOAT;
+    existing.resources = {2, 4};
+    existing.layer_stride = CalculateLayerStride(existing);
+    existing.maybe_unaligned_layer_stride = CalculateLayerSize(existing);
+    const ImageBase image{existing, gpu_addr, cpu_addr};
+    const u32 offset = existing.layer_stride + CalculateMipLevelOffsets(existing)[1];
+    REQUIRE(image.TryFindBase(gpu_addr + offset) == SubresourceBase{1, 1});
+
+    ImageInfo target = existing;
+    target.size = {64, 64, 1};
+    target.resources = {1, 1};
+    target.layer_stride = target.maybe_unaligned_layer_stride = 0;
+    CHECK_FALSE(ResolveOverlap(target, gpu_addr + offset, cpu_addr + offset, image, true, false,
+                               false).has_value());
+
+    target.layer_stride = existing.layer_stride;
+    CHECK(ResolveOverlap(target, gpu_addr + offset, cpu_addr + offset, image, true, false,
+                         false).has_value());
+}
 
 TEST_CASE("Partial GMMU remaps preserve GPU-written texture tiles",
           "[video_core][texture_cache][memory_manager][tile_remap]") {

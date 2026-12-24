@@ -10,13 +10,16 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/scope_exit.h"
 #include "common/thread_worker.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/ir/program.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/object_pool.h"
+#include "video_core/nx2_refused_shaders.h"
 #include "video_core/renderer_vulkan/pipeline_build.h"
 #include "video_core/renderer_vulkan/pipeline_shader_emission.h"
 
@@ -238,6 +241,27 @@ TEST_CASE("Production verification selects the reference when emitted words diff
     reference[0][2] ^= 1;
     REQUIRE(job.Emit(reference) == reference);
     REQUIRE(job.Emit() == emitted);
+}
+
+TEST_CASE("Bug reports list a shader whose SPIR-V cannot be emitted", "[video_core]") {
+    auto& refused = VideoCore::Nx2RefusedShaders::Get();
+    refused.Clear();
+    SCOPE_EXIT {
+        refused.Clear();
+    };
+    GraphicsPrograms shaders;
+    auto& program = shaders.programs[0];
+    Shader::IR::IREmitter ir{*program.blocks.front()};
+    program.blocks.front()->AppendNewInst(Shader::IR::Opcode::EmitVertex, {ir.Imm32(1)});
+    const Shader::Profile profile{};
+    Shader::Backend::Bindings binding;
+    REQUIRE_THROWS_AS(Vulkan::EmitPipelineShader(profile, {}, program, binding, 0x12ab),
+                      Shader::NotImplementedException);
+    const auto list = refused.Snapshot();
+    REQUIRE(list.shaders.size() == 1);
+    REQUIRE(list.shaders[0].first == VideoCore::Nx2RefusedShaders::Key{
+                                         .shader_hash = 0x12ab, .stage = Shader::Stage::VertexB});
+    REQUIRE(list.shaders[0].second.find("Geometry streams") != std::string::npos);
 }
 
 TEST_CASE("Queued IR past its budget is emitted where it was translated", "[video_core]") {

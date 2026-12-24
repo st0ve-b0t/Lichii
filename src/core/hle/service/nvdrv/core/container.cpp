@@ -125,6 +125,8 @@ void Container::CloseSession(SessionId session_id) {
     if (--session.ref_count > 0) {
         return;
     }
+    // First: a mapping the listeners still handle needs the mapper and the process.
+    Devices::Nx2GpuMemoryRegistry::Get().CloseProcess(session.asid.id);
     impl->file.UnmapAllHandles(session_id);
     auto& smmu = impl->host1x.MemoryManager();
     if (session.has_preallocated_area) {
@@ -133,7 +135,6 @@ void Container::CloseSession(SessionId session_id) {
         session.has_preallocated_area = false;
     }
     session.is_active = false;
-    Devices::Nx2GpuMemoryRegistry::Get().ForgetDeviceRanges(session.asid.id);
     smmu.UnregisterProcess(impl->sessions[session_id.id].asid);
     impl->id_pool.emplace_front(session_id.id);
 }

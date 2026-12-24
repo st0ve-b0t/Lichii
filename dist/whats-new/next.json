@@ -7,6 +7,11 @@
       "body": "Press Ctrl+F12 or choose Help → Report a Bug to send a report straight to Lichii's private server. It is not anonymous: the panel lists what is in it before you send. You can save it on your PC instead."
     },
     {
+      "icon": "bug",
+      "title": "Automatic reports, if you want them",
+      "body": "Lichii asks once whether it may send a small anonymized report when a game crashes or won't start. It is off until you say yes. You can read and delete sent reports, or change your answer, in Settings under Diagnostics."
+    },
+    {
       "icon": "gamepad",
       "title": "Game fixes",
       "body": "Fixes the lighting and blocky picture in Hogwarts Legacy, launch and rendering problems in Super Mario Galaxy 2 and Minecraft Switch 2 Edition, color flashes in Fast Fusion's Pure mode, and slowdowns when entering shrines in Tears of the Kingdom. Also includes a fix for the first-launch crash in Kirby and the Forgotten Land – Switch 2 Edition, which has not been confirmed in the game yet."

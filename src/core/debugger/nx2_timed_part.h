@@ -79,6 +79,12 @@ public:
         }
     }
 
+    /// Whether Take would return at once.
+    [[nodiscard]] bool Ended() const {
+        const auto now = std::chrono::steady_clock::now();
+        return now >= deadline || shared->WaitEnded(now);
+    }
+
     [[nodiscard]] std::shared_ptr<PartState> State() const {
         return shared;
     }

@@ -174,12 +174,6 @@ inline void Nx2AddSemaphoreRegion(u64 start) {
     g_nx2_semaphore_regions.insert(start);
 }
 
-/// The region's memory was destroyed: stop mirroring into it.
-inline void Nx2RemoveSemaphoreRegion(u64 start) {
-    std::unique_lock lock{g_nx2_semaphore_regions_mutex};
-    g_nx2_semaphore_regions.erase(start);
-}
-
 [[nodiscard]] inline bool Nx2IsSemaphoreRegion(u64 start) {
     std::shared_lock lock{g_nx2_semaphore_regions_mutex};
     return g_nx2_semaphore_regions.contains(start);
@@ -189,104 +183,63 @@ inline bool Nx2InSemaphoreFirstPage(u64 address) {
     return Nx2IsSemaphoreRegion(address & ~u64{0xfff});
 }
 
-/// Some first-page words also get direct releases of their own counter (a queue's fence at
-/// offset 0). A mirrored release into such a word would show the guest CPU another counter's
-/// progress, so its waits end before the work they wait for has run. Mirrored releases into
-/// those words go to this table instead, and only GPU acquires read it. Words only the mirror
-/// writes keep getting guest memory writes. Keyed by device word address. Ported from
-/// jpasqui/Eglantine f8941169650 and ca73069b2e.
-class Nx2MirrorShadow {
+/// First-page words that get direct releases of their own counter (a queue's fence at offset 0).
+/// The second page's counter is another one: mirrored over such a word, it ends the waits of the
+/// guest CPU and of GPU acquires before the work they wait for has run. Such words get no mirrored
+/// releases. Keyed by GPU word address, as the regions are.
+class Nx2DirectReleaseWords {
 public:
-    static Nx2MirrorShadow& Get() {
-        static Nx2MirrorShadow instance;
+    static Nx2DirectReleaseWords& Get() {
+        static Nx2DirectReleaseWords instance;
         return instance;
     }
 
-    /// A release that is not the mirror's landed at gpu_address (device_address).
-    void NoteDirectRelease(u64 device_address, u64 gpu_address) {
-        if (!Nx2InSemaphoreFirstPage(gpu_address)) {
-            return;
-        }
-        const u64 word = device_address & ~u64{3};
+    /// A release that is not the mirror's landed at gpu_address.
+    void Note(u64 gpu_address) {
         std::scoped_lock lock{mutex};
-        if (direct_words.size() < MaxDirectWords) {
-            direct_words.insert(word);
-            has_direct.store(true, std::memory_order_release);
+        // Under the lock: a region being removed takes its words out after this.
+        if (Nx2InSemaphoreFirstPage(gpu_address) && words.size() < MaxWords) {
+            words.insert(gpu_address & ~u64{3});
+            any.store(true, std::memory_order_release);
         }
-        words.erase(word);
     }
 
-    /// A direct release that combines with the word it lands on (a QMD max or reduction) took guest
-    /// memory from guest_before to guest_after. While the word holds a mirrored value, GPU acquires
-    /// see combine(mirrored), what the word would hold without the shadow. Returns what they see.
-    template <typename Combine>
-    u32 NoteCombinedRelease(u64 device_address, u64 gpu_address, u32 guest_before, u32 guest_after,
-                            Combine&& combine) {
-        const auto mirrored = Read(device_address, guest_before);
-        NoteDirectRelease(device_address, gpu_address);
-        if (!mirrored) {
-            return guest_after;
-        }
-        const u32 seen = combine(*mirrored);
-        Set(device_address, seen, guest_after);
-        return seen;
-    }
-
-    /// Whether a mirrored release into this word goes to the table instead of guest memory.
-    bool Diverts(u64 device_address) const {
-        if (!has_direct.load(std::memory_order_acquire)) {
+    [[nodiscard]] bool Contains(u64 gpu_address) const {
+        if (!any.load(std::memory_order_acquire)) {
             return false;
         }
         std::scoped_lock lock{mutex};
-        return direct_words.contains(device_address & ~u64{3});
+        return words.contains(gpu_address & ~u64{3});
     }
 
-    /// guest: what guest memory holds at the word now.
-    void Set(u64 device_address, u32 value, u32 guest) {
+    /// The region starting at `start` is gone: a queue made there later has words of its own.
+    void RemoveRegion(u64 start) {
         std::scoped_lock lock{mutex};
-        words.insert_or_assign(device_address & ~u64{3}, Word{value, guest});
-        has_words.store(true, std::memory_order_release);
-    }
-
-    /// The mirrored value of a word whose guest memory holds guest, or none. Once the guest word
-    /// changed (a direct release or a CPU write), it is newer than the mirrored value.
-    std::optional<u32> Read(u64 device_address, u32 guest) {
-        if (!has_words.load(std::memory_order_acquire)) {
-            return std::nullopt;
-        }
-        std::scoped_lock lock{mutex};
-        const auto it = words.find(device_address & ~u64{3});
-        if (it == words.end()) {
-            return std::nullopt;
-        }
-        if (it->second.guest != guest) {
-            words.erase(it);
-            return std::nullopt;
-        }
-        return it->second.value;
+        std::erase_if(words, [start](u64 word) { return (word & ~u64{0xfff}) == start; });
     }
 
     void Clear() {
         std::scoped_lock lock{mutex};
-        direct_words.clear();
         words.clear();
-        has_direct.store(false, std::memory_order_release);
-        has_words.store(false, std::memory_order_release);
+        any.store(false, std::memory_order_release);
     }
 
 private:
-    struct Word {
-        u32 value;
-        u32 guest;
-    };
-    static constexpr size_t MaxDirectWords = 1024;
+    static constexpr size_t MaxWords = 1024;
 
     mutable std::mutex mutex;
-    std::atomic<bool> has_direct{};
-    std::atomic<bool> has_words{};
-    std::unordered_set<u64> direct_words;
-    std::unordered_map<u64, Word> words;
+    std::atomic<bool> any{};
+    std::unordered_set<u64> words;
 };
+
+/// The region's memory was destroyed: stop mirroring into it.
+inline void Nx2RemoveSemaphoreRegion(u64 start) {
+    {
+        std::unique_lock lock{g_nx2_semaphore_regions_mutex};
+        g_nx2_semaphore_regions.erase(start);
+    }
+    Nx2DirectReleaseWords::Get().RemoveRegion(start);
+}
 
 /// A new emulation session starts: no queue has a region yet.
 inline void Nx2ClearSemaphoreRegions() {
@@ -294,7 +247,7 @@ inline void Nx2ClearSemaphoreRegions() {
         std::unique_lock lock{g_nx2_semaphore_regions_mutex};
         g_nx2_semaphore_regions.clear();
     }
-    Nx2MirrorShadow::Get().Clear();
+    Nx2DirectReleaseWords::Get().Clear();
 }
 
 // Switch 2 sparse regions (nx2:gpu 214, word 7 bit 0x200: title 1's terrain texture arrays and

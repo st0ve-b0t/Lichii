@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cmath>
 #include <ctime>
+#include <filesystem>
 #include <iterator>
 #include <list>
 #include <optional>
@@ -11,17 +13,22 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 
+#include "common/fs/fs_util.h"
 #include "common/memory_detect.h"
 #include "common/nx2_activity.h"
 #include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/debugger/nx2_report_parts.h"
+#include "core/debugger/nx2_report_text.h"
+#include "core/file_sys/patch_manager.h"
+#include "core/file_sys/vfs/vfs.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "video_core/nx2_refused_shaders.h"
 
 namespace Core::Nx2Debug {
 namespace {
@@ -30,6 +37,50 @@ using nlohmann::json;
 namespace Activity = Common::Nx2Activity;
 
 constexpr s64 Second = 1'000'000'000;
+constexpr std::string_view NotAvailable = "not available";
+constexpr size_t MaxFilesPerMod = 2000;
+constexpr size_t MaxModFiles = 10000;
+constexpr size_t MaxModFolderDepth = 32;
+
+double Rounded(double value, double steps) {
+    return std::round(value * steps) / steps;
+}
+
+/// Whether folder is a link to a place outside parent, whose files are not the mod's own.
+bool LeadsElsewhere(const FileSys::VfsDirectory& folder, const FileSys::VfsDirectory& parent) {
+    std::error_code error;
+    const auto path = [&error](const FileSys::VfsDirectory& dir) {
+        return std::filesystem::canonical(Common::FS::ToU8String(dir.GetFullPath()), error);
+    };
+    const auto inner = path(folder);
+    const auto outer = path(parent);
+    return !error && inner.parent_path() != outer;
+}
+
+/// Adds the files under folder to files, with prefix before their names. False when some are left
+/// out: room, which folders use up too, ran out, the folders go too deep or a link leads out of the
+/// mod.
+bool AddFiles(json& files, const FileSys::VfsDirectory& folder, const std::string& prefix,
+              size_t depth, size_t& room) {
+    bool complete = true;
+    for (const FileSys::VirtualFile& file : folder.GetFiles()) {
+        if (room == 0) {
+            return false;
+        }
+        --room;
+        // Two names can become the same one.
+        complete &= files.emplace(Redact(prefix + file->GetName()), file->GetSize()).second;
+    }
+    for (const FileSys::VirtualDir& inner : folder.GetSubdirectories()) {
+        if (room == 0 || depth == MaxModFolderDepth) {
+            return false;
+        }
+        --room;
+        complete &= !LeadsElsewhere(*inner, folder) &&
+                    AddFiles(files, *inner, prefix + inner->GetName() + '/', depth + 1, room);
+    }
+    return complete;
+}
 
 /// Seconds before now with milliseconds, or null for never.
 json Ago(s64 now_ns, s64 ns) {
@@ -123,6 +174,164 @@ json FrameHistory(std::span<const s64> present_ns, s64 now_ns) {
             {"fps", std::move(fps)},
             {"longest_ms", std::move(longest)},
             {"slow_frames", std::move(slow)}};
+}
+
+json GpuLoadReport(s64 begin_ns, s64 now_ns) {
+    json samples = json::array();
+    double percent = 0;
+    double busy_ms = 0;
+    double frame_ms = 0;
+    for (const Activity::GpuSample& sample : Activity::GpuSamplesSince(begin_ns)) {
+        const s64 frame_ns = sample.end_ns - sample.begin_ns;
+        if (frame_ns <= 0 || sample.end_ns > now_ns) {
+            continue;
+        }
+        const double load = (std::min)(100.0, static_cast<double>(sample.busy_ns) * 100.0 /
+                                                  static_cast<double>(frame_ns));
+        percent += load;
+        busy_ms += static_cast<double>(sample.busy_ns) / 1e6;
+        frame_ms += static_cast<double>(frame_ns) / 1e6;
+        samples.push_back({{"s_ago", Ago(now_ns, sample.end_ns)},
+                           {"percent", Rounded(load, 10)},
+                           {"busy_ms", Rounded(static_cast<double>(sample.busy_ns) / 1e6, 100)},
+                           {"frame_ms", Rounded(static_cast<double>(frame_ns) / 1e6, 100)}});
+    }
+    if (samples.empty()) {
+        return NotAvailable;
+    }
+    const auto count = static_cast<double>(samples.size());
+    return {{"percent", Rounded(percent / count, 10)},
+            {"busy_ms", Rounded(busy_ms / count, 100)},
+            {"frame_ms", Rounded(frame_ms / count, 100)},
+            {"samples", std::move(samples)}};
+}
+
+json DisplayWaitReport(std::span<const s64> presents_ns) {
+    using Activity::DisplayWait;
+    if (presents_ns.size() < 2) {
+        return NotAvailable;
+    }
+    const std::span<const s64> frame_ends = presents_ns.subspan(1);
+    json report = json::object();
+    json mean = json::object();
+    bool any = false;
+    for (const auto& [wait, name] : {std::pair{DisplayWait::FreeFrame, "free_frame_ms"},
+                                     std::pair{DisplayWait::Acquire, "acquire_ms"},
+                                     std::pair{DisplayWait::Present, "present_ms"}}) {
+        std::vector<std::optional<double>> frames(frame_ends.size());
+        double total = 0;
+        bool measured = false;
+        for (const Activity::Span& span :
+             Activity::DisplayWaitsSince(wait, presents_ns.front() + 1)) {
+            const auto frame = std::ranges::lower_bound(frame_ends, span.end_ns);
+            if (frame == frame_ends.end()) {
+                continue;
+            }
+            auto& ms = frames[static_cast<size_t>(frame - frame_ends.begin())];
+            ms = ms.value_or(0.0) + static_cast<double>(span.ns) / 1e6;
+            total += static_cast<double>(span.ns) / 1e6;
+            measured = true;
+        }
+        if (!measured) {
+            report[name] = NotAvailable;
+            mean[name] = NotAvailable;
+            continue;
+        }
+        any = true;
+        json list = json::array();
+        for (const auto& ms : frames) {
+            list.push_back(ms ? json(Rounded(*ms, 10)) : json{});
+        }
+        report[name] = std::move(list);
+        mean[name] = Rounded(total / static_cast<double>(frames.size()), 100);
+    }
+    if (!any) {
+        return NotAvailable;
+    }
+    report["mean"] = std::move(mean);
+    return report;
+}
+
+json ModFilesReport(std::span<const FileSys::Patch> patches, const FileSys::VirtualDir& mods,
+                    const FileSys::VirtualDir& sd_card_mod) {
+    json report = json::array();
+    const auto folders = mods ? mods->GetSubdirectories() : std::vector<FileSys::VirtualDir>{};
+    const auto cheats = mods ? mods->GetFiles() : std::vector<FileSys::VirtualFile>{};
+    size_t room = MaxModFiles;
+    for (const FileSys::Patch& patch : patches) {
+        if (!patch.enabled || patch.type != FileSys::PatchType::Mod) {
+            continue;
+        }
+        json files = json::object();
+        bool complete = true;
+        const auto add_folder = [&](const FileSys::VfsDirectory& folder) {
+            const size_t allowed = (std::min)(room, MaxFilesPerMod);
+            size_t left = allowed;
+            complete = AddFiles(files, folder, {}, 0, left);
+            room -= allowed - left;
+        };
+        if (patch.location.empty()) {
+            // Lichii's own patches have no files.
+            if (patch.name != "SDMC" || !sd_card_mod) {
+                continue;
+            }
+            add_folder(*sd_card_mod);
+        } else if (const auto folder =
+                       std::ranges::find(folders, patch.name, &FileSys::VfsDirectory::GetName);
+                   folder != folders.end()) {
+            add_folder(**folder);
+        } else if (const auto cheat =
+                       std::ranges::find(cheats, patch.name, &FileSys::VfsFile::GetName);
+                   cheat != cheats.end()) {
+            complete = room != 0;
+            if (complete) {
+                --room;
+                files[Redact(patch.name)] = (*cheat)->GetSize();
+            }
+        } else {
+            continue;
+        }
+        report.push_back(
+            {{"name", Redact(patch.name)}, {"files", std::move(files)}, {"complete", complete}});
+    }
+    return report;
+}
+
+json RefusedShadersReport() {
+    const auto stage_name = [](Shader::Stage stage) {
+        switch (stage) {
+        case Shader::Stage::VertexA:
+        case Shader::Stage::VertexB:
+            return "vertex";
+        case Shader::Stage::TessellationControl:
+            return "tessellation control";
+        case Shader::Stage::TessellationEval:
+            return "tessellation evaluation";
+        case Shader::Stage::Geometry:
+            return "geometry";
+        case Shader::Stage::Fragment:
+            return "fragment";
+        case Shader::Stage::Compute:
+            return "compute";
+        case Shader::Stage::Task:
+            return "task";
+        case Shader::Stage::Mesh:
+            return "mesh";
+        }
+        return "unknown";
+    };
+    const auto hash = [](u64 value) {
+        return value != 0 ? json(fmt::format("{:016x}", value)) : json{};
+    };
+    const auto list = VideoCore::Nx2RefusedShaders::Get().Snapshot();
+    json shaders = json::array();
+    for (const auto& [key, reason] : list.shaders) {
+        shaders.push_back({{"stage", stage_name(key.stage)},
+                           {"native_key", hash(key.native_key)},
+                           {"hash", hash(key.shader_hash)},
+                           {"reason", reason}});
+    }
+    return {{"complete", list.complete}, {"shaders", std::move(shaders)}};
 }
 
 json ActivityReport(s64 now_ns) {

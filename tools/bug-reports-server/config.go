@@ -19,6 +19,8 @@ const (
 	addressUnfinished = 3
 	addressPerHour    = 10
 	addressPerDay     = 30
+	automaticPerHour  = 10
+	automaticPerDay   = 20
 	uploadExpiry      = 7 * 24 * time.Hour
 	silentUpload      = time.Hour
 	partSlots         = 24
@@ -35,11 +37,13 @@ type config struct {
 	partBytes     int64
 	storeBytes    int64
 	dailyBytes    int64
-	minFree       int64
-	retention     time.Duration
-	accessTeam    string
-	accessAUD     string
-	localLogin    bool
+	// automaticDaily is how many automatic reports the server takes in a day, and 0 turns them off.
+	automaticDaily int
+	minFree        int64
+	retention      time.Duration
+	accessTeam     string
+	accessAUD      string
+	localLogin     bool
 	// capyWebhook is a password: whoever has it can start paid runs. Empty turns sending off.
 	capyWebhook string
 	capyPerDay  int
@@ -77,6 +81,9 @@ func configFromEnv() (config, error) {
 	c.maxBytes = number("MAX_ZIP_MIB", 256, 1<<20, protocolMaxBytes>>20)
 	c.storeBytes = number("STORE_GIB", 20, 1<<30, math.MaxInt32)
 	c.dailyBytes = number("DAILY_GIB", 10, 1<<30, math.MaxInt32)
+	if env("AUTOMATIC_PER_DAY", "") != "0" {
+		c.automaticDaily = int(number("AUTOMATIC_PER_DAY", 2000, 1, 100000))
+	}
 	c.minFree = number("MIN_FREE_GIB", 15, 1<<30, math.MaxInt32)
 	c.retention = time.Duration(number("RETENTION_DAYS", 90, 1, 3650)) * 24 * time.Hour
 	c.capyPerDay = int(number("CAPY_PER_DAY", 5, 1, 100))
