@@ -361,6 +361,9 @@ public:
         if (Common::DkbFrameTrace::GpuSitesEnabled()) {
             RecordSiteMarker(location);
         }
+        if (pass_table_on && !state.renderpass) {
+            RecordPassTableSite(location);
+        }
         const auto wrap = [&](std::span<const T> span) {
             return [fn = build_cmd(span)](vk::CommandBuffer cmdbuf) { fn(cmdbuf); };
         };
@@ -402,6 +405,9 @@ public:
         if (Common::DkbFrameTrace::GpuSitesEnabled()) {
             RecordSiteMarker(location);
         }
+        if (pass_table_on && !state.renderpass) {
+            RecordPassTableSite(location);
+        }
         const auto wrap = [&](std::span<const T1> s1, std::span<const T2> s2) {
             return [fn = build_cmd(s1, s2)](vk::CommandBuffer cmdbuf) { fn(cmdbuf); };
         };
@@ -442,6 +448,9 @@ public:
         ++record_serial;
         if (Common::DkbFrameTrace::GpuSitesEnabled()) {
             RecordSiteMarker(location);
+        }
+        if (pass_table_on && !state.renderpass) {
+            RecordPassTableSite(location);
         }
         if (chunk->Record(c)) {
             return;
@@ -830,7 +839,7 @@ private:
             work();
             return;
         }
-        PassTableStamp(cmdbuf, {});
+        PassTableSite(cmdbuf, VideoCommon::GpuPassTable::AfterDispatch);
         work();
         PassTableStamp(cmdbuf, {.kind = VideoCommon::GpuPassTable::Kind::Dispatch,
                                 .width = size[0],
@@ -838,7 +847,13 @@ private:
                                 .depth = size[2],
                                 .shader = hash});
     }
-    void PassTableStamp(vk::CommandBuffer cmdbuf, const VideoCommon::GpuPassTable::Key& key);
+    void PassTableStamp(vk::CommandBuffer cmdbuf, const VideoCommon::GpuPassTable::Key& key,
+                        VideoCommon::GpuPassTable::Site ended_by = {});
+    /// Before a command recorded outside a render pass: a marker that calls PassTableSite.
+    void RecordPassTableSite(std::source_location location);
+    /// Worker thread: what follows was recorded at `site`. Stamps what ran since the last stamp
+    /// for the place before it.
+    void PassTableSite(vk::CommandBuffer cmdbuf, VideoCommon::GpuPassTable::Site site);
     /// Adds the sampled frame to the table and logs the table every 10 s.
     void ReportPassTable(const std::vector<u64>& submission_begin,
                          const std::vector<u64>& submission_end);
@@ -935,6 +950,11 @@ private:
     u32 trace_pass_count{};
     static constexpr u32 PassTableMaxStamps = 8192;
     vk::QueryPool pass_table_pool;
+    /// Whether the pool was made: also read where commands are recorded.
+    bool pass_table_on{};
+    VideoCommon::GpuPassTable::Site pass_table_site{};
+    /// Recording thread: what ends the open render pass.
+    VideoCommon::GpuPassTable::Site pass_table_end{};
     std::vector<VideoCommon::GpuPassTable::Stamp> pass_table_stamps;
     /// The render pass open in a sampled submission.
     std::optional<VideoCommon::GpuPassTable::Key> pass_table_pass;

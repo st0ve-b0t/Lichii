@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <span>
 #include <string_view>
@@ -33,13 +35,34 @@ inline bool Enabled() {
 }
 
 enum class Kind : u8 {
-    /// Ends when a render pass or dispatch starts: copies, barriers and host passes before it.
+    /// What one place in the code recorded outside the game's passes and dispatches: copies,
+    /// barriers, emulated mesh dispatches, and the passes of the presentation.
     Between,
     RenderPass,
     Dispatch,
     /// From the last stamp of a submission to its end.
     SubmissionEnd,
 };
+
+/// A place in the code, or with line 0 what `file` says.
+struct Site {
+    std::string_view file;
+    u32 line{};
+
+    friend auto operator<=>(const Site&, const Site&) = default;
+};
+/// What runs before the first marker of a submission, after a pass and after a dispatch.
+inline constexpr Site UploadsAhead{"uploads ahead of a submission", 0};
+inline constexpr Site AfterPass{"barrier after a pass", 0};
+inline constexpr Site AfterDispatch{"after a dispatch", 0};
+
+/// `file` without its folders. __FILE__ is static, so the view lasts.
+constexpr Site SiteOf(std::string_view file, u32 line) {
+    if (const auto slash = file.find_last_of("/\\"); slash != std::string_view::npos) {
+        file.remove_prefix(slash + 1);
+    }
+    return {file, line};
+}
 
 /// PixelFormat::Invalid (checked in vk_scheduler.cpp).
 inline constexpr auto NoFormat = VideoCore::Surface::PixelFormat{255};
@@ -64,10 +87,11 @@ struct Key {
     u32 color_discard_mask{};
     bool depth_clear{};
     bool depth_discard{};
+    Site site{}; ///< Between only
 
     [[nodiscard]] auto Tie() const {
         return std::tie(kind, width, height, depth, shader, color_formats, depth_format, samples,
-                        color_clear_mask, color_discard_mask, depth_clear, depth_discard);
+                        color_clear_mask, color_discard_mask, depth_clear, depth_discard, site);
     }
     friend bool operator<(const Key& lhs, const Key& rhs) {
         return lhs.Tie() < rhs.Tie();
@@ -83,12 +107,21 @@ struct Stamp {
     u32 submission{};
     u32 draws{};
     u64 ticks{}; ///< After the frame's first submission started
+    Site ended_by{}; ///< Render passes only: what could not run in it
 };
 
 struct Row {
     double ms{};
     u64 count{};
     u64 draws{};
+    std::map<Site, u64> ended_by{};
+
+    /// The places that ended it most often first.
+    [[nodiscard]] std::vector<std::pair<Site, u64>> EndedBy() const {
+        std::vector<std::pair<Site, u64>> sorted(ended_by.begin(), ended_by.end());
+        std::ranges::stable_sort(sorted, std::greater{}, &std::pair<Site, u64>::second);
+        return sorted;
+    }
 };
 
 class Table {
@@ -104,7 +137,10 @@ public:
             previous = std::max(previous, submissions[submission].first);
             for (; next < stamps.size() && stamps[next].submission <= submission; ++next) {
                 const Stamp& stamp = stamps[next];
-                Add(stamp.key, stamp.draws, previous, stamp.ticks, ms_per_tick);
+                Row& row = Add(stamp.key, stamp.draws, previous, stamp.ticks, ms_per_tick);
+                if (stamp.key.kind == Kind::RenderPass) {
+                    ++row.ended_by[stamp.ended_by];
+                }
                 previous = std::max(previous, stamp.ticks);
             }
             const u64 end = submissions[submission].second;
@@ -141,11 +177,12 @@ public:
     }
 
 private:
-    void Add(const Key& key, u32 draws, u64 begin, u64 end, double ms_per_tick) {
+    Row& Add(const Key& key, u32 draws, u64 begin, u64 end, double ms_per_tick) {
         Row& row = rows[key];
         row.ms += end > begin ? static_cast<double>(end - begin) * ms_per_tick : 0.0;
         row.draws += draws;
         ++row.count;
+        return row;
     }
 
     std::map<Key, Row> rows;
