@@ -203,7 +203,10 @@ struct Game {
     void Run(double seconds) {
         for (const double end = now + seconds; now < end;) {
             const double back = 20.0 + drift * now + Noise() - Saved();
-            const double frame = back + 5.0;
+            double frame = back + 5.0;
+            if ((on & hitching) != 0 && random() % 400 == 0) {
+                frame += 150.0;
+            }
             now += frame / 1000.0;
             sample.present_ns = static_cast<u64>(now * 1e9) + 1;
             sample.ticks = sample.present_ns * 3;
@@ -225,6 +228,19 @@ struct Game {
             sum += static_cast<double>(random()) / 4294967296.0;
         }
         return sum;
+    }
+
+    /// Whether a line before the first one with `until` has `text`.
+    [[nodiscard]] bool Before(std::string_view until, std::string_view text) const {
+        for (const std::string& line : log) {
+            if (line.find(until) != std::string::npos) {
+                return false;
+            }
+            if (line.find(text) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] double Saved() const {
@@ -254,6 +270,7 @@ struct Game {
     std::mt19937 random{11};
     std::map<u32, double> savings;
     std::map<u32, u64> frames_by_setting;
+    u32 hitching{}; ///< switches with a rare long frame
     double drift{};
     double now{1.0};
     u64 draws{2220};
@@ -424,7 +441,8 @@ TEST_CASE("AbCycle: pairs cancel a drift and spoiled slices don't count", "[vide
     const auto results = Analyse(slices, 2, 24.0);
     REQUIRE(results[1].frame);
     CHECK(results[1].spoiled == 1);
-    CHECK(results[1].frame->pairs == 17);
+    // 9 gaps between baseline slices, each with one or two slices of the setting.
+    CHECK(results[1].frame->pairs == 9);
     CHECK(results[1].frame->mean == Approx(-0.5).epsilon(1e-3));
     CHECK(results[1].frame->half95 < 0.001);
     CHECK(results[1].busy->mean == Approx(-0.5).epsilon(1e-3));
@@ -454,6 +472,11 @@ TEST_CASE("AbCycle: hitches, pauses and a camera that moved and came back", "[vi
     slice.frame_ms[50] = 400.0f;
     CheckSlice(slice, even);
     CHECK(slice.spoiled == Spoiled::Hitch);
+    CHECK(slice.hitch_ms == Approx(375.0));
+    // Loading while walking is no setting's hitch.
+    slice.spoiled = Spoiled::No;
+    CheckSlice(slice, moved);
+    CHECK(slice.spoiled == Spoiled::Scene);
 
     slice = {.draws = 2220.0, .frame_ms = std::vector<float>(3, 25.0f)};
     CheckSlice(slice, even);
@@ -467,6 +490,12 @@ TEST_CASE("AbCycle: a run finds what saves time and what doesn't", "[video_core]
     game.Run(600.0);
     CHECK(game.Lines("STARTED") == 1);
     CHECK(game.Lines("FINISHED") == 1);
+    // Verdicts only at the end.
+    CHECK_FALSE(game.Before("FINISHED", "FASTER"));
+    CHECK_FALSE(game.Before("FINISHED", "SLOWER"));
+    CHECK_FALSE(game.Before("FINISHED", "no clear difference"));
+    CHECK(game.Before("FINISHED", "no verdict yet"));
+    game.cycle.Report("RESULTS at the end", true);
     CHECK(game.Lines("RESULTS so far") >= 5);
     CHECK(game.Row("uploads").find("FASTER") != std::string::npos);
     CHECK(game.Row("input").find("SLOWER") != std::string::npos);
@@ -500,9 +529,50 @@ TEST_CASE("AbCycle: it waits for the spot and starts over in another", "[video_c
     game.Run(60.0);
     CHECK(game.Lines("starting over") == 1);
     CHECK(game.Lines("RESULTS of the place before") == 1);
-    game.cycle.Report("RESULTS at the end");
+    game.cycle.Report("RESULTS at the end", true);
     CHECK(game.Row("UPLOAD_RUNS").find("slices") == std::string::npos);
     CHECK(game.Lines("END of results") >= 2);
+}
+
+TEST_CASE("AbCycle: a setting that stutters is not called faster", "[video_core]") {
+    Game game{"UPLOAD_RUNS,UNLENT_DYNAMIC_SKIP"};
+    const u32 uploads = Bit("EDEN_NX2_UPLOAD_RUNS");
+    game.savings = {{uploads, 0.4}, {Bit("EDEN_NX2_UNLENT_DYNAMIC_SKIP"), 0.4}};
+    game.hitching = uploads;
+    game.Run(420.0);
+    game.cycle.Report("RESULTS at the end", true);
+    CHECK(game.Row("UPLOAD_RUNS").find("stuttered more") != std::string::npos);
+    CHECK(game.Row("UPLOAD_RUNS").find("FASTER") == std::string::npos);
+    CHECK(game.Row("UNLENT_DYNAMIC_SKIP").find("| FASTER") != std::string::npos);
+}
+
+TEST_CASE("AbCycle: pairs that share a baseline slice are not independent", "[video_core]") {
+    const auto slice = [](size_t configuration, double at) {
+        return Slice{.configuration = configuration,
+                     .start = at,
+                     .end = at + 4.0,
+                     .draws = 2220.0,
+                     .frame_ms = std::vector<float>(
+                         100, 25.0f + static_cast<float>(static_cast<int>(at * 7.0) % 11) * 0.1f)};
+    };
+    // B 1 1 B 1 1 ... : pairs of two slices and half of each neighbour, so a variance of 1/2 + 1/2
+    // each and 1/4 in common with the next.
+    std::vector<Slice> slices;
+    for (int index = 0; index < 31; ++index) {
+        slices.push_back(slice(index % 3 == 0 ? 0 : 1, index * 5.0));
+    }
+    const auto results = Analyse(slices, 2, 24.0);
+    REQUIRE(results[1].frame);
+    REQUIRE(results[1].frame->pairs == 10);
+    std::vector<double> differences;
+    for (size_t at = 0; at + 3 < slices.size(); at += 3) {
+        differences.push_back((slices[at + 1].MeanMs() + slices[at + 2].MeanMs()) / 2.0 -
+                              (slices[at].MeanMs() + slices[at + 3].MeanMs()) / 2.0);
+    }
+    const Difference expected = MeanDifference(differences, 1.0 + 2.0 * 9 * 0.25 / 10);
+    CHECK(results[1].frame->mean == Approx(expected.mean));
+    CHECK(results[1].frame->half95 == Approx(expected.half95));
+    CHECK(expected.half95 > MeanDifference(differences).half95);
 }
 
 TEST_CASE("AbCycle: the end of a cycle puts the switches back", "[video_core]") {
