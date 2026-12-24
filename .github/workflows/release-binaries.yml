@@ -187,7 +187,7 @@ jobs:
       # A pgo_train run builds only the PGO entries. The runner is looked up from the platform
       # above, because an include entry for a platform the list leaves out would add it back.
       matrix:
-        platform: ${{ fromJSON(inputs.pgo_train && '["linux-x86_64-pgo","windows-x86_64-pgo"]' || '["linux-x86_64","linux-x86_64-pgo","windows-x86_64","windows-x86_64-pgo","linux-aarch64","macos-arm64"]') }}
+        platform: ["linux-x86_64-pgo"]
         include:
           # Linux x86-64 PGO builds the same programs with clang against eglantine.profdata (see
           # docs/CI.md). Eden's profile (Eden-CI/PGO) comes from Switch 1 games: with it Mario
@@ -198,9 +198,6 @@ jobs:
           - platform: linux-x86_64-pgo
             pgo: true
             profile: eglantine.profdata
-          - platform: windows-x86_64-pgo
-            pgo: true
-            profile: lichii-windows.profdata
 
     steps:
       - name: Check out source
@@ -632,7 +629,15 @@ jobs:
           else
             c++ -v 2>&1 | grep -E '^gcc version|Selected GCC' || true
           fi
-          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${flags[@]}"
+          # The time zone data's server (git.eden-emu.dev) often refuses a download for minutes.
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${flags[@]}"; then
+              exit 0
+            fi
+            echo "Configure attempt $attempt failed; trying again in 90 s"
+            sleep 90
+          done
+          exit 1
 
       # A profile older than the source only warns: functions changed since training lose their
       # profile data and are optimized as in the ThinLTO build. clang-cl 22 reads LLVM's indexed
@@ -909,7 +914,10 @@ jobs:
       - name: Build fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
         shell: bash
-        run: bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
+        # fsr4-vk links the Vulkan loader. Without a cached copy (a fork) the runner lacks it.
+        run: |
+          sudo apt-get install -y --no-install-recommends libvulkan-dev
+          bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
 
       - name: Save fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
