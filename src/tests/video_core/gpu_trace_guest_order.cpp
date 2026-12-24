@@ -184,6 +184,22 @@ TEST_CASE("The game sample GPU trace waits, writes, submits and presents in gues
     CHECK(waits == 3);
 }
 
+TEST_CASE("The mesh sample GPU trace adds a program to the draw sample", "[video_core][gpu_trace]") {
+    const Tests::TempDir directory{"lichii-gpu-trace-mesh-sample"};
+    const auto writes = [&](bool mesh) {
+        const auto path = directory / (mesh ? "mesh.lxtrace" : "draws.lxtrace");
+        REQUIRE(WriteDrawSampleTrace(path, mesh));
+        Reader reader{path};
+        size_t count = 0;
+        while (const auto record = reader.Next()) {
+            count += record->type == RecordType::Memory ? 1 : 0;
+        }
+        CHECK(reader.Error().empty());
+        return count;
+    };
+    CHECK(writes(true) == writes(false) + 1);
+}
+
 TEST_CASE("A GPU trace's stream stores its blobs again behind the snapshot",
           "[video_core][gpu_trace]") {
     const Tests::TempDir directory{"lichii-gpu-trace-split-blobs"};

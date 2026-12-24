@@ -163,6 +163,7 @@ Commands BindTarget(u64 offset = TargetOffset) {
 constexpr u64 ProgramOffset = 0x100000;
 constexpr u64 VertexProgramOffset = ProgramOffset;
 constexpr u64 PixelProgramOffset = ProgramOffset + 0x1000;
+constexpr u64 MeshProgramOffset = ProgramOffset + 0x2000;
 constexpr u64 VertexOffset = 0x110000;
 constexpr u64 IndexOffset = 0x111000;
 constexpr u64 UniformOffset = 0x120000;
@@ -207,6 +208,57 @@ constexpr std::array PixelProgram{
     Exit,
 };
 
+/// Of a mesh program's stage buffer. The map has the primitive count at byte 3, then byte indices.
+enum class Region : u32 {
+    Attributes = 0xb800, // ISBEWR.ATTR.32.O
+    Count = 0x8800,      // ISBEWR.32.O
+    Indices = 0x8000,    // ISBEWR.O
+};
+
+/// Stores R`data` to byte `offset` of the region (the map's is one for both its parts).
+constexpr Instruction StageBufferWrite(Region region, u32 offset, u32 data) {
+    return {0xffff7927, data | (offset << 8), static_cast<u32>(region), 0};
+}
+
+/// The vertex program's quad as one mesh workgroup without a task program: four vertices and two
+/// triangles. An attribute line has 32 values, one per vertex.
+constexpr std::array MeshProgram{
+    Instruction{0x00047a02, Uniform(0x8), 0x00000f00, 0}, // MOV R4, c[3][0x8]
+    Instruction{0x04057a21, Uniform(0x0), 0, 0},          // FADD R5, R4, c[3][0x0]
+    Instruction{0x00067a02, Uniform(0xc), 0x00000f00, 0}, // MOV R6, c[3][0xc]
+    Instruction{0x06077a21, Uniform(0x4), 0, 0},          // FADD R7, R6, c[3][0x4]
+    Instruction{0x00007802, 0, 0x00000f00, 0},            // MOV R0, 0
+    Instruction{0x00017802, 0x3f800000, 0x00000f00, 0},   // MOV R1, 1.0
+    StageBufferWrite(Region::Attributes, 0x000, 4),                     // x of vertices 0 to 3
+    StageBufferWrite(Region::Attributes, 0x004, 5),
+    StageBufferWrite(Region::Attributes, 0x008, 4),
+    StageBufferWrite(Region::Attributes, 0x00c, 5),
+    StageBufferWrite(Region::Attributes, 0x080, 6), // y
+    StageBufferWrite(Region::Attributes, 0x084, 6),
+    StageBufferWrite(Region::Attributes, 0x088, 7),
+    StageBufferWrite(Region::Attributes, 0x08c, 7),
+    StageBufferWrite(Region::Attributes, 0x100, 0), // z
+    StageBufferWrite(Region::Attributes, 0x104, 0),
+    StageBufferWrite(Region::Attributes, 0x108, 0),
+    StageBufferWrite(Region::Attributes, 0x10c, 0),
+    StageBufferWrite(Region::Attributes, 0x180, 1), // w
+    StageBufferWrite(Region::Attributes, 0x184, 1),
+    StageBufferWrite(Region::Attributes, 0x188, 1),
+    StageBufferWrite(Region::Attributes, 0x18c, 1),
+    // Two primitives: 0, 1, 2 and 2, 1, 3
+    Instruction{0x00017802, 1, 0x00000f00, 0},
+    Instruction{0x00027802, 2, 0x00000f00, 0},
+    Instruction{0x00037802, 3, 0x00000f00, 0},
+    StageBufferWrite(Region::Count, 3, 2),
+    StageBufferWrite(Region::Indices, 4, 0),
+    StageBufferWrite(Region::Indices, 5, 1),
+    StageBufferWrite(Region::Indices, 6, 2),
+    StageBufferWrite(Region::Indices, 7, 2),
+    StageBufferWrite(Region::Indices, 8, 1),
+    StageBufferWrite(Region::Indices, 9, 3),
+    Exit,
+};
+
 std::vector<u8> Program(std::span<const Instruction> code, bool pixel) {
     Shader::ProgramHeader sph;
     std::memset(&sph, 0, sizeof(sph));
@@ -238,22 +290,34 @@ void Viewport(Commands& commands, f32 x, f32 y, f32 width, f32 height) {
                      std::bit_cast<u32>(y + height / 2), std::bit_cast<u32>(0.5f)});
 }
 
+/// Switch 2 programs are bound by address, in the pipeline's reserved words.
+void BindProgram(Commands& commands, Maxwell3D::Regs::ShaderType type, u64 offset) {
+    using Pipeline = Maxwell3D::Regs::Pipeline;
+    const u32 index = static_cast<u32>(type);
+    const u32 method = static_cast<u32>(MAXWELL3D_REG_INDEX(pipelines) +
+                                        index * sizeof(Pipeline) / sizeof(u32));
+    const u64 address = GpuBase + offset;
+    commands.Method(method, {1 | (index << 4)});
+    commands.Method(method + offsetof(Pipeline, reserved) / sizeof(u32),
+                    {static_cast<u32>(address >> 32), static_cast<u32>(address)});
+}
+
+/// The mesh program in the vertex program's place, or the vertex program.
+void UseMesh(Commands& commands, bool mesh) {
+    constexpr u32 Triangles = 4;
+    // SET_MESH_CONTROL, SET_MESH_SHADER_A (topology, four vertices, two primitives), _B (one
+    // thread) and SET_MESH_INIT_SHADER.
+    commands.Method(static_cast<u32>(Maxwell3D::Regs::MeshControl),
+                    {mesh ? 1u : 0u, Triangles | (4 << 4) | (2 << 13), 1 << 20, 0});
+    BindProgram(commands, Maxwell3D::Regs::ShaderType::VertexB,
+                mesh ? MeshProgramOffset : VertexProgramOffset);
+}
+
 Commands DrawSetup() {
     Commands commands = BindTarget();
-    using Pipeline = Maxwell3D::Regs::Pipeline;
     using ShaderType = Maxwell3D::Regs::ShaderType;
-    // Switch 2 programs are bound by address, in the pipeline's reserved words.
-    const auto bind_program = [&commands](ShaderType type, u64 offset) {
-        const u32 index = static_cast<u32>(type);
-        const u32 method = static_cast<u32>(MAXWELL3D_REG_INDEX(pipelines) +
-                                            index * sizeof(Pipeline) / sizeof(u32));
-        const u64 address = GpuBase + offset;
-        commands.Method(method, {1 | (index << 4)});
-        commands.Method(method + offsetof(Pipeline, reserved) / sizeof(u32),
-                        {static_cast<u32>(address >> 32), static_cast<u32>(address)});
-    };
-    bind_program(ShaderType::VertexB, VertexProgramOffset);
-    bind_program(ShaderType::Pixel, PixelProgramOffset);
+    BindProgram(commands, ShaderType::VertexB, VertexProgramOffset);
+    BindProgram(commands, ShaderType::Pixel, PixelProgramOffset);
 
     Maxwell3D::Regs::VertexAttribute attribute{};
     attribute.size.Assign(Maxwell3D::Regs::VertexAttribute::Size::Size_R32_G32);
@@ -292,7 +356,7 @@ Commands DrawSetup() {
 /// Draws a quad at pixel rectangle (x, y, width, height) in `color`, written to the constant
 /// buffer just before the draw.
 void Quad(Commands& commands, u32 x, u32 y, u32 width, u32 height, std::array<f32, 4> color,
-          bool indexed, u32 first) {
+          bool indexed, u32 first, bool mesh = false) {
     const f32 scale_x = 2.0f * static_cast<f32>(width) / FloatWidth;
     const f32 scale_y = 2.0f * static_cast<f32>(height) / FloatHeight;
     const f32 offset_x = 2.0f * static_cast<f32>(x) / FloatWidth - 1.0f;
@@ -303,7 +367,9 @@ void Quad(Commands& commands, u32 x, u32 y, u32 width, u32 height, std::array<f3
                      std::bit_cast<u32>(offset_x), std::bit_cast<u32>(offset_y),
                      std::bit_cast<u32>(color[0]), std::bit_cast<u32>(color[1]),
                      std::bit_cast<u32>(color[2]), std::bit_cast<u32>(color[3])});
-    if (indexed) {
+    if (mesh) {
+        commands.Method(MAXWELL3D_REG_INDEX(vertex_buffer.first), {0, 1}); // One workgroup
+    } else if (indexed) {
         commands.Method(MAXWELL3D_REG_INDEX(index_buffer.first), {first, 6});
     } else {
         commands.Method(MAXWELL3D_REG_INDEX(vertex_buffer.first), {first, 6});
@@ -314,8 +380,9 @@ void Quad(Commands& commands, u32 x, u32 y, u32 width, u32 height, std::array<f3
 }
 
 /// Draws [first, last) of one frame's overlapping quads with state changes and clears between
-/// them. The seed carries the frame's quads from one part to the next.
-Commands DrawFrame(u32 frame, u32 first, u32 last, u32& seed) {
+/// them. The seed carries the frame's quads from one part to the next. With `with_mesh` a mesh
+/// program draws eight of every sixteen, to the same picture.
+Commands DrawFrame(u32 frame, u32 first, u32 last, u32& seed, bool with_mesh = false) {
     Commands commands = frame == 0 && first == 0 ? DrawSetup() : Commands{};
     if (first == 0) {
         commands.Method(MAXWELL3D_REG_INDEX(depth_test_enable), {0});
@@ -330,7 +397,12 @@ Commands DrawFrame(u32 frame, u32 first, u32 last, u32& seed) {
     const Rect scissor{32 + frame * 8, 24, 200, 120};
     const Rect dark{184, 88, 248, 136};
     const Rect light{8, 8, 72, 56};
+    bool mesh = false;
     for (u32 draw = first; draw < last; ++draw) {
+        if (with_mesh && mesh != (draw % 16 >= 8)) {
+            mesh = !mesh;
+            UseMesh(commands, mesh);
+        }
         switch (draw) {
         case 80:
             commands.Clear({0.0f, 0.0f, 0.0f, 1.0f}, &dark);
@@ -367,14 +439,17 @@ Commands DrawFrame(u32 frame, u32 first, u32 last, u32& seed) {
             static_cast<f32>(rgb & 0xff) / 255.0f, static_cast<f32>((rgb >> 8) & 0xff) / 255.0f,
             static_cast<f32>((rgb >> 16) & 0xff) / 255.0f, draw >= 150 && draw < 200 ? 0.5f : 1.0f};
         const bool indexed = draw % 3 == 0;
-        Quad(commands, x, y, width, height, color, indexed, indexed ? (draw % 2) * 6 : 0);
+        Quad(commands, x, y, width, height, color, indexed, indexed ? (draw % 2) * 6 : 0, mesh);
+    }
+    if (mesh) {
+        UseMesh(commands, false);
     }
     return commands;
 }
 
-Commands DrawFrame(u32 frame) {
+Commands DrawFrame(u32 frame, bool with_mesh) {
     u32 seed = 0x9e3779b9u * (frame + 1);
-    return DrawFrame(frame, 0, DrawsPerFrame, seed);
+    return DrawFrame(frame, 0, DrawsPerFrame, seed, with_mesh);
 }
 
 // The game sample: what a frame uses is not touched before the GPU is done with it.
@@ -440,7 +515,7 @@ bool WriteSampleTrace(const std::filesystem::path& path) {
     return writer.Finish();
 }
 
-bool WriteDrawSampleTrace(const std::filesystem::path& path) {
+bool WriteDrawSampleTrace(const std::filesystem::path& path, bool with_mesh) {
     Writer writer{path};
     if (!writer.IsOpen()) {
         return false;
@@ -448,11 +523,14 @@ bool WriteDrawSampleTrace(const std::filesystem::path& path) {
     WriteSampleSnapshot(writer);
     writer.WriteMemory(PhysicalBase + VertexProgramOffset, Program(VertexProgram, false));
     writer.WriteMemory(PhysicalBase + PixelProgramOffset, Program(PixelProgram, true));
+    if (with_mesh) {
+        writer.WriteMemory(PhysicalBase + MeshProgramOffset, Program(MeshProgram, false));
+    }
     writer.WriteMemory(PhysicalBase + VertexOffset, AsBytes(Vertices));
     writer.WriteMemory(PhysicalBase + IndexOffset, AsBytes(Indices));
     constexpr u64 Frame = 16'666'667;
     for (u32 frame = 0; frame < DrawFrames; ++frame) {
-        Submit(writer, PushOffset + frame * FramePushSize, DrawFrame(frame));
+        Submit(writer, PushOffset + frame * FramePushSize, DrawFrame(frame, with_mesh));
         Present(writer, TargetOffset, Frame * (frame + 1));
     }
     return writer.Finish();

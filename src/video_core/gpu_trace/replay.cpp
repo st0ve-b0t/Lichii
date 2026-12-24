@@ -178,7 +178,9 @@ struct Shot {
 class Replayer {
 public:
     Replayer(Core::System& system_, const ReplayOptions& options_)
-        : system{system_}, options{options_}, reader{options_.trace} {}
+        : system{system_}, options{options_},
+          pace{options_.pace.value_or(options_.bench ? Pace::Guest : Pace::Ordered)},
+          reader{options_.trace} {}
 
     ~Replayer() {
         Shutdown();
@@ -217,6 +219,7 @@ private:
 
     Core::System& system;
     const ReplayOptions& options;
+    Pace pace;
     Reader reader;
 
     nlohmann::json config;
@@ -235,6 +238,7 @@ private:
 
     std::unique_ptr<HeadlessWindow> window;
     bool powered = false;
+    bool started = false; ///< The GPU thread runs: only then is there one to wait for
     std::unique_ptr<Kernel::KProcess> process;
     Core::Asid asid{};
     std::unordered_map<u32, std::shared_ptr<Tegra::MemoryManager>> memory_managers;
@@ -287,11 +291,16 @@ bool Replayer::Run(std::string& error) {
     if (!ReadSnapshot(error) || !BringUp(error) || !Stream(error)) {
         return false;
     }
+    if (options.bench && (measured_from == 0 || measured_to <= measured_from)) {
+        error = fmt::format("nothing to time: {} presents, {} of them warm-up (--warmup)", presents,
+                            options.warmup);
+        return false;
+    }
     nlohmann::json summary;
     summary["trace"] = options.trace.filename().string();
     summary["program_id"] = fmt::format("{:016X}", program_id);
     summary["renderer"] = system.GPU().Renderer().GetDeviceVendor();
-    summary["pace"] = PaceName(options.pace);
+    summary["pace"] = PaceName(pace);
     if (options.bench) {
         summary["bench"] = BenchSummary();
     }
@@ -438,8 +447,20 @@ bool Replayer::InitializeSystem(std::string& error) {
         error = "the trace has two config records";
         return false;
     }
+    // Before anything is started, so that a refusal has nothing to stop.
+    if (!config.value("guest_order", false) && pace != Pace::Ordered && pace != Pace::Free) {
+        if (options.pace) {
+            error = fmt::format("pace {} needs a trace recorded in guest order "
+                                "(EDEN_NX2_GPU_TRACE_GUEST_ORDER=1). This one replays in pace "
+                                "ordered or free",
+                                PaceName(pace));
+            return false;
+        }
+        LOG_WARNING(HW_GPU, "GPU trace: not recorded in guest order, replaying in pace free");
+        pace = Pace::Free;
+    }
     const bool switch2 = config.value("switch2", true);
-    if (options.pace != Pace::Ordered && config.contains("settings")) {
+    if (pace != Pace::Ordered && config.contains("settings")) {
         ApplySettings(config["settings"].get<std::map<std::string, std::string>>());
         // Every run draws all of a frame, also before the pipelines are built.
         Settings::values.use_asynchronous_shaders.SetValue(false);
@@ -482,12 +503,6 @@ bool Replayer::BringUp(std::string& error) {
         error = "the trace has no config record";
         return false;
     }
-    const bool in_guest_order = config.value("guest_order", false);
-    if (!in_guest_order && options.pace != Pace::Ordered && options.pace != Pace::Free) {
-        error = "this pace needs a trace recorded in guest order (EDEN_NX2_GPU_TRACE_GUEST_ORDER=1)";
-        return false;
-    }
-
     // The SMMU translates through a process page table: one whose addresses are physical offsets.
     process = std::make_unique<Kernel::KProcess>(system.Kernel());
     auto& table = process->GetPageTable().GetImpl();
@@ -538,6 +553,7 @@ bool Replayer::BringUp(std::string& error) {
     }
 
     system.GPU().Start();
+    started = true;
     if (!states.empty()) {
         std::promise<void> rebound;
         system.GPU().RunInOrder([this, &rebound] {
@@ -650,7 +666,7 @@ bool Replayer::Writes(Record&& record, std::string& error) {
             source += range.words;
         }
     };
-    if (options.pace != Pace::Ordered) {
+    if (pace != Pace::Ordered) {
         // As a guest thread stores it, through the page table the caches mark their pages in.
         const Timer timer{*this, WritesAndSubmits};
         auto& memory = process->GetMemory();
@@ -692,7 +708,7 @@ bool Replayer::ReachSyncpoint(u32 id, u32 value) {
 
 /// Timed: sleeps until as long after the last wait as the guest took.
 void Replayer::KeepTime(u64 recorded_ns) {
-    if (options.pace != Pace::Timed || recorded_ns <= anchor_recorded) {
+    if (pace != Pace::Timed || recorded_ns <= anchor_recorded) {
         return;
     }
     const Timer timer{*this, Sleeps};
@@ -718,7 +734,7 @@ void Replayer::GuestMark(const Record& record) {
     const auto& mark = record.As<GuestMarkRecord>();
     mark_time = mark.time_ns;
     KeepTime(mark.time_ns);
-    if (options.pace != Pace::Strict) {
+    if (pace != Pace::Strict) {
         return;
     }
     const Timer timer{*this, Progress};
@@ -741,7 +757,7 @@ void Replayer::GuestMark(const Record& record) {
 }
 
 void Replayer::GuestWait(const GuestWaitRecord& wait) {
-    if (options.pace == Pace::Free) {
+    if (pace == Pace::Free) {
         return;
     }
     {
@@ -755,7 +771,7 @@ void Replayer::GuestWait(const GuestWaitRecord& wait) {
 }
 
 void Replayer::GuestRead(const GuestReadRecord& read) {
-    if (options.pace == Pace::Free) {
+    if (pace == Pace::Free) {
         return;
     }
     KeepTime(read.time_ns);
@@ -857,7 +873,7 @@ bool Replayer::Present(const Record& record, std::string& error) {
             return false;
         }
     }
-    if (options.pace == Pace::Ordered) {
+    if (pace == Pace::Ordered) {
         // A composite runs at the GPU thread's next tick, which can come before commands still
         // queued: let those finish first, as they had when the present was recorded.
         std::promise<void> drained;
@@ -892,7 +908,7 @@ bool Replayer::Present(const Record& record, std::string& error) {
     }
     system.GPU().RequestComposite(std::move(configs), std::move(nv_fences),
                                   [counter = composited] { counter->Add(); });
-    if (options.pace == Pace::Ordered && !FinishShot(error)) {
+    if (pace == Pace::Ordered && !FinishShot(error)) {
         return false;
     }
     ++presents;
@@ -963,10 +979,6 @@ nlohmann::json Replayer::BenchSummary() const {
     result["warmup"] = options.warmup;
     result["timeouts"] = timeouts;
     const auto times = composited->Times();
-    if (measured_from == 0 || measured_to <= measured_from) {
-        result["error"] = "the trace has too few presents behind the warm-up";
-        return result;
-    }
     std::vector<double> ms;
     for (size_t i = measured_from; i < measured_to; ++i) {
         ms.push_back(std::chrono::duration<double, std::milli>(times[i] - times[i - 1]).count());
@@ -1008,7 +1020,7 @@ nlohmann::json Replayer::BenchSummary() const {
 bool Replayer::Stream(std::string& error) {
     auto& gpu = system.GPU();
     std::optional<ReadAhead> read_ahead;
-    if (options.pace != Pace::Ordered) {
+    if (pace != Pace::Ordered) {
         read_ahead.emplace(reader, options.read_ahead);
         read_ahead->WaitUntilFull();
     }
@@ -1045,7 +1057,7 @@ bool Replayer::Stream(std::string& error) {
                 error = "a memory record names a missing blob or lies outside guest memory";
                 return false;
             }
-            if (options.pace != Pace::Ordered) {
+            if (pace != Pace::Ordered) {
                 process->GetMemory().WriteBlock(memory.physical_address, it->second->data(),
                                                 it->second->size());
                 break;
@@ -1063,17 +1075,17 @@ bool Replayer::Stream(std::string& error) {
             }
             break;
         case RecordType::GuestMark:
-            if (options.pace != Pace::Ordered) {
+            if (pace != Pace::Ordered) {
                 GuestMark(*record);
             }
             break;
         case RecordType::GuestWait:
-            if (options.pace != Pace::Ordered && HasPayload(*record, sizeof(GuestWaitRecord))) {
+            if (pace != Pace::Ordered && HasPayload(*record, sizeof(GuestWaitRecord))) {
                 GuestWait(record->As<GuestWaitRecord>());
             }
             break;
         case RecordType::GuestRead:
-            if (options.pace != Pace::Ordered && HasPayload(*record, sizeof(GuestReadRecord))) {
+            if (pace != Pace::Ordered && HasPayload(*record, sizeof(GuestReadRecord))) {
                 GuestRead(record->As<GuestReadRecord>());
             }
             break;
@@ -1105,7 +1117,7 @@ bool Replayer::Stream(std::string& error) {
                 return false;
             }
             const auto map = record->As<SmmuMapRecord>();
-            if (options.pace != Pace::Ordered) {
+            if (pace != Pace::Ordered) {
                 // The guest may store to them before the GPU thread gets to the map.
                 MapGuestPages(map);
                 gpu.RunInOrder([this, map] { MapSmmu(map); }, true);
@@ -1188,7 +1200,9 @@ void Replayer::Shutdown() {
         return;
     }
     powered = false;
-    (void)system.GPU().WaitForIdle();
+    if (started) {
+        (void)system.GPU().WaitForIdle();
+    }
     channels.clear();
     system.ShutdownMainProcess();
     memory_managers.clear();

@@ -49,7 +49,8 @@ struct ReplayOptions {
     u32 record_presents = 0;
     bool record_guest_order = false;
 
-    Pace pace = Pace::Ordered;
+    /// Unset: Ordered, or with `bench` Guest, or Free if the trace is not in guest order.
+    std::optional<Pace> pace;
     /// Presents the guest may be ahead of the composited ones.
     u32 in_flight = 2;
     /// Times the frames after `warmup` and writes no pictures.

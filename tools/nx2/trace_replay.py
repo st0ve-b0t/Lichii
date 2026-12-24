@@ -195,11 +195,12 @@ def check(cli, corpus_path, traces_dir, out, require):
         extra = [] if start is None else ["--record", str(work / "recorded.lxtrace"),
                                           "--record-from", str(start)]
         environment = entry.get("environment")
-        result = replay(cli, trace, work / "frames", extra, environment)
+        arguments = entry.get("arguments", [])
+        result = replay(cli, trace, work / "frames", [*extra, *arguments], environment)
         device = device_class(result.get("renderer", ""))
         if start is not None:
-            again = replay(cli, work / "recorded.lxtrace", work / "recorded",
-                           environment=environment)
+            again = replay(cli, work / "recorded.lxtrace", work / "recorded", arguments,
+                           environment)
             tail = [frame["hash"] for frame in result["frames"]][start:]
             if [frame["hash"] for frame in again["frames"]] != tail:
                 print(f"{trace_id}: FAIL, the trace recorded from present {start} replays to "

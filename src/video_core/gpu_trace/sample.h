@@ -17,7 +17,8 @@ bool WriteSampleTrace(const std::filesystem::path& path);
 /// Writes a synthetic trace of 3D draws on the same channel: four frames of a few hundred
 /// overlapping quads (indexed and not) from Switch 2 programs, with constant buffer updates,
 /// scissor, blend, color mask and viewport changes and clears between them, each presented.
-bool WriteDrawSampleTrace(const std::filesystem::path& path);
+/// With `with_mesh` a mesh program draws half of the quads, and the frames are the same.
+bool WriteDrawSampleTrace(const std::filesystem::path& path, bool with_mesh = false);
 
 /// The draw trace with new vertex and index data written before every eighth of a frame, so the
 /// buffer cache uploads between draws.
