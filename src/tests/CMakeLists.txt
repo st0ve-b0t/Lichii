@@ -303,6 +303,7 @@ add_executable(tests
     video_core/vk_staging_buffer_pool.cpp
     video_core/vk_typeless_storage_view.cpp
     video_core/vk_framebuffer_clear.cpp
+    video_core/vk_hoist_slot.cpp
     video_core/pipeline_layout_cache.cpp
     video_core/shader_precache.cpp
     video_core/shader_object_pool.cpp
@@ -440,6 +441,7 @@ add_executable(tests
     video_core/turing_macro_ram.cpp
     video_core/ab_cycle.cpp
     video_core/nx2_timed_test.cpp
+    video_core/nx2_delay_probe.cpp
     video_core/back_draw_costs.cpp
     video_core/late_read_counts.cpp
     video_core/pending_reports.cpp

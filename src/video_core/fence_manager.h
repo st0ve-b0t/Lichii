@@ -30,6 +30,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/nx2_async_readback.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/rasterizer_interface.h"
@@ -589,6 +590,13 @@ private:
                        (fences.front()->IsStubbed() || IsFenceSignaled(fences.front()))) {
                     take_front();
                 }
+            }
+            if (VideoCommon::DelayProbe::Switch<VideoCommon::DelayProbe::Place::Releases>().On() &&
+                std::ranges::any_of(batch,
+                                    [](const Released& r) { return !r.fence->IsStubbed(); })) {
+                // Fences passed meanwhile wait for the next batch: each lands one to two delays
+                // late, never less.
+                VideoCommon::DelayProbe::Delay(VideoCommon::DelayProbe::Place::Releases);
             }
             if (!batch.empty()) {
                 VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);

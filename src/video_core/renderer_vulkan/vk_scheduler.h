@@ -47,7 +47,9 @@ namespace Vulkan {
 class CommandPool;
 class Device;
 class Framebuffer;
+class GpuDelay;
 class GraphicsPipeline;
+class MemoryAllocator;
 class StateTracker;
 class UploadBatch;
 
@@ -210,6 +212,11 @@ public:
     /// at the slot, before that pass, so they need not end it.
     void OpenHoistSlot();
 
+    /// Whether every render pass begins with a slot, not only one that OpenHoistSlot precedes.
+    void KeepHoistSlots(bool keep) noexcept {
+        keep_hoist_slots = keep;
+    }
+
     /// Drops the slot: what is recorded next may write what a hoisted command would read.
     void CloseHoistSlot() {
         JoinRecorders();
@@ -312,6 +319,9 @@ public:
     }
 
     // Registers a callback to perform on queue submission.
+    /// Lets EDEN_NX2_DELAY_GPU add work to each submission.
+    void AddGpuDelay(MemoryAllocator& allocator);
+
     void RegisterOnSubmit(std::function<void()>&& func) {
         on_submit = std::move(func);
     }
@@ -361,6 +371,9 @@ public:
         if (Common::DkbFrameTrace::GpuSitesEnabled()) {
             RecordSiteMarker(location);
         }
+        if (pass_table_on && !state.renderpass) {
+            RecordPassTableSite(location);
+        }
         const auto wrap = [&](std::span<const T> span) {
             return [fn = build_cmd(span)](vk::CommandBuffer cmdbuf) { fn(cmdbuf); };
         };
@@ -402,6 +415,9 @@ public:
         if (Common::DkbFrameTrace::GpuSitesEnabled()) {
             RecordSiteMarker(location);
         }
+        if (pass_table_on && !state.renderpass) {
+            RecordPassTableSite(location);
+        }
         const auto wrap = [&](std::span<const T1> s1, std::span<const T2> s2) {
             return [fn = build_cmd(s1, s2)](vk::CommandBuffer cmdbuf) { fn(cmdbuf); };
         };
@@ -442,6 +458,9 @@ public:
         ++record_serial;
         if (Common::DkbFrameTrace::GpuSitesEnabled()) {
             RecordSiteMarker(location);
+        }
+        if (pass_table_on && !state.renderpass) {
+            RecordPassTableSite(location);
         }
         if (chunk->Record(c)) {
             return;
@@ -601,6 +620,7 @@ private:
     std::shared_ptr<std::vector<HoistedCommand>> hoist_slot;
     u64 hoist_pass_serial{};   ///< render_pass_serial of the pass the slot precedes
     u64 hoist_record_serial{}; ///< record_serial right after the slot was recorded
+    bool keep_hoist_slots{};   ///< KeepHoistSlots
     bool hoist_awaits_pass{};  ///< The pass after the slot has not begun yet
     u64 record_serial{};    ///< Commands recorded
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
@@ -830,7 +850,7 @@ private:
             work();
             return;
         }
-        PassTableStamp(cmdbuf, {});
+        PassTableSite(cmdbuf, VideoCommon::GpuPassTable::AfterDispatch);
         work();
         PassTableStamp(cmdbuf, {.kind = VideoCommon::GpuPassTable::Kind::Dispatch,
                                 .width = size[0],
@@ -838,7 +858,13 @@ private:
                                 .depth = size[2],
                                 .shader = hash});
     }
-    void PassTableStamp(vk::CommandBuffer cmdbuf, const VideoCommon::GpuPassTable::Key& key);
+    void PassTableStamp(vk::CommandBuffer cmdbuf, const VideoCommon::GpuPassTable::Key& key,
+                        VideoCommon::GpuPassTable::Site ended_by = {});
+    /// Before a command recorded outside a render pass: a marker that calls PassTableSite.
+    void RecordPassTableSite(std::source_location location);
+    /// Worker thread: what follows was recorded at `site`. Stamps what ran since the last stamp
+    /// for the place before it.
+    void PassTableSite(vk::CommandBuffer cmdbuf, VideoCommon::GpuPassTable::Site site);
     /// Adds the sampled frame to the table and logs the table every 10 s.
     void ReportPassTable(const std::vector<u64>& submission_begin,
                          const std::vector<u64>& submission_end);
@@ -935,6 +961,11 @@ private:
     u32 trace_pass_count{};
     static constexpr u32 PassTableMaxStamps = 8192;
     vk::QueryPool pass_table_pool;
+    /// Whether the pool was made: also read where commands are recorded.
+    bool pass_table_on{};
+    VideoCommon::GpuPassTable::Site pass_table_site{};
+    /// Recording thread: what ends the open render pass.
+    VideoCommon::GpuPassTable::Site pass_table_end{};
     std::vector<VideoCommon::GpuPassTable::Stamp> pass_table_stamps;
     /// The render pass open in a sampled submission.
     std::optional<VideoCommon::GpuPassTable::Key> pass_table_pass;
@@ -983,6 +1014,7 @@ private:
     std::unique_ptr<CommandChunk> chunk;
     u64 chunks_sent{}; ///< Under queue_mutex
     std::function<void()> on_submit;
+    std::unique_ptr<GpuDelay> gpu_delay; ///< The worker's
 
     State state;
     u64 recording_epoch = 0;
