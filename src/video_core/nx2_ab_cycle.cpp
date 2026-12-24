@@ -478,6 +478,12 @@ Cycle::Cycle(Plan plan_, std::span<const Switch> switches_, const Options& optio
                     options.delay));
 }
 
+Cycle::~Cycle() {
+    for (size_t index = 0; index < switches.size(); ++index) {
+        switches[index].get().Set(((plan.configurations[0].on >> index) & 1) != 0);
+    }
+}
+
 double Cycle::Seconds(u64 ns) const {
     return static_cast<double>(ns - first_ns) / 1e9;
 }

@@ -504,3 +504,18 @@ TEST_CASE("AbCycle: it waits for the spot and starts over in another", "[video_c
     CHECK(game.Row("UPLOAD_RUNS").find("slices") == std::string::npos);
     CHECK(game.Lines("END of results") >= 2);
 }
+
+TEST_CASE("AbCycle: the end of a cycle puts the switches back", "[video_core]") {
+    const RestoreSwitches restore;
+    const u32 base = Bit("EDEN_NX2_UPLOAD_RUNS");
+    {
+        const Cycle cycle{Parse("ZPASS_KEEPS", base), Vulkan::ab_switches, {},
+                          [](const std::string&) {}};
+        for (const Switch& entry : Vulkan::ab_switches) {
+            entry.get().Set(true);
+        }
+    }
+    for (size_t index = 0; index < Vulkan::ab_switches.size(); ++index) {
+        CHECK(Vulkan::ab_switches[index].get().On() == (((base >> index) & 1) != 0));
+    }
+}

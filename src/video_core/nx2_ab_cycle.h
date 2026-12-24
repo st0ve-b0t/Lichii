@@ -164,6 +164,11 @@ class Cycle {
 public:
     Cycle(Plan plan, std::span<const Switch> switches, const Options& options,
           std::function<void(const std::string&)> log);
+    /// Puts the switches back as they were at launch, for the next game in this process. The GPU
+    /// threads have stopped by then.
+    ~Cycle();
+    Cycle(const Cycle&) = delete;
+    Cycle& operator=(const Cycle&) = delete;
 
     /// Once a frame. Returns the switches to turn on when they have to change now: the caller sets
     /// them where nothing runs that reads them, and calls Flipped there.

@@ -955,6 +955,7 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(nullptr, nullptr);
     if (ab_cycle) {
         ab_cycle->Report("RESULTS at the end");
+        ab_cycle.reset(); // puts the switches back
     }
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
