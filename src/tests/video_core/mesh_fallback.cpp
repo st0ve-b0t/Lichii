@@ -21,6 +21,7 @@
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
+#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/mesh_fallback_limits.h"
 
 namespace {
@@ -468,6 +469,27 @@ TEST_CASE("Mesh fallback reserves auxiliary storage buffers in the descriptor se
     // No limit is represented by zero. Reject huge inputs without addition overflow.
     REQUIRE(FitsStorageBufferSetLimit(200, 4, 0));
     REQUIRE_FALSE(FitsStorageBufferSetLimit((std::numeric_limits<size_t>::max)(), 4, 8));
+}
+
+TEST_CASE("Mesh fallback draws past the buffer limits are known before they are sent",
+          "[video_core][mesh_fallback]") {
+    using Vulkan::PlanMeshFallback;
+
+    // Mesh only: split into chunks, whatever the arguments would take.
+    constexpr auto mesh = PlanMeshFallback(1000, false, 100, 40, 64, 25);
+    STATIC_REQUIRE(mesh.has_value());
+    STATIC_REQUIRE(mesh->groups_per_chunk == 10);
+    STATIC_REQUIRE(PlanMeshFallback(39, false, 4, 40, 4, 100).has_value());
+    STATIC_REQUIRE_FALSE(PlanMeshFallback(1000, false, 1001, 40, 64, 1).has_value());
+
+    // With tasks every chunk has arguments of its own: 3 chunks, 2 * 64 + 40 bytes.
+    constexpr auto task = PlanMeshFallback(1000, true, 100, 40, 64, 25);
+    STATIC_REQUIRE(task.has_value());
+    STATIC_REQUIRE(task->args_stride == 64);
+    STATIC_REQUIRE(task->args_size == 168);
+    STATIC_REQUIRE_FALSE(PlanMeshFallback(39, true, 4, 40, 4, 1).has_value());
+    STATIC_REQUIRE(PlanMeshFallback(1000, true, 1000, 40, 64, 16).has_value());
+    STATIC_REQUIRE_FALSE(PlanMeshFallback(1000, true, 1000, 40, 64, 17).has_value());
 }
 
 namespace {

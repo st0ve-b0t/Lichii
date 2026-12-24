@@ -343,8 +343,8 @@ public:
     /// INVAL_E, f5afca4c9's GATHER_E).
     /// EDEN_NX2_RENDER_QUERY_FLUSH_E (needs EDEN_NX2_RENDER_UNLEND=1): any thread. The query
     /// cache tracks the reports still to land, and the back flushes only a range with one.
-    /// EDEN_NX2_RENDER_UNLEND_MESH (needs EDEN_NX2_RENDER_UNLEND=1): native task/mesh draws go
-    /// unlent.
+    /// EDEN_NX2_RENDER_UNLEND_MESH (needs EDEN_NX2_RENDER_UNLEND=1): task/mesh draws go unlent,
+    /// native or on the compute fallback.
     /// EDEN_NX2_RENDER_SOFT_RELEASE_E (needs EDEN_NX2_RENDER_UNLEND=1): unforced fence releases
     /// return on the back.
     [[nodiscard]] static bool SoftReleasesOnBack() {
@@ -496,7 +496,7 @@ public:
     void NoteUnlentClearView() {
         clears.view_differences.fetch_add(1, std::memory_order_relaxed);
     }
-    /// GPURender: an unlent draw on an emulated mesh pipeline, skipped (must be 0).
+    /// GPURender: an unlent draw on an emulated mesh pipeline.
     void NoteUnlentEmulatedMesh() {
         unlent_emulated_mesh.fetch_add(1, std::memory_order_relaxed);
     }

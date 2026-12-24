@@ -2165,7 +2165,7 @@ void GpuSplit::RenderLoop() {
                  query_sync.missing.load(std::memory_order_relaxed));
     }
     if (unlend_mesh) {
-        LOG_INFO(HW_GPU, "GPU render unlent mesh draws: must be 0: {} on an emulated mesh pipeline",
+        LOG_INFO(HW_GPU, "GPU render unlent mesh draws: {} on the compute fallback",
                  unlent_emulated_mesh.load(std::memory_order_relaxed));
     }
     if (unlend_clear) {

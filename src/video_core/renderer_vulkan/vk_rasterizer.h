@@ -27,6 +27,7 @@
 #include "video_core/oot_network.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
@@ -604,7 +605,10 @@ private:
     void ReadMeshEmulationProbe();
     MeshBuffers mesh_buffers;
     bool mesh_chunking_logged{};
-    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed);
+    /// Any thread: how PrepareMeshEmulation splits the draw, nothing if it can't be drawn.
+    [[nodiscard]] std::optional<MeshFallbackPlan> PlanMeshEmulation(
+        const GraphicsPipeline& pipeline, u32 groups) const;
+    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups);
 
     /// Fast draw (nx2_fast_draw.h): what the last recorded draw left bound.
     struct ReusableDraw {

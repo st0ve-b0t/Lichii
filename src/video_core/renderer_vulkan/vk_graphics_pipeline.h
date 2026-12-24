@@ -339,7 +339,7 @@ public:
         return handle_cbuf_ranges[stage][slot];
     }
     /// Whether the pipeline's draws can go unlent: built, no texture or image buffers. Task and
-    /// mesh pipelines need EDEN_NX2_RENDER_UNLEND_MESH and native mesh shaders (the rasterizer).
+    /// mesh pipelines need EDEN_NX2_RENDER_UNLEND_MESH (the rasterizer).
     [[nodiscard]] bool CanUnlend() const noexcept {
         if (can_unlend_fast.load(std::memory_order_relaxed)) [[likely]] {
             return true;
