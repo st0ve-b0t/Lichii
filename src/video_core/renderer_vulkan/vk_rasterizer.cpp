@@ -557,6 +557,18 @@ void RasterizerVulkan::ReleaseMeshEmulationBuffers() {
     }
 }
 
+std::optional<MeshFallbackPlan> RasterizerVulkan::PlanMeshEmulation(
+    const GraphicsPipeline& pipeline, u32 groups) const {
+    const bool has_task{pipeline.MeshEmulationHasTask()};
+    return PlanMeshFallback(
+        MeshFallbackBufferLimit(device.GetMaxStorageBufferRange()), has_task,
+        has_task ? u64{pipeline.MeshEmulationPayloadStride()} * sizeof(u32)
+                 : pipeline.MeshEmulationBlockBytes(),
+        Shader::Backend::SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32),
+        device.GetStorageBufferAlignment(),
+        (std::min)(groups, device.GetMaxComputeWorkGroupCount()[0]));
+}
+
 bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups) {
     namespace SPIRV = Shader::Backend::SPIRV;
     groups = (std::min)(groups, device.GetMaxComputeWorkGroupCount()[0]);
@@ -587,22 +599,16 @@ bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 grou
         pipeline.SetMeshEmulationChunks({});
         return true;
     }
+    const std::optional<MeshFallbackPlan> plan{PlanMeshEmulation(pipeline, groups)};
+    if (!plan) {
+        return false;
+    }
+    const auto [groups_per_chunk, args_stride, args_size] = *plan;
     const bool has_task{pipeline.MeshEmulationHasTask()};
     const u64 limit{MeshFallbackBufferLimit(device.GetMaxStorageBufferRange())};
     const u64 block_bytes{pipeline.MeshEmulationBlockBytes()};
     const u64 payload_bytes{u64{pipeline.MeshEmulationPayloadStride()} * sizeof(u32)};
-    const u32 groups_per_chunk{
-        MeshFallbackGroupsPerChunk(limit, has_task ? payload_bytes : block_bytes)};
     constexpr u64 args_bytes{SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32)};
-    if (groups_per_chunk == 0 || (has_task && limit < args_bytes)) {
-        return false;
-    }
-    const u64 args_stride{Common::AlignUp(
-        args_bytes, (std::max)(device.GetStorageBufferAlignment(), VkDeviceSize{sizeof(u32)}))};
-    const u64 args_size{u64{(groups - 1) / groups_per_chunk} * args_stride + args_bytes};
-    if (has_task && args_size > limit) {
-        return false;
-    }
     if (groups > groups_per_chunk && !mesh_chunking_logged) {
         mesh_chunking_logged = true;
         LOG_INFO(Render_Vulkan,
@@ -2307,6 +2313,11 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         return lend(pipeline != nullptr && pipeline->IsMeshPipeline() ? Reason::Mesh
                                                                       : Reason::NotBuilt);
     }
+    // Past the device's limits the draw is skipped, which a lend does before it binds anything:
+    // once the packet is made, GPURender has to play its buffer half.
+    if (pipeline->IsEmulatedMesh() && !PlanMeshEmulation(*pipeline, params.num_vertices)) {
+        return lend(Reason::Mesh);
+    }
     // Owed list words (Nx2ListIndirect) in the draw's buffers are patched in its packet, but
     // the back reads texture handles and storage buffer descriptors from the constant buffers
     // itself: one over an owed word would read its placeholder. Only the buffers it reads them
@@ -2563,9 +2574,11 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         }
     };
     if (emulated_mesh && !PrepareMeshEmulation(pipeline, draw.params.num_vertices)) {
+        // The back looked at the limits (PlanMeshEmulation), so this can't be. Go on without
+        // workgroups: the packet's uploads, arena stamp and uniforms are owed to later draws.
         VideoCommon::GpuSplit::Get().NoteUnlentFailed();
         TraceDrawFailure("mesh emulation buffer limit (unlent)");
-        return;
+        pipeline.SetMeshEmulationChunks({});
     }
     std::scoped_lock lock{texture_cache.mutex};
     bool configured;
