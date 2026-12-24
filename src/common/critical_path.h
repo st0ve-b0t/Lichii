@@ -7,6 +7,7 @@
 #include <source_location>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "common/common_types.h"
 
@@ -51,11 +52,14 @@ enum class Channel : u8 {
     Semaphore,      ///< A GPU semaphore was written, by address
     ReadRecorded,   ///< A read-back's copy was recorded, by its state's address
     Syncpoint,      ///< A syncpoint got to a value, by its address and that value
+    WakeFront,      ///< The position the front waits for was reached, or the back is quiet there
+    SpinMutex,      ///< A lock with sleeping waiters was released, by its address
+    FenceDone,      ///< A fence somebody waits for ran, by the waiter's flag
     // Any signal.
-    WakeFront,      ///< The position the front waits for was reached, or the back went quiet
-    WakeBack,       ///< The back was woken: new entries, or its idle hook was asked for
+    AskFlush,       ///< The back and GPURender were asked to submit what is deferred
+    WakeBack,       ///< The front woke the back for new entries
     WakeBackRender, ///< GPURender woke the back
-    WakeRender,     ///< GPURender was woken: a packet, or its flush hook was asked for
+    WakeRender,     ///< The back woke GPURender for a packet
     WakeFence,      ///< A fence was queued for the sleeping fencing thread
     FreeFrame,      ///< A presentation frame is free again
     QueueLock,      ///< The host queue's lock was released
@@ -69,15 +73,19 @@ enum class Site : u8 {
     FrontPendingCommand, ///< Channels suspended; ended by a guest command
     FrontPendingList,    ///< ...by the host GPU's copy of a command list
     FrontPendingRelease, ///< ...by a GPU release of the semaphore
-    FrontPendingWord,    ///< ...by the word in memory: a guest store, or a release that sent no wake
+    FrontPendingWord,    ///< ...by the word in memory: stored by a guest thread nobody knows
     FrontDrain,          ///< The back (or GPURender) has to reach a position; detail: DrainSite
     FrontSnapshot,       ///< A command list's copy
     BackQueue,           ///< No entries from the front
+    BackSpin,            ///< BackQueue, until it gave up polling and submitted what was deferred
+    BackAsked,           ///< BackQueue, until another thread asked for that
     BackJoin,            ///< GPURender has to catch up; detail: code site
     BackLend,            ///< GPURender runs a call for the back; detail: code site
     BackRoom,            ///< GPURender's ring is full
     BackReceived,        ///< Received: a position from the front
     RenderQueue,         ///< No packets from the back
+    RenderSpin,          ///< RenderQueue, as BackSpin
+    RenderAsked,         ///< RenderQueue, as BackAsked
     RenderReceived,      ///< Received: a packet from the back
     WorkerQueue,         ///< No chunks
     WorkerDrain,         ///< Something waits until the worker ran everything
@@ -91,6 +99,9 @@ enum class Site : u8 {
     SyncRequest,         ///< A guest thread waits for the GPU threads to run a request
     ReadRecorded,        ///< A read-back's copy has to be recorded
     Syncpoint,           ///< A syncpoint has to reach a value
+    SpinMutex,           ///< A cache lock (SpinRecursiveMutex) another thread holds
+    FenceDone,           ///< A fence made for it has to run
+    ListSync,            ///< The front's command list sync (sync_memory_operations)
     FenceQueue,          ///< The fencing thread has no fence
     PresentQueue,        ///< The present thread has no frame
     PresentFrame,        ///< No free presentation frame
@@ -154,6 +165,9 @@ void EndWait(Site site, u64 start, u64 value, u16 detail) noexcept;
 [[nodiscard]] u64 BeginWork() noexcept;
 void EndWork(Site site, u64 start, u64 value) noexcept;
 void Push(Event::Kind kind, u8 id, u64 value, u16 detail) noexcept;
+/// A signal made at `time` (Now), after everything the thread has noted.
+void PushSignal(Channel channel, u64 value, u64 time) noexcept;
+[[nodiscard]] u64 Now() noexcept;
 void SetPending() noexcept;
 void EndPending(Site site, u64 value) noexcept;
 void SetSvc(u32 svc) noexcept;
@@ -172,6 +186,10 @@ void GuestWaits(u32 thread) noexcept;
 void StartSession();
 /// Logs what there is and stops. The threads that record may still run.
 void StopSession();
+
+/// Tests: records without a session, and what the calling thread recorded.
+void StartRecordingForTest(bool on);
+[[nodiscard]] std::vector<Event> TakeEventsForTest();
 
 /// With a timed test (nx2_timed_test.h) only the time it measures is recorded.
 void SetMeasuring(bool on);
@@ -233,6 +251,10 @@ public:
     /// What it turned out to wait for.
     void For(u64 value_) noexcept {
         value = value_;
+    }
+    /// It ends for another reason than `site`'s.
+    void Became(Site site_) noexcept {
+        site = site_;
     }
 
 private:

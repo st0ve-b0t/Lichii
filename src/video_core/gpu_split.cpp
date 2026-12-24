@@ -1916,6 +1916,7 @@ void GpuSplit::RaisePlayed() {
     // A Dekker pair (Fritchii 5fc615545): the back stores "consumed" and then reads GPURender's
     // count, GPURender stores its count and then reads "consumed". Without the fence both could
     // read the other's old value and raise "played" short, and the front waits for good.
+    CriticalPath::PositionWatch::Move move{front_watch, PlayedReached()};
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const u64 target = std::min(consumed.load(std::memory_order_acquire), render_follower->Floor());
     u64 current = played.load(std::memory_order_relaxed);
@@ -1923,18 +1924,8 @@ void GpuSplit::RaisePlayed() {
            !played.compare_exchange_weak(current, target, std::memory_order_seq_cst)) {
     }
     if (current < target) {
-        TracePosition();
+        move.Done();
         NotifyFront();
-    }
-}
-
-void GpuSplit::TracePositionSlow() {
-    u64 target = trace_target.load(std::memory_order_acquire);
-    if (target != ~u64{0} &&
-        Reached(target, trace_on_engine.load(std::memory_order_relaxed),
-                std::memory_order_acquire) &&
-        trace_target.compare_exchange_strong(target, ~u64{0}, std::memory_order_acq_rel)) {
-        CriticalPath::Signal(CriticalPath::Channel::WakeFront, target);
     }
 }
 
@@ -1943,26 +1934,35 @@ GpuSplit::FrontWaitTrace::FrontWaitTrace(GpuSplit& split_, DrainSite site, u64 t
     : split{split_}, waiting{CriticalPath::Site::FrontDrain, target,
                              static_cast<u16>(static_cast<u32>(site) + 1)} {
     if (CriticalPath::Recording()) {
-        split.trace_on_engine.store(on_engine, std::memory_order_relaxed);
-        split.trace_target.store(target, std::memory_order_release);
+        split.front_watch.Begin(target, on_engine);
     }
 }
 
 GpuSplit::FrontWaitTrace::~FrontWaitTrace() {
     if (CriticalPath::Enabled()) {
-        split.trace_target.store(~u64{0}, std::memory_order_relaxed);
+        split.front_watch.End();
     }
+}
+
+void GpuSplit::StoreConsumed(u64 pos) {
+    CriticalPath::PositionWatch::Move move{front_watch, ConsumedReached()};
+    consumed.store(pos, std::memory_order_seq_cst);
+    move.Done();
 }
 
 bool GpuSplit::RaisePlayedAfterConsumed(u64 pos) {
     // The caller just stored "consumed": the fence orders that store before the reads of
     // GPURender's count (RaisePlayed). A seq_cst store alone doesn't: on AArch64 with RCpc
     // (LDAPR) the count's acquire load can complete before the store is visible.
+    CriticalPath::PositionWatch::Move move{front_watch, PlayedReached()};
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const u64 target = std::min(pos, render_follower->Floor());
     u64 current = played.load(std::memory_order_relaxed);
     while (current < target &&
            !played.compare_exchange_weak(current, target, std::memory_order_seq_cst)) {
+    }
+    if (current < target) {
+        move.Done();
     }
     return current < target;
 }
@@ -2097,8 +2097,6 @@ void GpuSplit::RenderLoop() {
         if (two_positions) {
             RaisePlayed();
         }
-        // The newest guest write op it played can be what the front waits for on the back's side.
-        TracePosition();
         ++packets;
         Nx2Profile::Report("GPU render thread");
     }
@@ -2563,13 +2561,17 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                                            .count()));
             }
             if (available == read_position) {
+                const bool asked = hook_requested.load(std::memory_order_relaxed);
                 hook_requested.store(false, std::memory_order_seq_cst);
                 // The front may already see everything consumed: Drain() waits for back_quiet
                 // too, so the deferred submit can't overlap whatever the front does next.
                 bool notified_front = false;
                 if (!is_quiet) {
                     idle.Pause();
+                    waiting.Became(asked ? CriticalPath::Site::BackAsked
+                                         : CriticalPath::Site::BackSpin);
                     waiting.Pause();
+                    waiting.Became(CriticalPath::Site::BackQueue);
                     if (!Posts(PostedOp::IdleHook)) {
                         WaitRender();
                     }
@@ -2577,7 +2579,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         idle_hook(idle_argument);
                     }
                     idle.Resume();
-                    CriticalPath::Signal(CriticalPath::Channel::WakeFront);
+                    CriticalPath::Signal(CriticalPath::Channel::WakeFront, read_position);
                     waiting.Resume();
                     back_quiet.store(true, std::memory_order_seq_cst);
                     is_quiet = true;
@@ -2606,6 +2608,10 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     !hook_requested.load(std::memory_order_seq_cst)) {
                     Count(g_acquire_stats.back_sleeps);
                     wake.wait(seen, std::memory_order_seq_cst);
+                }
+                if (CriticalPath::Recording() &&
+                    published.load(std::memory_order_acquire) == read_position) {
+                    waiting.Became(CriticalPath::Site::BackAsked);
                 }
                 back_waiting.store(false, std::memory_order_relaxed);
                 continue;
@@ -2704,12 +2710,11 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         notified_wait_target = wt;
                     }
                     SealFencedEntries(read_position);
-                    consumed.store(read_position, std::memory_order_seq_cst);
+                    StoreConsumed(read_position);
                     if (two_positions) {
                         RaisePlayedAfterConsumed(read_position);
                     }
                     last_store = read_position;
-                    TracePosition();
                     NotifyFront();
                 }
             }
@@ -2724,11 +2729,10 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         // No join: the front's waits read "played" with EDEN_NX2_RENDER_PLAYED=1 (FrontPosition),
         // and it takes the scheduler only once the back is quiet (above, after its join).
         SealFencedEntries(read_position);
-        consumed.store(read_position, std::memory_order_seq_cst);
+        StoreConsumed(read_position);
         if (two_positions) {
             RaisePlayedAfterConsumed(read_position);
         }
-        TracePosition();
         NotifyFront();
     }
     WaitRender();

@@ -165,6 +165,7 @@ public:
             if (sent.load(std::memory_order_acquire) == read_at) {
                 CriticalPath::WaitScope waiting{CriticalPath::Site::RenderQueue};
                 if (RenderWait(wake_flag, before_sleep, before_sleep_arg, waiting)) {
+                    waiting.Became(CriticalPath::Site::RenderAsked);
                     return Kind::Wake;
                 }
                 continue;
@@ -361,8 +362,10 @@ private:
                    sent.load(std::memory_order_acquire) == read_at;
         }
         if (before_sleep != nullptr) {
+            waiting.Became(CriticalPath::Site::RenderSpin);
             waiting.Pause();
             before_sleep(before_sleep_arg);
+            waiting.Became(CriticalPath::Site::RenderQueue);
             waiting.Resume();
         }
         r_sleeping_ptr->store(true, std::memory_order_seq_cst);

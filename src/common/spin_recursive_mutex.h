@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <thread>
 
+#include "common/critical_path.h"
+
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
@@ -98,6 +100,7 @@ private:
     __attribute__((noinline))
 #endif
     void WakeWaiter() {
+        CriticalPath::Signal(CriticalPath::Channel::SpinMutex, reinterpret_cast<u64>(this));
         state.notify_one();
     }
 
@@ -107,6 +110,8 @@ private:
     __attribute__((noinline))
 #endif
     void LockContended() {
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::SpinMutex,
+                                              reinterpret_cast<u64>(this)};
         if (g_count_spin_contention) {
             const auto start = std::chrono::steady_clock::now();
             const bool slept = Acquire();

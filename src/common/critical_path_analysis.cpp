@@ -25,14 +25,18 @@ enum class Match : u8 {
     AtLeast, ///< The first signal of at least the value
     Same,    ///< The last signal of the value within the wait
     Any,     ///< The last signal within the wait
-    Outside, ///< Nothing here releases it
+    Position, ///< As Same, but the signal can have been made just before the wait began
+    Own,      ///< It ended by itself: a poll that gave up
+    Outside,  ///< Nothing here releases it
 };
 
 struct SiteInfo {
     const char* name;
     Match match{Match::Outside};
     Channel channel{Channel::None};
-    /// Without a signal: this thread released it, at the end of the wait. A poll sees it at once.
+    /// The only thread that can release it, for sites where it signals only a sleeping waiter:
+    /// without a signal it did so at the end of the wait, as a poll sees it at once. Where several
+    /// threads can, a wait without a signal stays unexplained.
     Role role{Role::Other};
 };
 
@@ -50,8 +54,8 @@ constexpr auto Sites = [] {
     set(Site::FrontPendingRelease,
         {"suspended channels, until a GPU release", Match::Same, Channel::Semaphore});
     set(Site::FrontPendingWord,
-        {"suspended channels, until a stored word", Match::Same, Channel::Semaphore});
-    set(Site::FrontDrain, {"wait for the back", Match::Any, Channel::WakeFront, Role::Back});
+        {"suspended channels, until a word stored by an unknown thread", Match::Same, Channel::Semaphore});
+    set(Site::FrontDrain, {"wait for the back", Match::Position, Channel::WakeFront});
     set(Site::FrontSnapshot, {"wait for a list snapshot", Match::AtLeast, Channel::SnapshotDone,
                               Role::Snapshot});
     set(Site::BackQueue, {"no entries from the front", Match::Any, Channel::WakeBack, Role::Front});
@@ -61,6 +65,13 @@ constexpr auto Sites = [] {
         {"GPURender's ring is full", Match::Any, Channel::WakeBackRender, Role::Render});
     set(Site::RenderQueue, {"no packets from the back", Match::Any, Channel::WakeRender,
                             Role::Back});
+    set(Site::BackSpin, {"polls before it submits deferred work", Match::Own});
+    set(Site::BackAsked, {"idle until asked to submit", Match::Any, Channel::AskFlush});
+    set(Site::RenderSpin, {"polls before it submits deferred work", Match::Own});
+    set(Site::RenderAsked, {"idle until asked to submit", Match::Any, Channel::AskFlush});
+    set(Site::SpinMutex, {"cache lock", Match::Same, Channel::SpinMutex});
+    set(Site::FenceDone, {"wait for a fence", Match::Same, Channel::FenceDone});
+    set(Site::ListSync, {"command list sync"});
     set(Site::BackReceived, {"entries from the front", Match::AtLeast, Channel::SplitRing});
     set(Site::RenderReceived, {"packets from the back", Match::AtLeast, Channel::RenderRing});
     set(Site::WorkerQueue, {"no chunks", Match::AtLeast, Channel::Chunk});
@@ -133,7 +144,7 @@ struct Wait {
     u32 site{}; ///< Name
     std::array<Release, 2> releases{};
     bool outside{}; ///< Nothing recorded releases it
-    bool inferred{};
+    bool own{};     ///< It ended by itself
     bool open{};
     // For the replay
     s32 order{};
@@ -208,6 +219,10 @@ public:
         for (Actor& actor : actors) {
             std::ranges::stable_sort(actor.waits, {}, &Wait::end);
         }
+        if (Stopped()) {
+            presents.clear();
+            return;
+        }
         SnapReleases();
         for (Actor& actor : actors) {
             Unnest(actor);
@@ -261,7 +276,6 @@ private:
     }
     [[nodiscard]] std::optional<Release> Find(Match match, Channel channel, u64 value, u64 begin,
                                               u64 end) const;
-    [[nodiscard]] Release GuessStore(u64 end) const;
 
     /// The last wait of `actor` that began before `time`.
     [[nodiscard]] s32 WaitBefore(s32 actor, u64 time) const;
@@ -458,6 +472,8 @@ std::optional<Release> Analysis::Find(Match match, Channel channel, u64 value, u
     const auto index = static_cast<size_t>(channel);
     const std::vector<Signal>& list = signals[index];
     const Signal* found = nullptr;
+    // Most signals are made just before what they announce is visible, some just after.
+    const u64 slack = static_cast<u64>(2000.0 / recording.ns_per_tick);
     switch (match) {
     case Match::AtLeast: {
         const auto it = std::ranges::lower_bound(highest[index], value);
@@ -466,54 +482,38 @@ std::optional<Release> Analysis::Find(Match match, Channel channel, u64 value, u
         }
         break;
     }
-    case Match::Same: {
+    case Match::Same:
+    case Match::Position: {
         const auto of_value = by_value[index].find(value);
         if (of_value != by_value[index].end()) {
             const auto it = std::ranges::upper_bound(of_value->second, end, {},
                                                      [&](u32 i) { return list[i].time; });
-            if (it != of_value->second.begin()) {
+            if (it != of_value->second.begin() &&
+                list[*(it - 1)].time + (match == Match::Position ? slack : 0) > begin) {
                 found = &list[*(it - 1)];
+            } else if (it != of_value->second.end()) {
+                found = &list[*it];
             }
         }
         break;
     }
     case Match::Any: {
         const auto it = std::ranges::upper_bound(list, end, {}, &Signal::time);
-        if (it != list.begin()) {
+        if (it != list.begin() && (it - 1)->time > begin) {
             found = &*(it - 1);
+        } else if (it != list.end()) {
+            found = &*it;
         }
         break;
     }
+    case Match::Own:
     case Match::Outside:
         break;
     }
-    // A signal is made just before what it announces is visible, or just after.
-    const u64 slack = static_cast<u64>(2000.0 / recording.ns_per_tick);
-    if (found == nullptr || found->actor == NoActor || found->time > end + slack ||
-        (match != Match::AtLeast && found->time <= begin)) {
+    if (found == nullptr || found->actor == NoActor || found->time > end + slack) {
         return std::nullopt;
     }
     return Release{found->actor, std::min(found->time, end)};
-}
-
-Release Analysis::GuessStore(u64 end) const {
-    // A guest thread's store: of the game's threads that ran then, the one that began last. It
-    // was woken for something, and a release is mostly the next thing it does.
-    Release guess{};
-    u64 newest = 0;
-    for (size_t index = 0; index < core_runs.size(); ++index) {
-        const s32 actor = core_runs[index].empty() ? NoActor : ActorAt(index, end);
-        if (actor == NoActor || !actors[actor].application) {
-            continue;
-        }
-        auto it = std::ranges::lower_bound(core_runs[index], end, {}, &CoreRun::begin);
-        const u64 since = it == core_runs[index].begin() ? 0 : (it - 1)->begin;
-        if (guess.actor == NoActor || since > newest) {
-            guess = {actor, end};
-            newest = since;
-        }
-    }
-    return guess;
 }
 
 void Analysis::AddGpu() {
@@ -689,12 +689,9 @@ void Analysis::AddHostWaits() {
             if (!release && ActorOf(info.role) != NoActor && ActorOf(info.role) != id) {
                 release = Release{ActorOf(info.role), event.time};
             }
-            if (!release && site == Site::FrontPendingWord) {
-                release = GuessStore(event.time);
-                wait.inferred = release->actor != NoActor;
-            }
             wait.releases[0] = release.value_or(Release{});
             wait.outside = info.match == Match::Outside && info.role == Role::Other;
+            wait.own = info.match == Match::Own;
             // What was ready is no wait.
             if (wait.releases[0].actor == NoActor && wait.end - wait.begin < ready_ticks) {
                 continue;
@@ -980,13 +977,14 @@ void Analysis::Walk(s32 actor, u64 from, u64 to, OnStep&& on_step, OnHandover&& 
             } else {
                 ++idle_hops;
             }
-            on_handover(actor, release.actor, *wait);
+            on_handover(actor, release.actor);
             at = released;
             actor = release.actor;
             continue;
         }
         // Released before it began: what is left is its own cost. Else nobody logged why.
-        const Class kind = wait->outside || (release.actor != NoActor &&
+        const Class kind = wait->own ? Class::Latency
+                           : wait->outside || (release.actor != NoActor &&
                                              !actors[release.actor].logs_waits)
                                ? Class::Outside
                            : release.actor != NoActor && release.time <= wait->begin
@@ -1169,8 +1167,8 @@ double Analysis::Replay(const std::vector<bool>& gone) const {
             explained |= binds;
         }
         if (!explained) {
-            const bool own = binding.actor != NoActor && actors[binding.actor].logs_waits &&
-                             binding.time <= wait.begin;
+            const bool own = wait.own || (binding.actor != NoActor && actors[binding.actor].logs_waits &&
+                             binding.time <= wait.begin);
             if (!is_gone(own ? step.latency : step.outside)) {
                 end = std::max(end, arrival + static_cast<double>(wait.end - wait.begin));
             }
@@ -1238,12 +1236,9 @@ Result Analysis::Run() {
                 result.unexplained[Around(actor, wait)] += Ms(to - from) / frames;
             }
         },
-        [&](s32 waiter, s32 releaser, const Wait& wait) {
+        [&](s32 waiter, s32 releaser) {
             result.handovers[fmt::format("{} <- {}", actors[waiter].name,
                                          actors[releaser].name)] += 1.0 / frames;
-            if (wait.inferred) {
-                result.inferred_ms += Ms(wait.end - wait.begin) / frames;
-            }
         });
 
     // The path back from each present alone: the last stretch before the player sees it.
@@ -1255,7 +1250,7 @@ Result Analysis::Run() {
                 present_total[running] += Ms(to - from) * (1.0 - off_part);
                 present_total[off] += Ms(to - from) * off_part;
             },
-            [](s32, s32, const Wait&) {});
+            [](s32, s32) {});
     }
 
     // Guest threads can share a name between recordings only by number, so names are unique here.
@@ -1283,6 +1278,43 @@ Result Analysis::Run() {
             share.saved_ms = saved();
             share.replayed = true;
             gone[id] = false;
+        }
+    }
+    // Another chain as long keeps the frame as it is: how it is without the two of them.
+    std::vector<std::pair<double, s32>> workers;
+    for (size_t id = 0; id < actors.size(); ++id) {
+        double busy = 0.0;
+        for (const Piece& piece : actors[id].pieces) {
+            busy += actors[id].logs_waits ? static_cast<double>(piece.end - piece.begin) : 0.0;
+        }
+        workers.emplace_back(busy, static_cast<s32>(id));
+    }
+    std::ranges::sort(workers, std::greater{});
+    workers.resize(std::min<size_t>(workers.size(), 6));
+    for (size_t i = 0; i < std::min<size_t>(order.size(), 4) && !Stopped(); ++i) {
+        const ContributorId& of = contributors[order[i]];
+        const double on_path = path_total[order[i]] / frames;
+        if (on_path <= 0.0 || (of.kind != Class::Work && of.kind != Class::NotRunning)) {
+            continue;
+        }
+        Share& share = result.shares[named[order[i]]];
+        if (share.saved_ms >= 0.5 * on_path) {
+            continue;
+        }
+        for (const auto& [busy, other] : workers) {
+            if (other == of.actor) {
+                continue;
+            }
+            for (size_t id = 0; id < contributors.size(); ++id) {
+                gone[id] = id == order[i] || (contributors[id].actor == other &&
+                                              (contributors[id].kind == Class::Work ||
+                                               contributors[id].kind == Class::NotRunning));
+            }
+            if (const double both = saved();
+                both > share.joint_ms && both > share.saved_ms + 0.25 * on_path) {
+                share.joint_ms = both;
+                share.joint_with = actors[other].name;
+            }
         }
     }
     // Whole actors, and all latency.
@@ -1360,6 +1392,9 @@ std::string Escaped(const std::string& text) {
 }
 
 std::string Analysis::Trace(size_t max_bytes) {
+    if (Stopped()) {
+        return {};
+    }
     PrepareReplay(); // Names every contributor
     std::string out = "{\"displayTimeUnit\":\"ms\",\"traceEvents\":[\n";
     const auto us = [this](u64 time) {
@@ -1412,6 +1447,9 @@ std::string Analysis::Trace(size_t max_bytes) {
     // A quarter of a second at a time until it is full.
     const u64 step = static_cast<u64>(2.5e8 / recording.ns_per_tick);
     for (u64 from = first; from < last && out.size() < max_bytes; from += step) {
+        if (Stopped()) {
+            return {};
+        }
         const u64 to = std::min(from + step, last);
         lines.clear();
         for (size_t id = 0; id < actors.size(); ++id) {
@@ -1471,7 +1509,7 @@ std::string Analysis::Trace(size_t max_bytes) {
                                      kinds[static_cast<size_t>(id.kind)]),
                          begin, end);
                 },
-                [](s32, s32, const Wait&) {});
+                [](s32, s32) {});
         }
         std::ranges::stable_sort(lines, {}, &Line::time);
         for (const Line& line : lines) {
@@ -1502,8 +1540,8 @@ Result Analyse(const Capture& recording, const std::atomic<bool>* stop) {
     return Analysis{recording, stop}.Run();
 }
 
-std::string ChromeTrace(const Capture& recording, size_t max_bytes) {
-    return Analysis{recording, nullptr}.Trace(max_bytes);
+std::string ChromeTrace(const Capture& recording, size_t max_bytes, const std::atomic<bool>* stop) {
+    return Analysis{recording, stop}.Trace(max_bytes);
 }
 
 std::vector<const Result*> SameScene(std::span<const Result> results) {
@@ -1549,6 +1587,8 @@ std::vector<std::string> Table(std::span<const Result* const> results) {
         double present{};
         double saved{};
         size_t replayed{};
+        double joint{};
+        std::string joint_with;
     };
     std::map<Contributor, Row> rows;
     std::vector<float> frame_times;
@@ -1562,6 +1602,10 @@ std::vector<std::string> Table(std::span<const Result* const> results) {
             row.present += share.present_ms * static_cast<double>(result->frames);
             row.saved += share.saved_ms * static_cast<double>(result->frames);
             row.replayed += share.replayed ? result->frames : 0;
+            if (!share.joint_with.empty()) {
+                row.joint = share.joint_ms;
+                row.joint_with = share.joint_with;
+            }
         }
     }
     // Frames without it are zeros. `values` is sorted afterwards.
@@ -1591,10 +1635,16 @@ std::vector<std::string> Table(std::span<const Result* const> results) {
         "{:.2f} latency (nobody worked on it), {:.2f} outside (timers, display, threads without a "
         "log), {:.2f} unexplained; {:.2f} ms accounted for",
         by_class[0], by_class[1], by_class[2], by_class[3], by_class[4], accounted));
+    if (const double unknown = by_class[3] + by_class[4]; unknown >= 0.05 * accounted) {
+        lines.push_back(fmt::format(
+            "CAUTION: {:.2f} ms ({:.0f}%) of the path are waits nobody is known to end. They keep "
+            "their length in the estimates below, which are too low for whatever ends them",
+            unknown, 100.0 * unknown / std::max(accounted, 0.001)));
+    }
     std::ranges::stable_sort(order, std::greater{}, [](const Row* row) { return row->path; });
     static constexpr std::array kinds{"work", "not running", "latency", "outside", "UNEXPLAINED"};
     lines.push_back("ms/frame on the path | share | 10%-90% of frames | in the last stretch before "
-                    "a present | saves at most | what");
+                    "a present | could save about | what");
     for (size_t i = 0; i < std::min(TableRows, order.size()); ++i) {
         Row& row = *order[i];
         if (row.path <= 0.0) {
@@ -1603,13 +1653,17 @@ std::vector<std::string> Table(std::span<const Result* const> results) {
         const float low = percentile(row.per_frame, 0.1);
         const float high = percentile(row.per_frame, 0.9);
         lines.push_back(fmt::format(
-            "{:6.2f} | {:3.0f}% | {:5.2f}-{:5.2f} | {:5.2f} | {} | {}: {} [{}]", row.path,
+            "{:6.2f} | {:3.0f}% | {:5.2f}-{:5.2f} | {:5.2f} | {} | {}: {} [{}]{}", row.path,
             100.0 * row.path / std::max(accounted, 0.001), low, high, row.present / total,
             row.replayed != 0
                 ? fmt::format("{:5.2f}", row.saved / static_cast<double>(row.replayed))
                 : std::string{"    -"},
             row.contributor->actor, row.contributor->site,
-            kinds[static_cast<size_t>(row.contributor->kind)]));
+            kinds[static_cast<size_t>(row.contributor->kind)],
+            row.joint_with.empty()
+                ? std::string{}
+                : fmt::format(" ({}'s work takes as long beside it: without both about {:.2f})",
+                              row.joint_with, row.joint)));
     }
     // Whole threads.
     const auto merged = [&](auto member) {
@@ -1643,7 +1697,7 @@ std::vector<std::string> Table(std::span<const Result* const> results) {
     for (const auto& [ms, name] : merged(&Result::actor_busy_ms)) {
         busy[name] = ms;
     }
-    std::string text = "by thread (ms/frame on the path, busy, saves at most if its work were "
+    std::string text = "by thread (ms/frame on the path, busy, could save about if its work were "
                        "free):";
     size_t count = 0;
     for (const auto& [ms, name] : merged(&Result::actor_path_ms)) {
@@ -1654,7 +1708,7 @@ std::vector<std::string> Table(std::span<const Result* const> results) {
                             saved_of(name));
     }
     lines.push_back(text);
-    lines.push_back(fmt::format("without any latency: saves at most {}", saved_of("")));
+    lines.push_back(fmt::format("without any latency: could save about {}", saved_of("")));
     text = "hand-overs on the path a frame (waiter <- who released it):";
     count = 0;
     for (const auto& [times, name] : merged(&Result::handovers)) {
@@ -1692,9 +1746,7 @@ std::vector<std::string> Table(std::span<const Result* const> results) {
         lines.push_back("overlap: the game's presents and the host's could not be matched");
     }
     lines.push_back(fmt::format(
-        "checks: {:.2f} ms/frame of the path behind guest stores whose thread is a guess; {} "
-        "events lost, {:.1f} ms cut for them; replay off by {:.3f} ms",
-        mean([](const Result& result) { return result.inferred_ms; }), lost,
+        "checks: {} events lost, {:.1f} ms cut for them; replay off by {:.3f} ms", lost,
         std::accumulate(results.begin(), results.end(), 0.0,
                         [](double sum, const Result* result) { return sum + result->clipped_ms; }),
         std::accumulate(results.begin(), results.end(), 0.0, [](double most, const Result* result) {

@@ -38,6 +38,7 @@ add_library(
     critical_path.h
     critical_path_analysis.cpp
     critical_path_analysis.h
+    critical_path_position.h
     critical_path_ring.h
     crash_record.cpp
     crash_record.h

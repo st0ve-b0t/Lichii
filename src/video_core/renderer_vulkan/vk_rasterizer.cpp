@@ -5872,12 +5872,16 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
     bool written{};
     fence_manager.SyncOperation([&] {
         std::scoped_lock lock{wait_mutex};
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::FenceDone,
+                                     reinterpret_cast<u64>(&written));
         written = true;
         wait_cv.notify_all();
     });
     fence_manager.SignalFence([] {});
     scheduler.FlushDeferred();
     std::unique_lock lock{wait_mutex};
+    const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::FenceDone,
+                                                  reinterpret_cast<u64>(&written)};
     wait_cv.wait(lock, [&written] { return written; });
 }
 

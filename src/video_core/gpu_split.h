@@ -22,6 +22,7 @@
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
 #include "common/critical_path.h"
+#include "common/critical_path_position.h"
 #include "common/spin_recursive_mutex.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_render_follower.h"
@@ -1028,10 +1029,10 @@ public:
     }
     /// Any thread: has the scheduler owner call its flush hook soon, or at once if it sleeps.
     void RequestIdleHook() {
+        TraceAsk();
         if (render_flush_active.load(std::memory_order_acquire)) {
             render_flush_requested.store(true, std::memory_order_seq_cst);
             if (render_sleeping.load(std::memory_order_seq_cst)) {
-                Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeRender);
                 render_wake.fetch_add(1, std::memory_order_seq_cst);
                 render_wake.notify_one();
             }
@@ -1039,7 +1040,6 @@ public:
         }
         hook_requested.store(true, std::memory_order_seq_cst);
         if (back_waiting.load(std::memory_order_seq_cst)) {
-            Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeBack);
             wake.fetch_add(1, std::memory_order_seq_cst);
             wake.notify_one();
         }
@@ -1047,17 +1047,16 @@ public:
     /// Front: ends the back's idle spin so it runs its idle hook and marks back_quiet at once,
     /// while also signaling GPURender's flush hook when active.
     void RequestBackQuiet() {
+        TraceAsk();
         if (render_flush_active.load(std::memory_order_acquire)) {
             render_flush_requested.store(true, std::memory_order_seq_cst);
             if (render_sleeping.load(std::memory_order_seq_cst)) {
-                Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeRender);
                 render_wake.fetch_add(1, std::memory_order_seq_cst);
                 render_wake.notify_one();
             }
         }
         hook_requested.store(true, std::memory_order_seq_cst);
         if (back_waiting.load(std::memory_order_seq_cst)) {
-            Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeBack);
             wake.fetch_add(1, std::memory_order_seq_cst);
             wake.notify_one();
         }
@@ -1873,15 +1872,12 @@ private:
         return on_engine ? ReachedOnEngine(target, order) : FrontPosition(order) >= target;
     }
     // EDEN_NX2_CRITICAL_PATH
+    /// Before the hooks are asked for: a thread that polls sees it at once.
+    static void TraceAsk() {
+        Common::CriticalPath::Signal(Common::CriticalPath::Channel::AskFlush);
+    }
     /// Positions are noted once in this many bits of ring words.
     static constexpr u32 TraceShift = 11;
-    /// The back or GPURender got further: notes it if the front waits for just that.
-    void TracePosition() {
-        if (Common::CriticalPath::Recording()) [[unlikely]] {
-            TracePositionSlow();
-        }
-    }
-    void TracePositionSlow();
     /// The front waits for `target` while this lives.
     class FrontWaitTrace {
     public:
@@ -1894,11 +1890,26 @@ private:
         GpuSplit& split;
         Common::CriticalPath::WaitScope waiting;
     };
-    std::atomic<u64> trace_target{~u64{0}};
-    std::atomic<bool> trace_on_engine{};
+    Common::CriticalPath::PositionWatch front_watch;
+    /// For stores to "played": whether they let the front go.
+    [[nodiscard]] auto PlayedReached() const {
+        return [this](u64 target, bool on_engine) {
+            return (on_engine || two_positions) &&
+                   Reached(target, on_engine, std::memory_order_seq_cst);
+        };
+    }
+    /// ...to "consumed", which a front that reads "played" does not see.
+    [[nodiscard]] auto ConsumedReached() const {
+        return [this](u64 target, bool on_engine) {
+            return (on_engine || !two_positions) &&
+                   Reached(target, on_engine, std::memory_order_seq_cst);
+        };
+    }
 
     /// The back after storing "consumed", GPURender after each packet: raises "played".
     void RaisePlayed();
+    /// The back: publishes `pos` as consumed.
+    void StoreConsumed(u64 pos);
     /// Variant called on the back immediately after a seq_cst store of `pos` to `consumed`.
     bool RaisePlayedAfterConsumed(u64 pos);
 

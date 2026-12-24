@@ -13,6 +13,7 @@
 
 #include "common/critical_path.h"
 #include "common/critical_path_analysis.h"
+#include "common/critical_path_position.h"
 #include "common/critical_path_ring.h"
 
 using namespace Common::CriticalPath;
@@ -90,7 +91,8 @@ Capture OneAfterTheOther(size_t frames) {
         Waited(back, Site::BackQueue, back_free, published + 100 * Us);
         const u64 done = published + 2100 * Us;
         Signalled(back, Channel::PresentQueue, done - 1, i + 1);
-        Waited(front, Site::FrontDrain, published + 1, done);
+        Signalled(back, Channel::WakeFront, done - 1, i + 1);
+        Waited(front, Site::FrontDrain, published + 1, done, i + 1);
         Waited(present, Site::PresentQueue, present_free, done + 200 * Us, i + 1);
         Marked(present, Mark::Presented, done + 700 * Us, i + 1);
         back_free = done;
@@ -273,6 +275,195 @@ TEST_CASE("CriticalPath: what nobody released is unexplained", "[common][critica
         return line.starts_with("unexplained") && line.find("GPU: wait for the back, after") !=
                                                       std::string::npos;
     }));
+}
+
+TEST_CASE("CriticalPath: the thread that let the front go is the one blamed",
+          "[common][critical_path]") {
+    // GPURender works 3 ms and releases the front, which polls. Its signal carries the time before
+    // the store, just before or after the front's look, or is missing.
+    enum class Stamp { Before, After, Missing };
+    for (const Stamp stamp : {Stamp::Before, Stamp::After, Stamp::Missing}) {
+        Capture capture;
+        capture.begin = 1;
+        ThreadLog front = Host("GPU", Role::Front);
+        ThreadLog back = Host("GPUBack", Role::Back);
+        ThreadLog render = Host("GPURender", Role::Render);
+        u64 at = 1000 * Us;
+        u64 back_free = 1;
+        u64 render_free = 1;
+        for (u64 i = 1; i <= 30; ++i) {
+            const u64 published = at + 1000 * Us;
+            Signalled(front, Channel::WakeBack, published);
+            Waited(back, Site::BackQueue, back_free, published + Us);
+            const u64 sent = published + 200 * Us;
+            Signalled(back, Channel::WakeRender, sent);
+            back_free = sent + 1;
+            Waited(render, Site::RenderQueue, render_free, sent + Us);
+            const u64 done = sent + 3000 * Us;
+            if (stamp != Stamp::Missing) {
+                Signalled(render, Channel::WakeFront, stamp == Stamp::Before ? done - 50 : done + 100,
+                          i);
+            }
+            render_free = done + 200;
+            Waited(front, Site::FrontDrain, published + 1, done, i);
+            Marked(front, Mark::Presented, done + 1, i);
+            at = done;
+        }
+        capture.end = at + 100 * Us;
+        capture.threads = {front, back, render};
+        const Result result = Analyse(capture);
+        if (stamp == Stamp::Missing) {
+            // Nobody is blamed for what nobody signed for.
+            REQUIRE(Near(PathMs(result, "GPU", "wait for the back", Class::Unexplained), 3.2));
+            REQUIRE(PathMs(result, "GPUBack", "work", Class::Work) == 0.0);
+            continue;
+        }
+        REQUIRE(Near(PathMs(result, "GPURender", "work", Class::Work), 3.0));
+        REQUIRE(Near(SavedMs(result, "GPURender", "work", Class::Work), 3.0));
+        REQUIRE(Near(PathMs(result, "GPUBack", "work", Class::Work), 0.2));
+        REQUIRE(result.unexplained.empty());
+    }
+}
+
+TEST_CASE("CriticalPath: savings behind unknown releases are flagged", "[common][critical_path]") {
+    // Every other time the back lets the front go in a way nobody recorded.
+    Capture capture;
+    capture.begin = 1;
+    ThreadLog front = Host("GPU", Role::Front);
+    ThreadLog back = Host("GPUBack", Role::Back);
+    u64 at = 1000 * Us;
+    u64 back_free = 1;
+    for (u64 i = 1; i <= 31; ++i) {
+        const u64 published = at + 1000 * Us;
+        Signalled(front, Channel::WakeBack, published);
+        Waited(back, Site::BackQueue, back_free, published + Us);
+        at = back_free = published + 3001 * Us;
+        if (i % 2 == 0) {
+            Signalled(back, Channel::WakeFront, at - 1, i);
+            Waited(front, Site::FrontDrain, published + 1, at, i);
+        } else {
+            Waited(front, Site::PipelineBuild, published + 1, at);
+        }
+        Marked(front, Mark::Presented, at + 1, i);
+    }
+    capture.end = at + 100 * Us;
+    capture.threads = {front, back};
+    const Result result = Analyse(capture);
+    // The truth is 3 ms.
+    REQUIRE(SavedMs(result, "GPUBack", "work", Class::Work) < 2.0);
+    const Result* const pointer = &result;
+    REQUIRE(std::ranges::any_of(Table({&pointer, 1}), [](const std::string& line) {
+        return line.starts_with("CAUTION");
+    }));
+    const Result known = Analyse(OneAfterTheOther(21));
+    const Result* const other = &known;
+    REQUIRE(std::ranges::none_of(Table({&other, 1}), [](const std::string& line) {
+        return line.starts_with("CAUTION");
+    }));
+}
+
+TEST_CASE("CriticalPath: two chains of the same length", "[common][critical_path]") {
+    Capture capture;
+    capture.begin = 1;
+    ThreadLog front = Host("GPU", Role::Front);
+    ThreadLog back = Host("GPUBack", Role::Back);
+    ThreadLog render = Host("GPURender", Role::Render);
+    u64 at = 1000 * Us;
+    u64 free_at = 1;
+    for (u64 i = 1; i <= 30; ++i) {
+        const u64 published = at + 500 * Us;
+        Signalled(front, Channel::WakeBack, published);
+        Signalled(front, Channel::WakeRender, published);
+        Waited(back, Site::BackQueue, free_at, published + 1);
+        Waited(render, Site::RenderQueue, free_at, published + 1);
+        const u64 done = free_at = published + 4000 * Us;
+        Signalled(back, Channel::WakeFront, done - 20, i);
+        Waited(front, Site::FrontDrain, published + 1, done, i);
+        Signalled(render, Channel::CommandDone, done, i);
+        at = done + Us;
+        Waited(front, Site::CommandDone, done, at, i);
+        Marked(front, Mark::Presented, at + 1, i);
+    }
+    capture.end = at + 100 * Us;
+    capture.threads = {front, back, render};
+    const Result result = Analyse(capture);
+    const Share& share = result.shares.at({"GPUBack", "work", Class::Work});
+    REQUIRE(share.saved_ms < 0.1);
+    REQUIRE(share.joint_with == "GPURender");
+    REQUIRE(Near(share.joint_ms, 4.0));
+}
+
+TEST_CASE("CriticalPath: a poll that gave up released itself", "[common][critical_path]") {
+    // The back polls 0.5 ms before it submits what it deferred, and that lets the front go.
+    Capture capture;
+    capture.begin = 1;
+    ThreadLog front = Host("GPU", Role::Front);
+    ThreadLog back = Host("GPUBack", Role::Back);
+    u64 at = 1000 * Us;
+    for (u64 i = 1; i <= 20; ++i) {
+        const u64 worked = at + 1000 * Us;
+        Waited(back, Site::BackSpin, worked, worked + 500 * Us);
+        Signalled(back, Channel::WakeFront, worked + 600 * Us, i);
+        Waited(front, Site::FrontDrain, at + 1, worked + 601 * Us, i);
+        Marked(front, Mark::Presented, worked + 602 * Us, i);
+        at = worked + 603 * Us;
+        Waited(back, Site::BackQueue, worked + 602 * Us, at);
+    }
+    capture.end = at + 1;
+    capture.threads = {front, back};
+    const Result result = Analyse(capture);
+    REQUIRE(Near(PathMs(result, "GPUBack", "polls before it submits deferred work", Class::Latency),
+                 0.5));
+    REQUIRE(Near(SavedMs(result, "GPUBack", "polls before it submits deferred work", Class::Latency),
+                 0.5));
+    REQUIRE(result.unexplained.empty());
+}
+
+TEST_CASE("CriticalPath: a polling thread knows who let it go", "[common][critical_path]") {
+    // The real race: the store lets the poller go before the mover gets to note anything.
+    constexpr u64 Rounds = 20'000;
+    PositionWatch watch;
+    std::atomic<u64> position{};
+    std::atomic<u64> go{};
+    StartRecordingForTest(true);
+    std::vector<std::pair<u64, u64>> waits(Rounds + 1);
+    std::vector<u64> noted(Rounds + 1);
+    std::vector<Event> events;
+    std::thread mover{[&] {
+        for (u64 i = 1; i <= Rounds; ++i) {
+            while (go.load(std::memory_order_acquire) < i) {
+            }
+            for (u64 spin = 0; spin < 200 + i % 100; ++spin) {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
+            PositionWatch::Move move{watch, [&](u64 target, bool) {
+                                         return position.load(std::memory_order_seq_cst) >= target;
+                                     }};
+            position.store(i, std::memory_order_seq_cst);
+            move.Done();
+        }
+        events = TakeEventsForTest();
+    }};
+    for (u64 i = 1; i <= Rounds; ++i) {
+        watch.Begin(i, false);
+        waits[i].first = Detail::Now();
+        go.store(i, std::memory_order_release);
+        while (position.load(std::memory_order_acquire) < i) {
+        }
+        waits[i].second = Detail::Now();
+        watch.End();
+    }
+    mover.join();
+    StartRecordingForTest(false);
+    size_t late = 0;
+    for (const Event& event : events) {
+        if (event.kind == Event::Kind::Signal && event.value <= Rounds) {
+            noted[event.value] = event.time;
+            late += event.time > waits[event.value].second ? 1 : 0;
+        }
+    }
+    REQUIRE(late == 0);
+    REQUIRE(std::count(noted.begin() + 1, noted.end(), u64{0}) == 0);
 }
 
 TEST_CASE("CriticalPath: lost events are cut off", "[common][critical_path]") {

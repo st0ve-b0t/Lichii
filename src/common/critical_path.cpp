@@ -7,11 +7,13 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -59,6 +61,8 @@ constexpr auto CpuSampleTime = std::chrono::milliseconds{1};
 /// Threads still in the middle of an event when a recording ends.
 constexpr auto SettleTime = std::chrono::milliseconds{20};
 constexpr size_t MaxRings = 96;
+/// Without a timed test it goes on as long as the game runs.
+constexpr size_t MaxResults = 40;
 constexpr size_t MaxTraceBytes = 19'000'000;
 
 u64 Ticks() noexcept {
@@ -314,6 +318,9 @@ private:
         if (refused != 0) {
             LOG_WARNING(Common, "Critical path | {} threads had no room for a log", refused);
         }
+        if (results.size() >= MaxResults) {
+            results.erase(results.begin());
+        }
         results.push_back(std::move(result));
         LogTable(fmt::format("RESULTS after {} recordings, the last with {} events",
                              results.size(), events));
@@ -346,13 +353,34 @@ private:
         LOG_INFO(Common, "Critical path | END of table");
     }
 
-    /// Next to the log, over the recording before.
-    static void WriteTrace(const Capture& recording) {
+    /// Next to the log, over the recording before. Closing the game waits for this thread: it gives
+    /// up then, and the recording before stays.
+    void WriteTrace(const Capture& recording) const {
         const auto path = FS::GetEdenPath(FS::EdenPath::LogDir) / "critical_path_trace.json";
-        const std::string text = ChromeTrace(recording, MaxTraceBytes);
-        const FS::IOFile file{path, FS::FileAccessMode::Write, FS::FileType::BinaryFile};
-        if (!file.IsOpen() || file.WriteString(text) != text.size()) {
-            LOG_WARNING(Common, "Critical path | could not write {}", FS::PathToUTF8String(path));
+        const auto partial = FS::GetEdenPath(FS::EdenPath::LogDir) / "critical_path_trace.part";
+        const std::string text = ChromeTrace(recording, MaxTraceBytes, &stopping);
+        const std::span<const char> bytes{text};
+        constexpr size_t Block = 1'000'000;
+        bool whole = !text.empty();
+        {
+            const FS::IOFile file{partial, FS::FileAccessMode::Write, FS::FileType::BinaryFile};
+            whole = whole && file.IsOpen();
+            for (size_t at = 0; whole && at < bytes.size(); at += Block) {
+                const auto block = bytes.subspan(at, std::min(Block, bytes.size() - at));
+                whole = !stopping.load(std::memory_order_relaxed) &&
+                        file.WriteString(block) == block.size();
+            }
+        }
+        std::error_code error;
+        if (whole) {
+            std::filesystem::rename(partial, path, error);
+        }
+        if (!whole || error) {
+            std::filesystem::remove(partial, error);
+            if (!stopping.load(std::memory_order_relaxed)) {
+                LOG_WARNING(Common, "Critical path | could not write {}",
+                            FS::PathToUTF8String(path));
+            }
             return;
         }
         LOG_INFO(Common, "Critical path | trace of the last recording written to {} ({} MB)",
@@ -418,6 +446,16 @@ CRITICAL_PATH_NOINLINE void Push(Event::Kind kind, u8 id, u64 value, u16 detail)
     if (Ring* const ring = CurrentRing()) {
         ring->Push({Ticks(), value, 0, kind, id, detail});
     }
+}
+
+CRITICAL_PATH_NOINLINE void PushSignal(Channel channel, u64 value, u64 time) noexcept {
+    if (Ring* const ring = CurrentRing()) {
+        ring->Push({time, value, 0, Event::Kind::Signal, static_cast<u8>(channel), 0});
+    }
+}
+
+u64 Now() noexcept {
+    return Ticks();
 }
 
 CRITICAL_PATH_NOINLINE void SetPending() noexcept {
@@ -490,6 +528,18 @@ void SetMeasuring(bool on) {
 bool Settled() {
     std::scoped_lock lock{g_session_mutex};
     return g_session == nullptr || g_session->Settled();
+}
+
+void StartRecordingForTest(bool on) {
+    Detail::g_state.store(on ? 2 : 0, std::memory_order_seq_cst);
+}
+
+std::vector<Event> TakeEventsForTest() {
+    ThreadLog log;
+    if (const Ring* const ring = CurrentRing()) {
+        ring->Read(1, ~u64{0}, log);
+    }
+    return std::move(log.events);
 }
 
 void NameThread(Role role) {

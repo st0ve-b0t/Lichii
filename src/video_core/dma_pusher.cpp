@@ -547,6 +547,7 @@ bool DmaPusher::Step() {
 
     if (signal_sync && !synced) {
         std::unique_lock lk(sync_mutex);
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::ListSync};
         sync_cv.wait(lk, [this]() { return synced.load(); });
         signal_sync = false;
         synced = false;

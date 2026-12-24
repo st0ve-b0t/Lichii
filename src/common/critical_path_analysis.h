@@ -24,8 +24,9 @@
 // that released it. Every moment is one actor's work, latency, or unexplained.
 //
 // What a contributor is worth is not its time on the path, as another path takes over once it is
-// shorter: the schedule is played again without it, every wait ending when its releases allow.
-// Dependencies nobody recorded can't hold that schedule back, so it is an upper bound.
+// shorter: the schedule is played again without it, every wait ending when its releases allow. That
+// is an estimate, no bound: a dependency nobody recorded doesn't hold that schedule back, and a
+// wait whose release is not known keeps its length even if its real cause is what was left out.
 namespace Common::CriticalPath {
 
 struct CpuSample {
@@ -77,8 +78,10 @@ struct Contributor {
 struct Share {
     std::vector<float> path_ms;    ///< Per frame, on the path through all frames
     double present_ms{};           ///< A frame, on the path back from each present to the last one
-    double saved_ms{};             ///< A frame, if it were zero; only with `replayed`
+    double saved_ms{};             ///< Estimate a frame, if it were zero; only with `replayed`
     bool replayed{};
+    double joint_ms{};             ///< ...without the work of `joint_with` too: a chain as long
+    std::string joint_with;
 };
 
 struct Result {
@@ -94,7 +97,6 @@ struct Result {
     std::map<std::string, double> handovers;
     /// Unexplained time on the path, by the sites around it.
     std::map<std::string, double> unexplained;
-    double inferred_ms{}; ///< Path time that ends at a release only guessed (guest stores)
     double overlap_ms{};  ///< How long before a frame's present the game began the next one
     double latency_ms{};  ///< From the game beginning a frame to its present
     size_t overlap_frames{};
@@ -114,7 +116,8 @@ struct Result {
 [[nodiscard]] std::vector<std::string> Table(std::span<const Result* const> results);
 
 /// Chrome trace format (Perfetto opens it): the actors' work and waits, releases as arrows, and the
-/// path. At most `max_bytes`: it ends earlier then.
-[[nodiscard]] std::string ChromeTrace(const Capture& recording, size_t max_bytes);
+/// path. At most `max_bytes`: it ends earlier then. Empty once `stop` is set.
+[[nodiscard]] std::string ChromeTrace(const Capture& recording, size_t max_bytes,
+                                      const std::atomic<bool>* stop = nullptr);
 
 } // namespace Common::CriticalPath

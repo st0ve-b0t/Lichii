@@ -646,7 +646,6 @@ public:
         if (count.load(std::memory_order_acquire) == 0) {
             return;
         }
-        Common::CriticalPath::Signal(Common::CriticalPath::Channel::Semaphore, device_address);
         bool latched = false;
         {
             std::scoped_lock lk{mutex};
@@ -654,6 +653,11 @@ public:
                 if (slot.owner.load(std::memory_order_relaxed) != nullptr &&
                     slot.address == device_address && entry >= slot.first_entry &&
                     Matches(slot, value)) {
+                    if (!slot.latched.load(std::memory_order_relaxed)) {
+                        // Before the latch, which the polling front sees at once.
+                        Common::CriticalPath::Signal(Common::CriticalPath::Channel::Semaphore,
+                                                     device_address);
+                    }
                     slot.latched.store(true, std::memory_order_release);
                     latched = true;
                 }

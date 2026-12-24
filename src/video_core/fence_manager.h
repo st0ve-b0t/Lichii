@@ -405,6 +405,8 @@ public:
             std::atomic<bool> wait_finished{};
             std::function<void()> func([&] {
                 std::scoped_lock lk(wait_mutex);
+                Common::CriticalPath::Signal(Common::CriticalPath::Channel::FenceDone,
+                                             reinterpret_cast<u64>(&wait_finished));
                 wait_finished.store(true, std::memory_order_relaxed);
                 wait_cv.notify_one();
             });
@@ -414,6 +416,8 @@ public:
             // so waiting here without submitting deadlocks (Ocarina of Time entering gameplay).
             SubmitDeferredWork();
             std::unique_lock lk(wait_mutex);
+            const Common::CriticalPath::WaitScope waiting{
+                Common::CriticalPath::Site::FenceDone, reinterpret_cast<u64>(&wait_finished)};
             wait_cv.wait(
                 lk, [&wait_finished] { return wait_finished.load(std::memory_order_relaxed); });
         }
