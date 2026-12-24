@@ -46,7 +46,7 @@ public:
 
     struct Context {
         void* user{};
-        const Word* params{};
+        const Word* params{}; ///< An emit of a computed method may move them (MME DMA)
         Word* regs{}; ///< Layout's offsets are from here
         Word* dram{};
         ReadFn read{};
@@ -93,16 +93,27 @@ public:
         }
         if (generation != code_generation) {
             generation = code_generation;
+            // Uploading any macro drops them all.
+            if (std::ranges::any_of(programs, &Program::known)) {
+                ++discards;
+            }
             programs.assign(code.size() / 3, {});
             arena.reset();
         }
-        if (start >= programs.size()) {
+        if (start >= programs.size() || GaveUp()) {
             return outside;
         }
         const Report report = Compile(code, start);
         made(std::as_const(programs[start]), report);
         return programs[start];
     }
+
+    /// Whether macros were uploaded between calls so often that nothing more is compiled.
+    bool GaveUp() const {
+        return discards >= MaxDiscards;
+    }
+
+    static constexpr Word MaxDiscards = 256;
 
 private:
     static constexpr std::size_t MaxNodes = 512;
@@ -688,6 +699,9 @@ private:
             }
             mov(arg1.cvt32(), ecx);
             CallEmit(layout.emitter(~Word{0}));
+            // An MME DMA into the FIFO may have moved the parameters. The ones read here stay
+            // where they are in it: it only grows.
+            mov(params, qword[ctx + offsetof(Context, params)]);
             L(done);
             Load(eax, {Value::Temp, Increment});
             add(Memory({Value::Temp, Method}), eax);
@@ -966,6 +980,7 @@ private:
 
     const Layout layout;
     std::uint64_t generation{~std::uint64_t{0}};
+    Word discards{};
     std::vector<Program> programs;
     std::unique_ptr<Xbyak::CodeGenerator> arena;
     const Program outside{};
