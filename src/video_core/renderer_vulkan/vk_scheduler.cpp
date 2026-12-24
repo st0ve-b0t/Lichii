@@ -47,6 +47,8 @@
 
 namespace Vulkan {
 
+namespace CriticalPath = Common::CriticalPath;
+
 static_assert(VideoCommon::GpuPassTable::NoFormat == VideoCore::Surface::PixelFormat::Invalid);
 
 namespace {
@@ -432,6 +434,7 @@ bool Scheduler::WaitSubmitted(u64 tick) {
     }
     auto& split = VideoCommon::GpuSplit::Get();
     split.RequestIdleHook();
+    const CriticalPath::WaitScope waiting{CriticalPath::Site::TickRecorded, tick};
     // No time limit: the back can spend seconds on one entry (a large shader's translation),
     // and a fence reported as submitted before it is would release its downloads too early.
     const auto start = std::chrono::steady_clock::now();
@@ -488,6 +491,7 @@ void Scheduler::WaitWorker() {
     JoinRecorders();
     DispatchWork();
 
+    const CriticalPath::WaitScope waiting{CriticalPath::Site::WorkerDrain};
     // Ensure the queue is drained.
     {
         std::unique_lock ql{queue_mutex};
@@ -599,6 +603,7 @@ void Scheduler::DispatchWork() {
         bool wake;
         {
             std::scoped_lock ql{queue_mutex};
+            CriticalPath::Signal(CriticalPath::Channel::Chunk, ++chunks_sent);
             work_queue.push(std::move(chunk));
             wake = worker_waiting;
         }
@@ -901,6 +906,8 @@ bool Scheduler::UpdateDescriptorBufferChunk(u32 descriptor_chunk) {
 
 void Scheduler::WorkerThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("VulkanWorker");
+    CriticalPath::NameThread(CriticalPath::Role::Worker);
+    u64 chunks_taken = 0;
     const Common::DkbCpuTrace::Registration trace_thread{Common::DkbCpuTrace::Role::VulkanWorker};
     const VideoCommon::StutterTrace::ThreadScope stutter_thread{
         VideoCommon::StutterTrace::Thread::Worker};
@@ -932,6 +939,8 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // Wait for work.
             {
                 const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::WorkerIdle};
+                const CriticalPath::WaitScope waiting{CriticalPath::Site::WorkerQueue,
+                                                      ++chunks_taken};
                 work_cv.wait(lk, stop_token, [&] {
                     worker_waiting = !TryPopQueue(work);
                     return !worker_waiting;
@@ -1635,6 +1644,7 @@ void Scheduler::StartSubmitThread() {
         },
         [] {
             Common::SetCurrentThreadName("VulkanSubmit");
+            CriticalPath::NameThread(CriticalPath::Role::Submit);
             Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
             Common::SetCurrentThreadToPerformanceCores();
             if (Settings::values.pin_gpu_threads.GetValue()) {
@@ -1674,7 +1684,9 @@ void Scheduler::SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_c
                               VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 tick) {
     const bool profile = VideoCommon::Nx2Profile::Enabled();
     const u64 lock_start = profile ? VideoCommon::Nx2Profile::Now() : 0;
+    CriticalPath::WaitScope waiting{CriticalPath::Site::QueueLock};
     std::scoped_lock lock{submit_mutex};
+    waiting.Pause();
     u64 call_start{};
     u64 cpu_start{};
     u64 sleeps_start{};
@@ -1685,8 +1697,12 @@ void Scheduler::SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_c
         cpu_start = Common::CurrentThreadCpuTimeNs().value_or(0);
         call_start = VideoCommon::Nx2Profile::Now();
     }
-    const VkResult result = master_semaphore->SubmitQueue(cmdbuf, upload_cmdbuf, signal_semaphore,
-                                                          wait_semaphore, tick);
+    const VkResult result = [&] {
+        const CriticalPath::WorkScope submitting{CriticalPath::Site::QueueSubmit, tick};
+        return master_semaphore->SubmitQueue(cmdbuf, upload_cmdbuf, signal_semaphore,
+                                             wait_semaphore, tick);
+    }();
+    CriticalPath::Signal(CriticalPath::Channel::QueueLock);
     if (profile) {
         const u64 call_end = VideoCommon::Nx2Profile::Now();
         const u64 cpu_end = Common::CurrentThreadCpuTimeNs().value_or(0);
@@ -1720,6 +1736,8 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     EndPendingOperations();
     InvalidateState();
 
+    // Before the tick moves: who polls for it sees it at once.
+    CriticalPath::Signal(CriticalPath::Channel::TickRecorded, master_semaphore->CurrentTick());
     const u64 signal_value = master_semaphore->NextTick();
     VideoCommon::BackIdleTrace::NoteGpuWork(signal_value);
     Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {

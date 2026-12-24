@@ -17,6 +17,7 @@
 #include <android/api-level.h>
 #endif
 
+#include "common/critical_path.h"
 #include "common/display_hdr.h"
 #include "common/logging.h"
 #include "common/nx2_activity.h"
@@ -299,6 +300,7 @@ bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
     const auto began = std::chrono::steady_clock::now();
     const VkResult result = [this] {
         const auto use_lock = LockForUse();
+        const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::SwapchainImage};
         return device.GetLogical().AcquireNextImageKHR(*swapchain, ACQUIRE_TIMEOUT_NS,
                                                        *present_semaphores[frame_index],
                                                        VK_NULL_HANDLE, &image_index);

@@ -19,6 +19,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/critical_path.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -142,6 +143,8 @@ std::size_t PooledBytes() noexcept {
 
 } // namespace CommandWordsPool
 
+namespace CriticalPath = Common::CriticalPath;
+
 namespace {
 
 void CopierPause() {
@@ -180,6 +183,7 @@ public:
             return 0;
         }
         jobs[queued % Capacity] = job;
+        CriticalPath::Signal(CriticalPath::Channel::SnapshotQueue, queued + 1);
         published.store(queued + 1, std::memory_order_seq_cst);
         if (sleeping.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
@@ -190,6 +194,10 @@ public:
 
     /// Waits until job `number` and the ones before it ran.
     void WaitFor(u64 number) const {
+        if (completed.load(std::memory_order_acquire) >= number) {
+            return;
+        }
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::FrontSnapshot, number};
         for (u32 spins = 0;; ++spins) {
             const u64 done = completed.load(std::memory_order_acquire);
             if (done >= number) {
@@ -216,11 +224,16 @@ private:
 
     void Loop(std::stop_token token) {
         Common::SetCurrentThreadName("GPUSnapshot");
+        CriticalPath::NameThread(CriticalPath::Role::Snapshot);
         Common::PinCurrentThread(Common::PinnedRole::GuestCore);
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         u64 done = 0;
         while (!token.stop_requested()) {
             u64 available = published.load(std::memory_order_acquire);
+            std::optional<CriticalPath::WaitScope> waiting;
+            if (available == done) {
+                waiting.emplace(CriticalPath::Site::SnapshotQueue, done + 1);
+            }
             for (u32 spins = 0; available == done && spins < 2048; ++spins) {
                 CopierPause();
                 available = published.load(std::memory_order_acquire);
@@ -235,8 +248,10 @@ private:
                 sleeping.store(false, std::memory_order_relaxed);
                 continue;
             }
+            waiting.reset();
             for (; done != available; ++done) {
                 Copy(jobs[done % Capacity]);
+                CriticalPath::Signal(CriticalPath::Channel::SnapshotDone, done + 1);
                 completed.store(done + 1, std::memory_order_release);
                 completed.notify_all();
             }
@@ -367,11 +382,16 @@ void DmaPusher::NoteResumed() const {
     using VideoCommon::BackIdleTrace::Progress;
     if (pending_list_tick) {
         VideoCommon::BackIdleTrace::NoteProgress(Progress::ListCopy);
+        CriticalPath::PendingOver(CriticalPath::Site::FrontPendingList, *pending_list_tick);
         return;
     }
-    VideoCommon::BackIdleTrace::NoteProgress(
-        Nx2SemaphoreWaiters::Get().Latched(&puller) ? Progress::Release : Progress::Word,
-        puller.PendingAcquireAddress());
+    const auto& waiters = Nx2SemaphoreWaiters::Get();
+    const bool released = waiters.Latched(&puller);
+    VideoCommon::BackIdleTrace::NoteProgress(released ? Progress::Release : Progress::Word,
+                                             puller.PendingAcquireAddress());
+    CriticalPath::PendingOver(released ? CriticalPath::Site::FrontPendingRelease
+                                       : CriticalPath::Site::FrontPendingWord,
+                              waiters.AddressOf(&puller));
 }
 
 void DmaPusher::DispatchCalls() {

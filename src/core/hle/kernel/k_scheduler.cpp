@@ -7,6 +7,7 @@
 
 #include "common/assert.h"
 #include "common/bit_util.h"
+#include "common/critical_path.h"
 #include "common/fiber.h"
 #include "common/logging.h"
 #include "core/arm/arm_interface.h"
@@ -32,6 +33,19 @@ static void IncrementScheduledCount(Kernel::KThread* thread) {
     if (auto process = thread->GetOwnerProcess(); process) {
         process->IncrementScheduledCount();
     }
+}
+
+/// EDEN_NX2_CRITICAL_PATH: idle and host threads count as nobody.
+static void TraceSwitch(const Kernel::KThread* from, const Kernel::KThread* to) {
+    const auto id = [](const Kernel::KThread* thread) {
+        return thread->GetOwnerProcess() != nullptr ? static_cast<u32>(thread->GetThreadId()) : 0U;
+    };
+    const u32 next = id(to);
+    if (next != 0 && !Common::CriticalPath::GuestThreadKnown(next)) {
+        const auto* const process = to->GetOwnerProcess();
+        Common::CriticalPath::NameGuestThread(next, process->GetName(), process->IsApplication());
+    }
+    Common::CriticalPath::GuestSwitch(id(from), next);
 }
 
 KScheduler::KScheduler(KernelCore& kernel) {
@@ -362,6 +376,9 @@ void KScheduler::SwitchThread(KernelCore& kernel, KThread* next_thread) {
     if (Nx2ThreadStats::g_enabled) {
         Nx2ThreadStats::OnSwitch(cur_thread, next_thread, cur_tick, tick_diff);
     }
+    if (Common::CriticalPath::Recording()) {
+        TraceSwitch(cur_thread, next_thread);
+    }
 
     // Update our previous thread.
     if (cur_process != nullptr) {
@@ -562,6 +579,9 @@ void KScheduler::OnThreadStateChanged(KernelCore& kernel, KThread* thread, Threa
                 cur_state == ThreadState::Runnable,
                 (cur_state & ThreadState::Mask) == ThreadState::Waiting);
         }
+        Common::CriticalPath::GuestState(static_cast<u32>(thread->GetThreadId()),
+                                         (cur_state & ThreadState::Mask) == ThreadState::Waiting,
+                                         cur_state == ThreadState::Runnable);
         // Update the priority queues.
         if (old_state == ThreadState::Runnable) {
             // If we were previously runnable, then we're not runnable now, and we should remove.

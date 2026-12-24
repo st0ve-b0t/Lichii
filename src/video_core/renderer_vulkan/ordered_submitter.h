@@ -11,6 +11,8 @@
 #include <thread>
 #include <utility>
 
+#include "common/critical_path.h"
+
 namespace Vulkan {
 
 /// Runs jobs on a thread of its own, one at a time and in the order they were pushed. Only one
@@ -46,7 +48,11 @@ public:
     void Push(Job job) {
         {
             std::unique_lock lock{mutex};
-            done_cv.wait(lock, [this] { return pending < capacity; });
+            if (pending >= capacity) {
+                const Common::CriticalPath::WaitScope waiting{
+                    Common::CriticalPath::Site::SubmitRoom};
+                done_cv.wait(lock, [this] { return pending < capacity; });
+            }
             ++pending;
             jobs.push(std::move(job));
         }
@@ -56,14 +62,21 @@ public:
     /// Returns once every job pushed before the call has finished running.
     void Drain() {
         std::unique_lock lock{mutex};
-        done_cv.wait(lock, [this] { return pending == 0; });
+        if (pending != 0) {
+            const Common::CriticalPath::WaitScope waiting{Common::CriticalPath::Site::SubmitRoom};
+            done_cv.wait(lock, [this] { return pending == 0; });
+        }
     }
 
 private:
     void Loop() {
         std::unique_lock lock{mutex};
         while (true) {
-            work_cv.wait(lock, [this] { return stopping || !jobs.empty(); });
+            {
+                const Common::CriticalPath::WaitScope waiting{
+                    Common::CriticalPath::Site::SubmitQueue};
+                work_cv.wait(lock, [this] { return stopping || !jobs.empty(); });
+            }
             if (jobs.empty()) {
                 return;
             }

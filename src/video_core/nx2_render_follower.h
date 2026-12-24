@@ -21,9 +21,12 @@
 
 #include "common/assert.h"
 #include "common/common_types.h"
+#include "common/critical_path.h"
 #include "common/scope_exit.h"
 
 namespace VideoCommon {
+
+namespace CriticalPath = Common::CriticalPath;
 
 /// Packets from the GPU back (E) to GPURender (R) in order: an SPSC byte ring of a header and a
 /// typed payload each, built in place, so a packet allocates nothing (port of Fritchii's follower
@@ -158,7 +161,8 @@ public:
                 return Kind::Wake;
             }
             if (sent.load(std::memory_order_acquire) == read_at) {
-                if (RenderWait(wake_flag, before_sleep, before_sleep_arg)) {
+                CriticalPath::WaitScope waiting{CriticalPath::Site::RenderQueue};
+                if (RenderWait(wake_flag, before_sleep, before_sleep_arg, waiting)) {
                     return Kind::Wake;
                 }
                 continue;
@@ -173,6 +177,9 @@ public:
                 continue;
             }
             out_of_order += header.number != played.load(std::memory_order_relaxed) + 1 ? 1 : 0;
+            if ((header.number & 15) == 0) {
+                CriticalPath::Received(CriticalPath::Site::RenderReceived, header.number);
+            }
             void* const payload = at + sizeof(Header);
             if (header.kind == Kind::Packet) {
                 header.play(payload);
@@ -297,6 +304,9 @@ private:
         std::memcpy(at, &header, sizeof(header));
         positions[number & slot_mask] = position;
         write += bytes;
+        if ((number & 15) == 0) {
+            CriticalPath::Signal(CriticalPath::Channel::RenderRing, number);
+        }
         if ((number & 63) == 0) [[unlikely]] {
             const u64 depth = number - played.load(std::memory_order_relaxed);
             max_depth = depth > max_depth ? depth : max_depth;
@@ -309,6 +319,7 @@ private:
 
     template <typename Ready>
     bool RoomWait(Ready&& ready) {
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::BackRoom};
         const bool waited = EngineWait(ready) != Waited::No;
         room_waits += waited ? 1 : 0;
         return waited;
@@ -336,7 +347,7 @@ private:
     }
 
     bool RenderWait(std::atomic<bool>* wake_flag, void (*before_sleep)(void*),
-                    void* before_sleep_arg) {
+                    void* before_sleep_arg, CriticalPath::WaitScope& waiting) {
         const auto ready = [&] {
             return sent.load(std::memory_order_acquire) != read_at ||
                    (wake_flag != nullptr && wake_flag->load(std::memory_order_acquire));
@@ -346,7 +357,9 @@ private:
                    sent.load(std::memory_order_acquire) == read_at;
         }
         if (before_sleep != nullptr) {
+            waiting.Pause();
             before_sleep(before_sleep_arg);
+            waiting.Resume();
         }
         r_sleeping_ptr->store(true, std::memory_order_seq_cst);
         const u32 seen = r_wake_ptr->load(std::memory_order_seq_cst);
@@ -362,6 +375,7 @@ private:
 
     void WakeRender() {
         if (r_sleeping_ptr->load(std::memory_order_seq_cst)) {
+            CriticalPath::Signal(CriticalPath::Channel::WakeRender);
             r_wake_ptr->fetch_add(1, std::memory_order_seq_cst);
             r_wake_ptr->notify_one();
         }
@@ -369,6 +383,7 @@ private:
 
     void WakeEngine() {
         if (e_waiting.load(std::memory_order_seq_cst)) {
+            CriticalPath::Signal(CriticalPath::Channel::WakeBackRender);
             e_wake.fetch_add(1, std::memory_order_seq_cst);
             e_wake.notify_one();
         }

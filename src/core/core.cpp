@@ -13,6 +13,7 @@
 #include "game_settings.h"
 #include "common/cpu_features.h"
 #include "audio_core/audio_core.h"
+#include "common/critical_path.h"
 #include "common/fs/fs.h"
 #include "common/literals.h"
 #include "common/logging.h"
@@ -426,6 +427,7 @@ struct System::Impl {
             return SystemResultStatus::ErrorMemoryAllocation;
         }
         Kernel::Nx2ThreadStats::ReadSwitch();
+        Common::CriticalPath::StartSession();
 #if defined(ARCHITECTURE_x86_64)
         core_timing.ConfigureInlineCntpct(!Kernel::Nx2ThreadStats::g_enabled &&
                                          !system.DebuggerEnabled());
@@ -711,6 +713,7 @@ struct System::Impl {
         Nx2Debug::SessionUse::BeginTeardown();
         VideoCore::Nx2Debug::EndSession();
         debug_service.reset();
+        Common::CriticalPath::StopSession();
         SetShuttingDown(true);
         Common::ADPF::Shutdown();
 

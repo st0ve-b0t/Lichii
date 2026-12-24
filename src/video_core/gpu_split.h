@@ -21,6 +21,7 @@
 
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
+#include "common/critical_path.h"
 #include "common/spin_recursive_mutex.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_render_follower.h"
@@ -1029,6 +1030,7 @@ public:
         if (render_flush_active.load(std::memory_order_acquire)) {
             render_flush_requested.store(true, std::memory_order_seq_cst);
             if (render_sleeping.load(std::memory_order_seq_cst)) {
+                Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeRender);
                 render_wake.fetch_add(1, std::memory_order_seq_cst);
                 render_wake.notify_one();
             }
@@ -1036,6 +1038,7 @@ public:
         }
         hook_requested.store(true, std::memory_order_seq_cst);
         if (back_waiting.load(std::memory_order_seq_cst)) {
+            Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeBack);
             wake.fetch_add(1, std::memory_order_seq_cst);
             wake.notify_one();
         }
@@ -1046,12 +1049,14 @@ public:
         if (render_flush_active.load(std::memory_order_acquire)) {
             render_flush_requested.store(true, std::memory_order_seq_cst);
             if (render_sleeping.load(std::memory_order_seq_cst)) {
+                Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeRender);
                 render_wake.fetch_add(1, std::memory_order_seq_cst);
                 render_wake.notify_one();
             }
         }
         hook_requested.store(true, std::memory_order_seq_cst);
         if (back_waiting.load(std::memory_order_seq_cst)) {
+            Common::CriticalPath::Signal(Common::CriticalPath::Channel::WakeBack);
             wake.fetch_add(1, std::memory_order_seq_cst);
             wake.notify_one();
         }
@@ -1871,6 +1876,31 @@ private:
     [[nodiscard]] bool Reached(u64 target, bool on_engine, std::memory_order order) const {
         return on_engine ? ReachedOnEngine(target, order) : FrontPosition(order) >= target;
     }
+    // EDEN_NX2_CRITICAL_PATH
+    /// Positions are noted once in this many bits of ring words.
+    static constexpr u32 TraceShift = 11;
+    /// The back or GPURender got further: notes it if the front waits for just that.
+    void TracePosition() {
+        if (Common::CriticalPath::Recording()) [[unlikely]] {
+            TracePositionSlow();
+        }
+    }
+    void TracePositionSlow();
+    /// The front waits for `target` while this lives.
+    class FrontWaitTrace {
+    public:
+        FrontWaitTrace(GpuSplit& split, DrainSite site, u64 target, bool on_engine);
+        ~FrontWaitTrace();
+        FrontWaitTrace(const FrontWaitTrace&) = delete;
+        FrontWaitTrace& operator=(const FrontWaitTrace&) = delete;
+
+    private:
+        GpuSplit& split;
+        Common::CriticalPath::WaitScope waiting;
+    };
+    std::atomic<u64> trace_target{~u64{0}};
+    std::atomic<bool> trace_on_engine{};
+
     /// The back after storing "consumed", GPURender after each packet: raises "played".
     void RaisePlayed();
     /// Variant called on the back immediately after a seq_cst store of `pos` to `consumed`.
