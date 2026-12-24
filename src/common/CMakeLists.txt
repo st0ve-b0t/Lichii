@@ -34,6 +34,11 @@ add_library(
     container_hash.h
     core_pinning.cpp
     core_pinning.h
+    critical_path.cpp
+    critical_path.h
+    critical_path_analysis.cpp
+    critical_path_analysis.h
+    critical_path_ring.h
     demangle.cpp
     demangle.h
     device_power_state.cpp

@@ -6,6 +6,7 @@
 add_executable(tests
     common/addon_config.cpp
     common/atomic_ref.cpp
+    common/critical_path.cpp
     common/thread_worker.cpp
     lichii/vibration_strengths.cpp
     lichii/vulkan_device_selection.cpp
