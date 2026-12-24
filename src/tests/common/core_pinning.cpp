@@ -455,6 +455,28 @@ private:
 
 } // Anonymous namespace
 
+TEST_CASE("Core pinning: kept pins are a role's mask, and nothing else on the back's core",
+          "[common][core_pinning]") {
+    const std::array<u32, 2> back_cpus{2, 8};
+    const std::array<u32, 2> front_cpus{1, 7};
+    const std::array<u32, 12> every_cpu{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const cpu_set_t back = MaskOf(back_cpus);
+    const cpu_set_t front = MaskOf(front_cpus);
+    const cpu_set_t all = MaskOf(every_cpu);
+    // What GameMode does: every thread on every CPU.
+    const cpu_set_t pinned = Common::detail::KeptMask(all, &front, back);
+    CHECK(CPU_EQUAL(&pinned, &front));
+    const cpu_set_t other = Common::detail::KeptMask(all, nullptr, back);
+    CHECK(CPU_COUNT(&other) == 10);
+    CHECK_FALSE(CPU_ISSET(2, &other));
+    CHECK_FALSE(CPU_ISSET(8, &other));
+    // Nothing to do the second time, and a thread with only the back's CPUs keeps them.
+    const cpu_set_t again = Common::detail::KeptMask(other, nullptr, back);
+    CHECK(CPU_EQUAL(&again, &other));
+    const cpu_set_t only = Common::detail::KeptMask(back, nullptr, back);
+    CHECK(CPU_EQUAL(&only, &back));
+}
+
 // Reserves two of the CPUs this process may run on, whatever the host: the threads keep their
 // own masks less those two, and get exactly their old masks back.
 TEST_CASE("Core pinning: a reservation keeps each thread's own mask and restores it",

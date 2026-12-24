@@ -240,8 +240,8 @@ void ReleaseReservedCpus() noexcept;
 /// ReleaseReservedCpus; the back calls it when it stops.
 void ReleaseGpuBackCore() noexcept;
 
-/// Whether ReserveGpuBackCore reserves a core on this machine: the four-core plan (Linux; false
-/// elsewhere).
+/// Whether ReserveGpuBackCore reserves a core on this machine: the four-core plan, or any plan with
+/// EDEN_NX2_KEEP_GPU_PINS=1 (Linux; false elsewhere).
 [[nodiscard]] bool ReservesGpuBackCore();
 /// Whether PinCurrentThread pins any role on this machine (Linux; false elsewhere).
 [[nodiscard]] bool PlansGpuThreadPinning();

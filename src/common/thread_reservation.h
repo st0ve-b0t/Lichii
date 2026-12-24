@@ -65,6 +65,21 @@ struct ThreadAccess {
     return restored;
 }
 
+/// The mask a thread should have while the GPU pins are kept (EDEN_NX2_KEEP_GPU_PINS): its role's
+/// mask if it pinned itself, and otherwise its own without the back's CPUs. A thread with only the
+/// back's CPUs is left as it is, as by the reservation.
+[[nodiscard]] inline cpu_set_t KeptMask(const cpu_set_t& current, const cpu_set_t* role,
+                                        const cpu_set_t& back) noexcept {
+    if (role != nullptr) {
+        return *role;
+    }
+    cpu_set_t shared;
+    CPU_AND(&shared, &current, &back);
+    cpu_set_t kept;
+    CPU_XOR(&kept, &current, &shared);
+    return CPU_COUNT(&kept) != 0 ? kept : current;
+}
+
 [[nodiscard]] ThreadAccess ProcessThreadAccess() noexcept;
 /// As the public functions; neither throws. A listing that fails is tried again (up to three
 /// times); an exception from `access` ends that walk at once, without a retry, and is handled as
