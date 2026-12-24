@@ -87,6 +87,7 @@ public:
         /// When an unmet poll last drained (CanResumeAcquire)
         std::chrono::steady_clock::time_point last_drain;
         bool reported; ///< The 2 s warning was logged
+        bool valve_put_off{}; ///< EDEN_NX2_ACQUIRE_VALVE_LONG put the next valve drain off
 
         [[nodiscard]] bool Matches(u32 current) const;
         /// Whether it waits for the word to reach `value` (greater or equal).

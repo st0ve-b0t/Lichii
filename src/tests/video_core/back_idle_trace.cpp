@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "video_core/nx2_back_idle_trace.h"
+#include "video_core/nx2_list_wait_trace.h"
 
 using namespace VideoCommon::BackIdleTrace;
 
@@ -57,4 +58,26 @@ TEST_CASE("BackIdleTrace: host GPU time within a wait", "[video_core]") {
     // Before the first change known the state was the opposite of it.
     REQUIRE(BusyNs(std::span{changes}.subspan(1), 0, 300) == 120 + 60);
     REQUIRE(BusyNs({}, 0, 100) == 0);
+}
+
+TEST_CASE("ListWaitTrace: waits are named by writer and program", "[video_core]") {
+    using namespace VideoCommon;
+    using namespace std::chrono_literals;
+    const ListWaitTrace::Clock::time_point start{1h};
+    ListWaitTrace trace;
+    CHECK(trace.Take(start).empty());
+    trace.Begin();
+    trace.Add({ListWriter::PlacedCopy, 0}, 1ms);
+    trace.NoteWritten();
+    trace.Begin(); // This list did not wait: being on GPU-written pages is not counted.
+    trace.NoteWritten();
+    trace.Begin();
+    trace.Add({ListWriter::ShaderCold, 0x1200}, 2ms);
+    trace.Begin();
+    trace.Add({ListWriter::ShaderCold, 0x1200}, 3ms);
+    CHECK(trace.Take(start + 9s).empty());
+    CHECK(trace.Take(start + 10s) ==
+          "cold shader 0x1200 2x 5.0 ms (0 on pages the GPU then had written), "
+          "placed copy 0x0 1x 1.0 ms (1 on pages the GPU then had written)");
+    CHECK(trace.Take(start + 30s).empty());
 }

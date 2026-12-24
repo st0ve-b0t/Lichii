@@ -358,7 +358,12 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(based.configurations[1].on == (zpass | uploads));
 
     // The default list is complete: every switch, and all of them together but the one that makes
-    // another of the pins.
+    // another of the pins. The acquire switches are for a plan that names them.
+    u32 by_name = 0;
+    for (const auto& ab_switch : Vulkan::ab_switches) {
+        const std::string_view name{ab_switch.name};
+        by_name |= name.starts_with("EDEN_NX2_ACQUIRE_") ? Bit(name) : 0;
+    }
     const Plan every = Parse(Vulkan::default_ab_plan);
     const u32 pins = Bit("EDEN_NX2_KEEP_GPU_PINS");
     const u32 back_only = Bit("EDEN_NX2_PIN_BACK_ONLY");
@@ -367,7 +372,7 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(every.configurations[5].on == pins);
     CHECK(every.configurations[6].on == (pins | back_only));
     CHECK(every.configurations.back().on ==
-          ((1U << Vulkan::ab_switches.size()) - 1 - back_only));
+          ((1U << Vulkan::ab_switches.size()) - 1 - back_only - by_name));
 }
 
 TEST_CASE("AbCycle: every third slice is the baseline and rounds are complete", "[video_core]") {

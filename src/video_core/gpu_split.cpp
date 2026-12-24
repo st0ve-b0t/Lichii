@@ -223,6 +223,7 @@ void GpuSplit::MaybeStart(Core::System& system_) {
                  g_acquire_fenced ? "on" : "off", g_acquire_order_gequal ? "ordered" : "as sent",
                  g_acquire_order_early ? "once the release landed" : "with a fence of their own");
     }
+    list_trace = BackIdleTrace::Enabled() ? std::make_unique<ListWaitTrace>() : nullptr;
     ring = std::make_unique<u64[]>(RingWords);
     ++starts; // Before the back starts: its holds name entries with it (EntryTag)
     // EDEN_NX2_RENDER_FOLLOWER: record warm direct draws on GPURender. Off by default; the
@@ -526,6 +527,9 @@ void GpuSplit::Stop() {
     last_writer_position = 0;
     last_sync_position = 0;
     synced_writer_position = 0;
+    list_trace.reset();
+    last_writer = {};
+    synced_writer = {};
     queued_sync_release = 0;
     last_entry_start = 0;
     back_entry_start = 0;
@@ -1404,7 +1408,7 @@ bool GpuSplit::WaitForWrites(const Tegra::MemoryManager& memory, GPUVAddr addres
                    DrainSite::MacroDmaWrites);
 }
 
-void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
+void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size, ListWriter why, u64 code) {
     if (size == 0) {
         return;
     }
@@ -1420,13 +1424,20 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
     // happened in between) or back.position == write_position (same entry).
     if (placed_head != placed_tail) {
         PlacedWriter& back = placed_writers[(placed_tail - 1) & PlacedWritersMask];
+        const auto rename = [&] {
+            if (list_trace) [[unlikely]] {
+                placed_names[(placed_tail - 1) & PlacedWritersMask] = {why, code};
+            }
+        };
         if (back.position == write_position && begin <= back.end && back.begin <= end) {
             back.begin = std::min(back.begin, begin);
             back.end = std::max(back.end, end);
+            rename();
             return;
         }
         if (back.position > last_sync_position && begin >= back.begin && end <= back.end) {
             back.position = write_position;
+            rename();
             return;
         }
     }
@@ -1441,6 +1452,17 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
             ++placed_head;
         }
         if (placed_tail - placed_head == MaxPlacedWriters) {
+            if (list_trace) [[unlikely]] {
+                const u64 position = placed_writers[placed_head & PlacedWritersMask].position;
+                const ListWriterName name{ListWriter::Evicted,
+                                          placed_names[placed_head & PlacedWritersMask].code};
+                if (position > last_writer_position) {
+                    last_writer = name;
+                }
+                if (position <= last_sync_position && position > synced_writer_position) {
+                    synced_writer = name;
+                }
+            }
             const u64 evicted_pos = placed_writers[placed_head++ & PlacedWritersMask].position;
             last_writer_position = std::max(last_writer_position, evicted_pos);
             if (evicted_pos <= last_sync_position) {
@@ -1448,10 +1470,14 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
             }
         }
     }
+    if (list_trace) [[unlikely]] {
+        placed_names[placed_tail & PlacedWritersMask] = {why, code};
+    }
     placed_writers[placed_tail++ & PlacedWritersMask] = PlacedWriter{begin, end, write_position};
 }
 
-void GpuSplit::NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size) {
+void GpuSplit::NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
+                                ListWriter why, u64 code) {
     if (size == 0) {
         return;
     }
@@ -1459,12 +1485,13 @@ void GpuSplit::NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr add
         NoteWriter();
         return;
     }
-    ForEachDeviceRange(memory, address, size,
-                       [this](DAddr device, u64 bytes) { NotePlacedWriter(device, bytes); });
+    ForEachDeviceRange(memory, address, size, [this, why, code](DAddr device, u64 bytes) {
+        NotePlacedWriter(device, bytes, why, code);
+    });
 }
 
 u64 GpuSplit::PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
-                                  u64 max_position) {
+                                  u64 max_position, u64* writer) {
     if (placed_head == placed_tail || size == 0 || max_position <= consumed_cache) {
         return 0;
     }
@@ -1486,6 +1513,9 @@ u64 GpuSplit::PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr a
                 break; // Entries are strictly ordered by write_position
             }
             if (w.begin < dev_end && dev_begin < w.end) {
+                if (writer != nullptr && w.position > target) {
+                    *writer = i;
+                }
                 target = std::max(target, w.position);
             }
         }
@@ -1502,17 +1532,35 @@ bool GpuSplit::WaitForListCopyWriters(const Tegra::MemoryManager& memory, GPUVAd
 
 bool GpuSplit::WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVAddr address,
                                        u64 size) {
+    if (list_trace) [[unlikely]] {
+        list_trace->Begin();
+    }
     if (last_sync_position <= consumed_cache) {
         return false;
     }
+    u64 writer = 0;
     const u64 placed = synced_writer_position >= last_sync_position
                            ? 0
-                           : PlacedWritersTarget(memory, address, size, last_sync_position);
+                           : PlacedWritersTarget(memory, address, size, last_sync_position,
+                                                 list_trace ? &writer : nullptr);
     const u64 target = std::max(synced_writer_position, placed);
     if (target <= consumed_cache) {
         return false;
     }
-    return WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    if (!list_trace) [[likely]] {
+        return WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    }
+    const ListWriterName name =
+        placed > synced_writer_position ? placed_names[writer & PlacedWritersMask] : synced_writer;
+    const auto start = ListWaitTrace::Clock::now();
+    if (const std::string text = list_trace->Take(start); !text.empty()) {
+        LOG_INFO(HW_GPU, "List writer waits in 10 s by writer and program: {}", text);
+    }
+    const bool waited = WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    if (waited) {
+        list_trace->Add(name, ListWaitTrace::Clock::now() - start);
+    }
+    return waited;
 }
 
 bool GpuSplit::WaitForSyncedWriters() {
@@ -2770,6 +2818,8 @@ void GpuSplit::ReportAcquire() {
         return;
     }
     next = now + std::chrono::seconds{10};
+    // Not taken: the cycle reads it as it grows.
+    static u64 valve_put_off_seen{};
     auto& stats = g_acquire_stats;
     const auto take = [](std::atomic<u64>& counter) {
         return counter.exchange(0, std::memory_order_relaxed);
@@ -2877,6 +2927,14 @@ void GpuSplit::ReportAcquire() {
              "already meets: {} of {}; for one to a mirrored word whose fence has yet to run: {} of {}",
              sites.empty() ? "none" : sites, trigger_not_met, trigger_not_met_twice,
              queued_unknown_met, queued_unknown, queued_mirrored_met, queued_mirrored);
+    LOG_INFO(HW_GPU,
+             "Acquire valve in 10 s (now {} ms): {} drains, {} put off past 1 ms; {} acquires met "
+             "right after one, which had waited {:.1f} ms in all, {:.1f} ms at most",
+             (AcquireValveLongSwitch().On() ? AcquireValveLong : AcquireValve).count(),
+             valve_drains, stats.valve_put_off.load(std::memory_order_relaxed) - valve_put_off_seen,
+             take(stats.valve_met), static_cast<double>(take(stats.valve_met_ns)) / 1e6,
+             static_cast<double>(take(stats.valve_met_max_ns)) / 1e6);
+    valve_put_off_seen = stats.valve_put_off.load(std::memory_order_relaxed);
     const u64 qmd_valued = take(stats.qmd_valued);
     const u64 qmd_waits = take(stats.qmd_waits);
     const u64 qmd_late = take(stats.qmd_late);

@@ -633,6 +633,9 @@ bool DmaPusher::Step() {
                                                   size_t{header.size} * sizeof(u32));
                     gpu_written = IsGpuWrittenCommands(dma_state.dma_get,
                                                        size_t{header.size} * sizeof(u32));
+                    if (gpu_written) {
+                        split.NoteListWritten();
+                    }
                 }
             }
         } else {
@@ -1406,14 +1409,16 @@ void DmaPusher::NoteEngineWrites(Engines::EngineTypes type, u32 method) {
     }
     const auto writes = MaxwellDMA::WritesOfLaunch(dma_registers);
     split.NoteWrite(memory_manager, writes.destination.address, writes.destination.size);
-    split.NotePlacedWriter(memory_manager, writes.destination.address, writes.destination.size);
+    split.NotePlacedWriter(memory_manager, writes.destination.address, writes.destination.size,
+                           VideoCommon::ListWriter::PlacedCopy);
     if (writes.semaphore.size == 0) {
         return;
     }
     // As MaxwellDMA::ReleaseSemaphore writes it: fence-flagged reports, which land once their
     // fence ran.
     split.NoteSemaphoreRelease(memory_manager, writes.semaphore.address, writes.semaphore.size);
-    split.NotePlacedWriter(memory_manager, writes.semaphore.address, writes.semaphore.size);
+    split.NotePlacedWriter(memory_manager, writes.semaphore.address, writes.semaphore.size,
+                           VideoCommon::ListWriter::PlacedCopy);
     const auto device = memory_manager.GpuToCpuAddress(writes.semaphore.address);
     if (!device) {
         return;
