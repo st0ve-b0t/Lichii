@@ -384,6 +384,9 @@ constexpr u64 GamePushOffset = 0x400000;
 constexpr u64 GamePushSize = 0x100000;
 constexpr u64 GameDataStep = 0x2000;
 constexpr u64 GameTargetStep = 0x40000;
+/// From this frame on, vertices and indices are in memory mapped then, behind the rest.
+constexpr u32 GameMapFrame = 12;
+constexpr u64 GameLateSize = 0x10000;
 
 /// A guest mark and a Writes record of the ranges.
 void GuestWrites(Writer& writer, u64 time_ns,
@@ -470,18 +473,32 @@ bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 dra
     for (u32 frame = 0; frame < frames; ++frame) {
         const u32 buffer = frame % GameBuffers;
         const u64 target = TargetOffset + buffer * GameTargetStep;
-        const u64 data = buffer * GameDataStep;
+        const bool late = frame >= GameMapFrame;
+        const u64 vertex_data = (late ? Size : VertexOffset) + buffer * GameDataStep;
+        const u64 index_data = vertex_data + (IndexOffset - VertexOffset);
         const u64 start = Frame * frame;
         // Frame N reaches N + 1. The guest builds a frame once the one two before it is done.
         if (frame >= 2) {
             writer.WritePod(RecordType::GuestWait, GuestWaitRecord{start, GameSyncpoint, frame - 1});
+        }
+        if (frame >= 2 && frame % 4 == 0) {
+            // A look at what the GPU drew there, before it is drawn over.
+            writer.WritePod(RecordType::GuestRead,
+                            GuestReadRecord{start, DeviceBase + target, PageSize});
+        }
+        if (frame == GameMapFrame) {
+            writer.WritePod(RecordType::SmmuMap, SmmuMapRecord{DeviceBase + Size,
+                                                               PhysicalBase + Size, GameLateSize});
+            writer.WritePod(RecordType::GmmuMap,
+                            GmmuMapRecord{0, static_cast<u32>(Tegra::PTEKind::PITCH),
+                                          GpuBase + Size, DeviceBase + Size, GameLateSize, 0, 0});
         }
         std::array<f32, Vertices.size()> vertices = Vertices;
         for (f32& coordinate : vertices) {
             coordinate *= 1.0f - 0.03f * static_cast<f32>(frame % 9);
         }
         GuestWrites(writer, start,
-                    {{VertexOffset + data, AsBytes(vertices)}, {IndexOffset + data, AsBytes(Indices)}});
+                    {{vertex_data, AsBytes(vertices)}, {index_data, AsBytes(Indices)}});
         u32 seed = 0x9e3779b9u * (frame + 1);
         for (u32 part = 0; part < Parts; ++part) {
             Commands commands;
@@ -489,10 +506,10 @@ bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 dra
                 commands = frame == 0 ? DrawSetup() : Commands{};
                 const Commands bind = BindTarget(target);
                 commands.words.insert(commands.words.end(), bind.words.begin(), bind.words.end());
-                const u64 stream = GpuBase + VertexOffset + data;
+                const u64 stream = GpuBase + vertex_data;
                 commands.Method(MAXWELL3D_REG_INDEX(vertex_streams) + 1,
                                 {static_cast<u32>(stream >> 32), static_cast<u32>(stream)});
-                const u64 indices = GpuBase + IndexOffset + data;
+                const u64 indices = GpuBase + index_data;
                 const u64 indices_end = indices + sizeof(Indices);
                 commands.Method(MAXWELL3D_REG_INDEX(index_buffer),
                                 {static_cast<u32>(indices >> 32), static_cast<u32>(indices),

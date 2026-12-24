@@ -212,6 +212,7 @@ private:
     bool Present(const Record& record, std::string& error);
     Tegra::MemoryManager* AddressSpace(u32 id);
     void MapGmmu(const GmmuMapRecord& map);
+    void MapGuestPages(const SmmuMapRecord& map);
     void MapSmmu(const SmmuMapRecord& map);
 
     Core::System& system;
@@ -495,6 +496,7 @@ bool Replayer::BringUp(std::string& error) {
     auto& smmu = system.Host1x().MemoryManager();
     asid = smmu.RegisterProcess(&process->GetMemory());
     for (const SmmuMapRecord& map : smmu_maps) {
+        MapGuestPages(map);
         MapSmmu(map);
     }
 
@@ -572,7 +574,8 @@ void Replayer::MapGmmu(const GmmuMapRecord& map) {
     }
 }
 
-void Replayer::MapSmmu(const SmmuMapRecord& map) {
+/// Lets the guest's side reach the physical pages.
+void Replayer::MapGuestPages(const SmmuMapRecord& map) {
     auto& table = process->GetPageTable().GetImpl();
     auto* const base = system.DeviceMemory().buffer.BackingBasePointer();
     for (u64 offset = 0; offset < map.size; offset += PageSize) {
@@ -588,6 +591,9 @@ void Replayer::MapSmmu(const SmmuMapRecord& map) {
             pages.push_back(device_page);
         }
     }
+}
+
+void Replayer::MapSmmu(const SmmuMapRecord& map) {
     auto& smmu = system.Host1x().MemoryManager();
     smmu.AllocateFixed(map.device_address, map.size);
     smmu.Map(map.device_address, map.physical_address, map.size, asid);
@@ -740,7 +746,10 @@ void Replayer::GuestWait(const GuestWaitRecord& wait) {
     }
     {
         const Timer timer{*this, Waits};
-        (void)ReachSyncpoint(wait.syncpoint, wait.value);
+        NoteGuestWaitBegins();
+        if (ReachSyncpoint(wait.syncpoint, wait.value)) {
+            NoteGuestWaited(wait.syncpoint, wait.value);
+        }
     }
     SetAnchor(wait.time_ns);
 }
@@ -1096,7 +1105,18 @@ bool Replayer::Stream(std::string& error) {
                 return false;
             }
             const auto map = record->As<SmmuMapRecord>();
-            gpu.RunInOrder([this, map] { MapSmmu(map); }, true);
+            if (options.pace != Pace::Ordered) {
+                // The guest may store to them before the GPU thread gets to the map.
+                MapGuestPages(map);
+                gpu.RunInOrder([this, map] { MapSmmu(map); }, true);
+                break;
+            }
+            gpu.RunInOrder(
+                [this, map] {
+                    MapGuestPages(map);
+                    MapSmmu(map);
+                },
+                true);
             break;
         }
         case RecordType::SmmuUnmap: {
