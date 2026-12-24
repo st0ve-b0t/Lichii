@@ -1178,18 +1178,33 @@ void BufferCacheRuntime::WaitForHostRead(u64 tick) {
     }
     auto& master = scheduler.GetMasterSemaphore();
     const auto sample = master.BeginWaitSample(tick);
+    const bool split = VideoCore::AsyncReadback::t_reading && VideoCommon::Nx2Profile::Enabled();
+    auto& times = VideoCore::ReadBackSites::t_split;
+    const u64 start = split ? VideoCore::AsyncReadback::Now() : 0;
+    const auto note_behind = [&] {
+        if (split) {
+            master.Refresh();
+            times.behind = tick - (std::min)(master.KnownGpuTick(), tick);
+        }
+    };
     // A queued tick may not be submitted yet. Only the split's back submits: other threads ask it
     // to, as for fences (InnerFence::Wait). On the back, and once it has stopped, Wait submits it.
     if (!scheduler.IsSubmitted(tick) && VideoCommon::GpuSplit::Get().Active() &&
         !VideoCommon::GpuSplit::OwnsScheduler() && scheduler.WaitSubmitted(tick)) {
+        times.flush_ns = split ? VideoCore::AsyncReadback::Now() - start : 0;
+        note_behind();
         master.Wait(tick);
     } else {
+        note_behind();
         scheduler.Wait(tick);
     }
     const auto source = VideoCore::AsyncReadback::t_reading
                             ? MasterSemaphore::WaitSource::GuestRead
                             : MasterSemaphore::WaitSource::GpuSideWrite;
-    master.EndWaitSample(sample, tick, source);
+    if (const auto accepted = master.EndWaitSample(sample, tick, source); split && accepted) {
+        times.submit_ns = accepted->first - (std::min)(accepted->first, times.flush_ns);
+        times.gpu_ns = accepted->second;
+    }
 }
 
 bool BufferCacheRuntime::IsFreeNow(u64 tick) {

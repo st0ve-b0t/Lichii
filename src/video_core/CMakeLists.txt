@@ -22,6 +22,7 @@ add_library(video_core STATIC
     buffer_cache/compute_write_grid.h
     buffer_cache/indirect_buffer.h
     buffer_cache/memory_tracker_base.h
+    buffer_cache/read_back_waits.h
     buffer_cache/texel_view_cache.h
     buffer_cache/usage_tracker.h
     buffer_cache/virtual_range_cache.h
@@ -104,6 +105,7 @@ add_library(video_core STATIC
     host1x/vic_geometry.cpp
     host1x/vic_geometry.h
     late_read_counts.h
+    live_switch.h
     macro.cpp
     macro.h
     macro_memo.h
@@ -143,6 +145,8 @@ add_library(video_core STATIC
     native_qmd.h
     native_query_trace.h
     nx2.h
+    nx2_ab_cycle.cpp
+    nx2_ab_cycle.h
     nx2_back_idle_trace.cpp
     nx2_back_idle_trace.h
     nx2_list_macro_trace.cpp
@@ -164,6 +168,7 @@ add_library(video_core STATIC
     nx2_stutter_trace.h
     nx2_perf.h
     nx2_async_readback.h
+    read_back_sites.h
     nx2_backx.h
     nx2_download_trace.h
     nx2_drain_check.h
@@ -213,6 +218,7 @@ add_library(video_core STATIC
     renderer_vulkan/present/util.h
     renderer_vulkan/present/window_adapt_pass.cpp
     renderer_vulkan/present/window_adapt_pass.h
+    renderer_vulkan/ab_switches.h
     renderer_vulkan/blit_image.cpp
     renderer_vulkan/blit_image.h
     renderer_vulkan/color_compression.h

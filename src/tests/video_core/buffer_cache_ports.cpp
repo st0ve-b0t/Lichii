@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
 #include <thread>
 #include <vector>
@@ -545,6 +546,12 @@ struct BufferCacheTestAccess {
                    download.speculative_clean_ranges->Intersects(addr, 1);
         });
     }
+    static void EndFrame(Cache& cache) {
+        cache.early_submits_this_frame = 0;
+    }
+    static u32 EarlySubmits(Cache& cache) {
+        return cache.early_submits_this_frame;
+    }
     static u32 MaxUnreadWrites() {
         return Cache::MaxUnreadWrites;
     }
@@ -697,6 +704,18 @@ void SetEnv(const char* name, const char* value) {
     }
 #endif
 }
+
+/// A switch on or off for a test, put back after it.
+struct LiveGate {
+    LiveGate(VideoCommon::LiveSwitch& value_, bool on) : value{value_}, before{value_.On()} {
+        value.Set(on);
+    }
+    ~LiveGate() {
+        value.Set(before);
+    }
+    VideoCommon::LiveSwitch& value;
+    bool before;
+};
 
 struct EnvGate {
     explicit EnvGate(const char* name_) : name{name_} {
@@ -2296,6 +2315,249 @@ TEST_CASE("Pages read after each GPU write get their downloads right behind the 
     REQUIRE(Access::ReadDownloads(*f.cache) == 0);
     REQUIRE(VideoCore::g_read_downloads == 0);
     REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x1000));
+}
+
+TEST_CASE("A read of landed bytes waits for other bytes of its page unless EDEN_NX2_READBACK_EXACT",
+          "[buffer_ports]") {
+    const bool exact = GENERATE(false, true);
+    const LiveGate gate{VideoCommon::ReadBackWaits::ExactSwitch(), exact};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    // Two results on one page, both learned and landed.
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x40, frame);
+        ReadWord(f, 0x20000);
+        WriteByDispatch(f, id, 0x20040, 0x40, static_cast<u8>(0x10 + frame));
+        ReadWord(f, 0x20040);
+    }
+    const u32 waits = f.runtime.host_read_waits;
+    // The GPU writes the first again, and its download is still on its way.
+    WriteByDispatch(f, id, 0x20000, 0x40, 3);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+    const auto other = ReadWord(f, 0x20040);
+    REQUIRE(f.bytes[0x10040] == 0x12);
+    REQUIRE(f.runtime.host_read_waits == waits + (exact ? 0 : 1));
+    if (!exact) {
+        return;
+    }
+    // The core keeps no area, so its next read of the page asks again.
+    REQUIRE(other.preemtive);
+    REQUIRE(other.start_address == other.end_address);
+    // Bytes the GPU wrote still wait, also when the read only touches them.
+    REQUIRE(f.cache->GetFlushArea(0x2003c, 8)->in_flight);
+    REQUIRE(f.bytes[0x10000] == 2);
+    REQUIRE(ReadWord(f, 0x20000).in_flight);
+    REQUIRE(f.runtime.host_read_waits == waits + 1);
+    REQUIRE(f.bytes[0x10000] == 3);
+    REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x1000));
+}
+
+TEST_CASE("Exact reads take no page whose flush lands more than buffer writes", "[buffer_ports]") {
+    const LiveGate gate{VideoCommon::ReadBackWaits::ExactSwitch(), true};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    // No download is on its way: the read would flush the page. Without word on its query
+    // results it does.
+    WriteByDispatch(f, id, 0x20000, 0x40, 1);
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    bool allowed = false;
+    f.cache->SetReadRunPageFilter([&](DAddr, u64) { return allowed; });
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    allowed = true;
+    REQUIRE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20000, 4)->preemtive);
+    // A query result still to land there counts as not there yet.
+    REQUIRE(f.cache->NoteReportPending(0x20040, 4));
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    f.cache->FinishReport(0x20040, 4);
+    REQUIRE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+}
+
+TEST_CASE("Exact reads of a page end in a wait after MaxExactReads", "[buffer_ports]") {
+    const LiveGate gate{VideoCommon::ReadBackWaits::ExactSwitch(), true};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    WriteByDispatch(f, id, 0x20000, 0x40, 1);
+    for (u32 i = 0; i < VideoCommon::ReadBackWaits::MaxExactReads; ++i) {
+        REQUIRE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    }
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+}
+
+TEST_CASE("The early download a read waits for is submitted at once with EDEN_NX2_READBACK_SUBMIT",
+          "[buffer_ports]") {
+    const bool submit = GENERATE(false, true);
+    const LiveGate gate{VideoCommon::ReadBackWaits::SubmitSwitch(), submit};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    // The guest reads after every second write, and waits.
+    for (u8 frame = 1; frame <= 4; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x40, frame);
+        WriteByDispatch(f, id, 0x20000, 0x40, static_cast<u8>(0x10 + frame));
+        ReadWord(f, 0x20000);
+        REQUIRE(f.bytes[0x10000] == 0x10 + frame);
+    }
+    // Reads 1 and 2 submitted their own. Read 3 found an early download on its way, so frame 4's
+    // second write is the one expected to be waited for; its first is not.
+    REQUIRE(f.runtime.host_read_barriers == (submit ? 3 : 2));
+    REQUIRE(f.runtime.queued_host_reads == (submit ? 3 : 4));
+}
+
+TEST_CASE("Early submissions stop at MaxEarlySubmits a frame", "[buffer_ports]") {
+    const LiveGate gate{VideoCommon::ReadBackWaits::SubmitSwitch(), true};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    constexpr u32 Pages = VideoCommon::ReadBackWaits::MaxEarlySubmits + 1;
+    u32 submitted{}; // Of early downloads; no frame ends here.
+    for (u8 frame = 1; frame <= 4; ++frame) {
+        const u32 before = f.runtime.host_read_barriers;
+        for (u32 page = 0; page < Pages; ++page) {
+            WriteByDispatch(f, id, 0x20000 + page * 0x1000, 0x40, frame);
+        }
+        submitted += f.runtime.host_read_barriers - before;
+        for (u32 page = 0; page < Pages; ++page) {
+            const auto area = f.cache->GetFlushArea(0x20000 + page * 0x1000, 4);
+            if (!area->in_flight && !area->preemtive) {
+                f.cache->DownloadMemoryForRead(area->start_address, 0x1000);
+            }
+        }
+        f.cache->FinishReadDownloads(0x20000, Pages * 0x1000);
+    }
+    REQUIRE(submitted == VideoCommon::ReadBackWaits::MaxEarlySubmits);
+}
+
+TEST_CASE("Exact reads leave pages with several device addresses alone", "[buffer_ports]") {
+    // The core takes the page's one trap again for each of them: a trap armed for the first was off
+    // after the second, and later reads missed the GPU's writes for good.
+    const LiveGate gate{VideoCommon::ReadBackWaits::ExactSwitch(), true};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    f.device.Map(0x100000, 0x20000, 0x1000, f.asid);
+    WriteByDispatch(f, id, 0x20000, 0x40, 1);
+    WriteByDispatch(f, id, 0x25000, 0x40, 1);
+    REQUIRE_FALSE(ReadWord(f, 0x20040).preemtive);
+    REQUIRE(ReadWord(f, 0x25040).preemtive);
+    REQUIRE(f.bytes[0x10000] == 1);
+    REQUIRE(f.bytes[0x15000] == 0);
+    REQUIRE_FALSE(ReadWord(f, 0x25000).preemtive);
+    REQUIRE(f.bytes[0x15000] == 1);
+    f.device.Unmap(0x100000, 0x1000);
+}
+
+TEST_CASE("Early submissions go on while they keep every read from waiting", "[buffer_ports]") {
+    const bool submit = GENERATE(false, true);
+    const LiveGate gate{VideoCommon::ReadBackWaits::SubmitSwitch(), submit};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    u32 waits{};
+    for (u8 frame = 1; frame <= 40; ++frame) {
+        const u32 submits = f.runtime.host_read_barriers;
+        const u32 before = f.runtime.host_read_waits;
+        WriteByDispatch(f, id, 0x20000, 0x40, frame);
+        // Submitted at once, the host GPU has run it when the guest reads. Queued, it has not.
+        if (f.runtime.host_read_barriers != submits) {
+            f.runtime.Complete(f.runtime.submitted_tick);
+        }
+        ReadWord(f, 0x20000);
+        REQUIRE(f.bytes[0x10000] == frame);
+        Access::EndFrame(*f.cache);
+        waits += frame > 4 ? f.runtime.host_read_waits - before : 0;
+    }
+    if (submit) {
+        // One in MaxKeptForecasts + 1 or so goes without, to see whether it would still wait.
+        REQUIRE(waits >= 1);
+        REQUIRE(waits <= 36 / VideoCommon::ReadBackWaits::MaxKeptForecasts + 1);
+    } else {
+        REQUIRE(waits == 36);
+    }
+}
+
+TEST_CASE("The forecast of a read that waits holds, expires and restarts", "[buffer_ports]") {
+    using namespace VideoCommon::ReadBackWaits;
+    ReadCycle cycle;
+    REQUIRE_FALSE(cycle.Write(1));
+    REQUIRE_FALSE(cycle.Read(3, true)); // Nothing to compare with yet.
+    REQUIRE_FALSE(cycle.Write(3));      // That read did not wait.
+    REQUIRE(cycle.Read(3, true));
+    cycle.Waited();
+    REQUIRE_FALSE(cycle.Write(2));
+    for (u32 i = 0; i < MaxKeptForecasts; ++i) {
+        REQUIRE(cycle.Write(3));
+        REQUIRE(cycle.Read(3, true));
+    }
+    REQUIRE(cycle.Write(3));
+    REQUIRE(cycle.Read(3, true));
+    REQUIRE_FALSE(cycle.Write(3)); // This one goes without.
+    cycle.Waited();
+    REQUIRE(cycle.Write(3));
+    REQUIRE_FALSE(cycle.Write(4)); // Past the write foretold, the guest did not read.
+    REQUIRE_FALSE(cycle.Read(4, true));
+    REQUIRE_FALSE(cycle.Write(4));
+    // Without submissions, a read that did not wait says that none will.
+    REQUIRE(cycle.Read(4, false));
+    cycle.Waited();
+    REQUIRE(cycle.Read(4, false));
+    REQUIRE_FALSE(cycle.Write(4));
+}
+
+TEST_CASE("An early download with nothing to bring takes no submission", "[buffer_ports]") {
+    const LiveGate gate{VideoCommon::ReadBackWaits::SubmitSwitch(), true};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    for (u8 frame = 1; frame <= 4; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x40, frame);
+        ReadWord(f, 0x20000);
+    }
+    Access::EndFrame(*f.cache);
+    // The CPU writes over the page's GPU bytes before their download is recorded.
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x40);
+    f.cache->WriteMemory(0x20000, 0x1000);
+    f.cache->NoteWorkRecorded(true);
+    REQUIRE(Access::EarlySubmits(*f.cache) == 0);
+}
+
+TEST_CASE("Read-back switches can flip between any two reads and writes", "[buffer_ports]") {
+    // One run with both off and one with them flipping at random: the guest reads the same bytes.
+    const auto run = [](bool flips) {
+        const LiveGate exact{VideoCommon::ReadBackWaits::ExactSwitch(), false};
+        const LiveGate submit{VideoCommon::ReadBackWaits::SubmitSwitch(), false};
+        Fixture f;
+        const Nx2TitleScope nx2_title;
+        f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+        const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+        std::mt19937 random{7};
+        std::mt19937 flip{11};
+        std::vector<u8> seen;
+        for (u32 step = 0; step < 4000; ++step) {
+            if (flips) {
+                exact.value.Set((flip() & 1) != 0);
+                submit.value.Set((flip() & 1) != 0);
+            }
+            const DAddr address = 0x20000 + (random() % 3) * 0x1000 + (random() % 4) * 0x40;
+            const u32 action = random() % 8;
+            if (action < 3) {
+                WriteByDispatch(f, id, address, 0x40, static_cast<u8>(step));
+            } else if (action == 3) {
+                f.runtime.Complete(f.runtime.submitted_tick);
+                Access::EndFrame(*f.cache);
+            } else {
+                ReadWord(f, address);
+                seen.push_back(f.bytes[address - 0x10000]);
+            }
+        }
+        return seen;
+    };
+    REQUIRE(run(true) == run(false));
 }
 
 TEST_CASE("Early downloads leave what a newer GPU write changed to a download of its own",

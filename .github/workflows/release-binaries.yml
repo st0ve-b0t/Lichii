@@ -22,6 +22,10 @@ on:
         description: Build only the PGO entries, instrumented for training a profile (test builds only, see docs/CI.md)
         type: boolean
         default: false
+      linux_tuned:
+        description: Build only Linux x86-64 PGO, as released, with ThinLTO, and with ThinLTO for Zen 4 (test builds only)
+        type: boolean
+        default: false
       nightly:
         description: Build for the nightly channel; with publish_release, update today's nightly pre-release or roll over on a new UTC day (nx2 only)
         type: boolean
@@ -122,6 +126,12 @@ jobs:
           echo "pgo_train builds are instrumented for profile training; run them with publish_release=false"
           exit 1
 
+      - name: Refuse to publish tuned Linux builds
+        if: inputs.linux_tuned && (inputs.publish_release || inputs.pgo_train)
+        run: |
+          echo "linux_tuned builds are test builds; run them with publish_release=false and pgo_train=false"
+          exit 1
+
       - name: Refuse to publish a nightly from another branch
         if: inputs.nightly && inputs.publish_release && github.ref != 'refs/heads/nx2'
         run: |
@@ -166,7 +176,7 @@ jobs:
     name: ${{ matrix.platform }} binary
     needs: prepare-release
     if: needs.prepare-release.outputs.build == 'true'
-    runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-x86_64-pgo":"ubuntu-24.04","windows-x86_64":"windows-2022","windows-x86_64-pgo":"windows-2022","linux-aarch64":"ubuntu-24.04-arm","macos-arm64":"macos-15"}')[matrix.platform] }}
+    runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-x86_64-pgo":"ubuntu-24.04","linux-x86_64-pgo-lto":"ubuntu-24.04","linux-x86_64-pgo-zen4":"ubuntu-24.04","windows-x86_64":"windows-2022","windows-x86_64-pgo":"windows-2022","linux-aarch64":"ubuntu-24.04-arm","macos-arm64":"macos-15"}')[matrix.platform] }}
     permissions:
       contents: read
       actions: write
@@ -175,6 +185,9 @@ jobs:
       # Baked into the binaries: the update checker compares release tags against it.
       LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
       LICHII_BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
+      # Report a Bug sends to this server. Only published stable and nightly builds get it; forks
+      # and test runs leave it empty, and then a report is only saved on the PC.
+      LICHII_BUG_REPORT_URL: ${{ inputs.publish_release && github.ref == 'refs/heads/nx2' && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content
@@ -183,7 +196,7 @@ jobs:
       # A pgo_train run builds only the PGO entries. The runner is looked up from the platform
       # above, because an include entry for a platform the list leaves out would add it back.
       matrix:
-        platform: ${{ fromJSON(inputs.pgo_train && '["linux-x86_64-pgo"]' || '["linux-x86_64-pgo"]') }}
+        platform: ${{ fromJSON(inputs.linux_tuned && '["linux-x86_64-pgo","linux-x86_64-pgo-lto"]' || '["linux-x86_64-pgo"]') }}
         include:
           # Linux x86-64 PGO builds the same programs with clang against eglantine.profdata (see
           # docs/CI.md). Eden's profile (Eden-CI/PGO) comes from Switch 1 games: with it Mario
@@ -192,6 +205,9 @@ jobs:
           # adds lichii-windows.profdata, an MSVC-ABI profile trained on Ocarina of Time (see
           # docs/CI.md). MSVC still builds for development.
           - platform: linux-x86_64-pgo
+            pgo: true
+            profile: eglantine.profdata
+          - platform: ${{ inputs.linux_tuned && 'linux-x86_64-pgo-lto' || 'linux-x86_64-pgo' }}
             pgo: true
             profile: eglantine.profdata
 
@@ -570,8 +586,9 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG"
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL"
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL"
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES"
-            -DLICHII_BUILD_PLATFORM=${{ matrix.platform }}
+            -DLICHII_BUILD_PLATFORM=${{ inputs.linux_tuned && 'linux-x86_64-pgo' || matrix.platform }}
             -DUSE_DISCORD_PRESENCE=ON
             -DUSE_CCACHE=ON
           )
@@ -597,6 +614,18 @@ jobs:
                 -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false \
                 -Wbackend-plugin -Wno-error=backend-plugin \
                 -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            fi
+            # linux_tuned: ThinLTO, as the Windows builds, and ThinLTO for the Steam Machine's CPU.
+            # Contraction stays off: with FMA, clang would fuse a*b+c and change results.
+            tune=''
+            case '${{ matrix.platform }}' in
+              *-lto) tune='-flto=thin' ;;
+              *-zen4) tune='-flto=thin -march=znver4 -mtune=znver4 -ffp-contract=off' ;;
+            esac
+            if [ -n "$tune" ]; then
+              # The ThinLTO backends run in the link step: one link at a time, for the runner's RAM.
+              src_opts+=" $tune"
+              flags+=(-DCMAKE_JOB_POOLS:STRING=link=1 -DCMAKE_JOB_POOL_LINK=link)
             fi
             # CMake passes CMAKE_CXX_FLAGS to the link step too, so that GCC's crt files and libgcc
             # are linked; libstdc++.so.6 is the system's single copy either way.
@@ -696,6 +725,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=ON \
@@ -739,6 +769,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=ON \

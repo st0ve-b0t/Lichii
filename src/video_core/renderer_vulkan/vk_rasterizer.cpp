@@ -37,6 +37,7 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/thread.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/inline_write_pieces.h"
@@ -51,6 +52,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/ocarina_camera.h"
+#include "video_core/renderer_vulkan/ab_switches.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/framebuffer_clear_layers.h"
@@ -555,11 +557,9 @@ void RasterizerVulkan::ReleaseMeshEmulationBuffers() {
     }
 }
 
-bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed) {
+bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups) {
     namespace SPIRV = Shader::Backend::SPIRV;
-    const auto& draw_state{maxwell3d->draw_manager.draw_state};
-    const u32 groups{(std::min)(MakeDrawParams(draw_state, 1, is_indexed).num_vertices,
-                                device.GetMaxComputeWorkGroupCount()[0])};
+    groups = (std::min)(groups, device.GetMaxComputeWorkGroupCount()[0]);
     {
         static u64 draws{}, empty{}, total_groups{}, frames{}, frames_drawn{};
         static u64 last_frame{~0ULL};
@@ -762,6 +762,29 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         VideoCommon::GpuSplit::RenderThreadOn(), scheduler.BufferArenaEnabled(),
         Scheduler::DeviceSupportsRenderFollower(device));
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
+    if (const char* const plan = VideoCommon::AbCycle::Asked()) {
+        u32 base = 0;
+        for (size_t index = 0; index < ab_switches.size(); ++index) {
+            base |= ab_switches[index].get().On() ? 1U << index : 0U;
+        }
+        if (VideoCommon::Nx2Profile::Enabled()) {
+            LOG_WARNING(Render_Vulkan, "AB cycle | EDEN_NX2_GPU_PROFILE is on: it counts what the "
+                                       "switches would save while they are off, which makes them "
+                                       "look better than they are");
+        }
+        ab_cycle.emplace(VideoCommon::AbCycle::ParsePlan(
+                             std::string_view{plan} == "1" ? default_ab_plan : plan, ab_switches,
+                             ab_launch_only, base),
+                         ab_switches, VideoCommon::AbCycle::ReadOptions(),
+                         [](const std::string& line) {
+                             LOG_INFO(Render_Vulkan, "AB cycle | {}", line);
+                         },
+                         []() -> VideoCommon::AbCycle::Placement {
+                             const Common::PinChecks seen = Common::ReadPinChecks();
+                             return {seen.checks, seen.back_off, seen.back_running,
+                                     seen.sibling_busy};
+                         });
+    }
     oot_performance_scale =
         Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
     any_draw_debug_active = std::getenv("EDEN_NX2_WINDOW_TRACE") != nullptr ||
@@ -934,6 +957,11 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().WatchRenderLocks({});
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(nullptr, nullptr);
+    if (ab_cycle) {
+        ab_cycle->Report("RESULTS at the end", true);
+        ab_cycle.reset(); // puts the switches back
+        Common::HoldGpuPins(Common::PinHold::None);
+    }
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
     scheduler.WaitWorker();
@@ -1553,7 +1581,10 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         TraceRenderState(is_indexed, "mesh-skipped", nullptr);
         return;
     }
-    if (emulated_mesh && !PrepareMeshEmulation(*pipeline, is_indexed)) {
+    if (emulated_mesh &&
+        !PrepareMeshEmulation(
+            *pipeline,
+            MakeDrawParams(maxwell3d->draw_manager.draw_state, 1, is_indexed).num_vertices)) {
         report_failure("mesh emulation buffer limit");
         return;
     }
@@ -2203,10 +2234,12 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         return lend(Reason::Uint8Index);
     }
     // EDEN_NX2_RENDER_UNLEND_MESH: native task/mesh pipelines take the unlent draw (Fritchii
-    // c1bf9ddf94); the compute emulation stays lent.
+    // c1bf9ddf94); the compute emulation stays lent without EDEN_NX2_UNLENT_MESH_EMULATION.
     const bool unlend_mesh =
         VideoCommon::GpuSplit::UnlendsMesh() && device.IsExtMeshShaderSupported();
-    if (regs.IsMeshEnabled() && !unlend_mesh) {
+    const bool unlend_emulation =
+        VideoCommon::GpuSplit::UnlendsMesh() && UnlentMeshEmulation();
+    if (regs.IsMeshEnabled() && !unlend_mesh && !unlend_emulation) {
         return lend(Reason::Mesh);
     }
     if (indirect_reset_enabled && !is_indexed && instance_count == 1 &&
@@ -2225,7 +2258,7 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
             }
             return true;
         }
-        if (params.num_vertices == 0 || !unlend_mesh) {
+        if (params.num_vertices == 0 || (!unlend_mesh && !unlend_emulation)) {
             return lend(Reason::Mesh);
         }
     }
@@ -2269,7 +2302,8 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         }
     }
     if (pipeline == nullptr || !pipeline->CanUnlend() ||
-        (pipeline->IsMeshPipeline() && (!unlend_mesh || pipeline->IsEmulatedMesh()))) {
+        !UnlendsMeshPipeline(pipeline->IsMeshPipeline(), pipeline->IsEmulatedMesh(), unlend_mesh,
+                             unlend_emulation)) {
         return lend(pipeline != nullptr && pipeline->IsMeshPipeline() ? Reason::Mesh
                                                                       : Reason::NotBuilt);
     }
@@ -2443,6 +2477,11 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         split.NotePools(regs.tex_header.Address(), (u64{regs.tex_header.limit} + 1) * 32,
                         regs.tex_sampler.Address(), (u64{regs.tex_sampler.limit} + 1) * 32);
     });
+    if (pipeline->IsEmulatedMesh()) {
+        // Its host pipeline has a static vertex input, which takes the dynamic strides along: the
+        // next draw binds its vertex buffers again, as after a lend.
+        unlent_vb_engine = nullptr;
+    }
     ReportBackDrawCosts();
     if (gpu.HasSyncRequests()) {
         gpu.TickWork();
@@ -2489,7 +2528,7 @@ void RasterizerVulkan::ReportBackDrawCosts() {
             late->writes = late->hits = late->ranges_lost = 0;
         }
     }
-    counts = {.window_start = now};
+    counts = {.draws_before = counts.draws_before + counts.draws, .window_start = now};
 }
 
 void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
@@ -2516,8 +2555,19 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         Profile::Scope scope{Profile::Zone::FlushWork};
         FlushWork();
     }
-    std::scoped_lock lock{texture_cache.mutex};
     GraphicsPipeline& pipeline = *draw.pipeline;
+    const bool emulated_mesh = pipeline.IsEmulatedMesh();
+    SCOPE_EXIT {
+        if (emulated_mesh) {
+            ReleaseMeshEmulationBuffers();
+        }
+    };
+    if (emulated_mesh && !PrepareMeshEmulation(pipeline, draw.params.num_vertices)) {
+        VideoCommon::GpuSplit::Get().NoteUnlentFailed();
+        TraceDrawFailure("mesh emulation buffer limit (unlent)");
+        return;
+    }
+    std::scoped_lock lock{texture_cache.mutex};
     bool configured;
     {
         Profile::Scope scope{Profile::Zone::Configure};
@@ -2565,8 +2615,10 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         scheduler.TraceGraphicsPipeline(hashes);
         trace_draw_hashes = {hashes[1], hashes[5]};
         if (pipeline.IsMeshPipeline()) {
-            if (pipeline.IsEmulatedMesh()) [[unlikely]] {
+            if (emulated_mesh) {
                 VideoCommon::GpuSplit::Get().NoteUnlentEmulatedMesh();
+                ++g_unlent_draw_costs.mesh_emulations;
+                pipeline.RecordMeshEmulationDraw();
             } else {
                 scheduler.Record(
                     [this, groups = draw.params.num_vertices](vk::CommandBuffer cmdbuf) {
@@ -6797,11 +6849,43 @@ void RasterizerVulkan::TickFrame() {
         } else {
             gpu.RunOnBackThread([this] { TickFrameBackLight(); }, false);
         }
+        if (ab_cycle) {
+            gpu.RunOnBackThread(
+                [this, present_ns = VideoCommon::Nx2Profile::Now()] { TickAbCycle(present_ns); },
+                false);
+        }
         return;
     }
     RENDER_LEND(TickFrame())
     TickFrameRender();
     TickFrameBackFull();
+    if (ab_cycle) {
+        TickAbCycle(VideoCommon::Nx2Profile::Now());
+    }
+}
+
+void RasterizerVulkan::TickAbCycle(u64 present_ns) {
+    const auto& counts = VideoCommon::BackDrawCosts::g_counts;
+    const auto on = ab_cycle->Frame({
+        .present_ns = present_ns,
+        .draws = counts.draws_before + counts.draws,
+        .idle_ticks = VideoCommon::AbCycle::g_back_idle_ticks,
+        .ticks = VideoCommon::Nx2Profile::Ticks(),
+    });
+    if (!on) {
+        return;
+    }
+    // GPURender plays every packet built with the old settings first, then the back waits here.
+    VideoCommon::GpuSplit::Get().LendRender([this, on = *on] {
+        std::scoped_lock lock{buffer_cache.mutex};
+        FlipSwitches(ab_switches, on,
+                     {.uniforms = buffer_cache.DeferredKeep(), .vertex_input = recorded_input});
+        buffer_cache.SwitchesFlipped();
+        if (ab_cycle->Uses(KeepGpuPinsName)) {
+            HoldPins();
+        }
+        ab_cycle->Flipped();
+    });
 }
 
 bool RasterizerVulkan::AccelerateConditionalRendering() {

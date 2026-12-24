@@ -5,40 +5,61 @@
 
 #include <array>
 #include <cstddef>
-#include <cstdlib>
 
 #include "common/common_types.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/dirty_flags.h"
+#include "video_core/live_switch.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 
 namespace Vulkan {
 
-/// Whether an off-by-default draw switch is on (`name`=1).
-[[nodiscard]] inline bool DrawSwitchOn(const char* name) {
-    const char* const value = std::getenv(name);
-    return value != nullptr && value[0] == '1';
-}
-
 /// EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES=1: an unlent draw takes the image descriptors its pipeline
 /// resolved for the same handles in an earlier frame, not only in this one.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentImagesAcrossFramesSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES"};
+    return value;
+}
 [[nodiscard]] inline bool UnlentImagesAcrossFrames() {
-    static const bool on = DrawSwitchOn("EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES");
-    return on;
+    return UnlentImagesAcrossFramesSwitch().On();
 }
 
 /// EDEN_NX2_UNLENT_INPUT_DEDUP=1: an unlent draw that only moved its vertex buffers does not
 /// record the vertex input the command buffer already has.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentInputDedupSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_INPUT_DEDUP"};
+    return value;
+}
 [[nodiscard]] inline bool UnlentInputDedup() {
-    static const bool on = DrawSwitchOn("EDEN_NX2_UNLENT_INPUT_DEDUP");
-    return on;
+    return UnlentInputDedupSwitch().On();
 }
 
 /// EDEN_NX2_UNLENT_DYNAMIC_SKIP=1: an unlent draw with none of the flags UpdateDynamicStates reads
 /// leaves it at once.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentDynamicSkipSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_DYNAMIC_SKIP"};
+    return value;
+}
 [[nodiscard]] inline bool UnlentDynamicSkip() {
-    static const bool on = DrawSwitchOn("EDEN_NX2_UNLENT_DYNAMIC_SKIP");
-    return on;
+    return UnlentDynamicSkipSwitch().On();
+}
+
+/// EDEN_NX2_UNLENT_MESH_EMULATION=1: task and mesh draws that run on the compute fallback go to
+/// GPURender without the back waiting for it. Off, the back waits at every one until GPURender
+/// caught up and recorded it.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentMeshEmulationSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_MESH_EMULATION"};
+    return value;
+}
+[[nodiscard]] inline bool UnlentMeshEmulation() {
+    return UnlentMeshEmulationSwitch().On();
+}
+
+/// Whether the back may send a draw of this pipeline to GPURender unlent, as far as task and mesh
+/// programs go. `native`: the device runs them (and EDEN_NX2_RENDER_UNLEND_MESH is on).
+[[nodiscard]] constexpr bool UnlendsMeshPipeline(bool mesh, bool emulated, bool native,
+                                                 bool emulation) noexcept {
+    return !mesh || (emulated ? emulation : native);
 }
 
 /// The device features that decide which dirty flags UpdateDynamicStates reads.
@@ -109,6 +130,7 @@ struct UnlentDrawCosts {
     std::array<u64, static_cast<size_t>(ImageMiss::Count)> image_misses{};
     u64 inputs_recorded{};
     u64 inputs_repeated{}; ///< the same input again, left out with the switch on
+    u64 mesh_emulations{}; ///< draws on the compute fallback (EDEN_NX2_UNLENT_MESH_EMULATION)
     u64 dynamic_unchanged{}; ///< nothing to record, left early with the switch on
     u64 window_start{};
 };

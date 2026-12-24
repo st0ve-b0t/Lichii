@@ -14,6 +14,7 @@
 #include <QHelpEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QRawFont>
 #include <QScrollArea>
@@ -36,6 +37,8 @@
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/main.h"
+#include "lichii/bug_report_dialog.h"
+#include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/util/controller_navigation.h"
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/fullscreen_hint.h"
@@ -491,6 +494,72 @@ private slots:
             QtConfig reloaded;
             QCOMPARE(UISettings::values.show_fullscreen_hint.GetValue(), false);
         }
+    }
+
+    void BugReportPrivacyFromPanelAndSettings() {
+        const auto shown = [](QWidget& parent) {
+            const auto open = parent.findChildren<BugReportPrivacyDialog*>();
+            return open.size() == 1 && open.first()->isVisible() ? open.first() : nullptr;
+        };
+        const auto text = [](QWidget& dialog) {
+            QString all;
+            for (const auto* const label : dialog.findChildren<QLabel*>()) {
+                all += label->text() + QLatin1Char('\n');
+            }
+            return all;
+        };
+        QWidget window;
+        window.resize(900, 700);
+        window.show();
+        for (const bool can_send : {true, false}) {
+            QPointer<BugReportDialog> panel =
+                new BugReportDialog({.can_send = can_send}, &window, &window);
+            panel->show();
+            auto* const description = panel->findChild<QLineEdit*>();
+            QVERIFY(description);
+            description->setText(QStringLiteral("The water is pink"));
+            QSignalSpy submitted(panel, &BugReportDialog::Submitted);
+            auto* const link = panel->findChild<QLabel*>(QStringLiteral("BugReportPrivacyLink"));
+            QVERIFY(link && link->isVisible());
+            QTest::mouseClick(link, Qt::LeftButton, {}, QPoint{8, link->height() / 2});
+            QPointer<BugReportPrivacyDialog> privacy = shown(*panel);
+            QVERIFY(privacy);
+            const QString page = text(*privacy);
+            for (const char* const part : {"not anonymous", "Cloudflare", "Capy", "90 days",
+                                           "github.com/zortos293"}) {
+                QVERIFY2(page.contains(QLatin1String(part)), part);
+            }
+            privacy->resize(privacy->width(), 320);
+            QTRY_VERIFY(privacy->findChild<QScrollArea*>()->verticalScrollBar()->maximum() > 0);
+            privacy->reject();
+            QTRY_VERIFY(!privacy);
+            QVERIFY(panel && panel->isVisible());
+            QCOMPARE(description->text(), QStringLiteral("The water is pink"));
+            QCOMPARE(submitted.count(), 0);
+            description->setFocus();
+            QTest::keyClick(description, Qt::Key_Return);
+            QCOMPARE(submitted.count(), 1);
+            QCOMPARE(submitted.first().first().toString(), QStringLiteral("The water is pink"));
+            QTRY_VERIFY(!panel);
+        }
+
+        Spotlight::SettingsPage page(nullptr, true);
+        const int category = page.AddCategory(QStringLiteral("Diagnostics"), {},
+                                              QStringLiteral("bug"), Qt::magenta);
+        page.SetAdvancedSections(
+            category, {{QStringLiteral("Sent bug reports"),
+                        {},
+                        {QString::fromLatin1(BugReportPrivacyDialog::SettingsKey)},
+                        QStringLiteral("Logging")}});
+        page.SetAdvancedBuilder(
+            category, [&] { BugReportPrivacyDialog::AddSettingsRow(page, category); });
+        page.resize(900, 700);
+        page.show();
+        page.SetCategory(category);
+        QAbstractButton* read{};
+        QTRY_VERIFY((read = FindButton(page, QStringLiteral("Read"))));
+        read->click();
+        QVERIFY(shown(page));
     }
 
     void AddonsLongMetadataStaysWithinViewport() {

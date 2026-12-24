@@ -39,6 +39,7 @@ add_executable(tests
     video_core/nx2_stutter_trace.cpp
     video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
+    video_core/read_back_sites.cpp
     video_core/list_macro_trace.cpp
     video_core/host_mip_limits.cpp
     video_core/writeback_ranges.cpp
@@ -129,6 +130,7 @@ add_executable(tests
     core/builtin_font_glyphs.cpp
     core/parser_regressions.cpp
     core/error_applet_code.cpp
+    core/nx2_web_applet.cpp
     core/swkbd_config_140010.cpp
     core/system_test_context.cpp
     core/system_test_context.h
@@ -233,6 +235,7 @@ add_executable(tests
     video_core/mesh_fallback.cpp
     video_core/mesh_fallback_distribution.cpp
     video_core/mesh_vertex_input.cpp
+    video_core/unlent_mesh_emulation.cpp
     video_core/multi_range_refresh.cpp
     video_core/command_fetch_order.cpp
     video_core/gpu_trace.cpp
@@ -425,6 +428,7 @@ add_executable(tests
     video_core/native_macro_fifo.cpp
     video_core/turing_macro_effects.cpp
     video_core/turing_macro_ram.cpp
+    video_core/ab_cycle.cpp
     video_core/back_draw_costs.cpp
     video_core/late_read_counts.cpp
     video_core/pending_reports.cpp

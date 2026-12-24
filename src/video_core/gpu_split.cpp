@@ -35,6 +35,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_back_idle_trace.h"
@@ -1967,6 +1968,7 @@ void GpuSplit::LendRenderCall(const std::source_location& site, void (*call)(voi
                               void* argument) {
     CheckRenderLocks();
     const Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
+    const AbCycle::BackIdle idle;
     const bool parked = render_follower->Lend(back_entry_start, call, argument);
     render_parks += parked ? 1 : 0;
     lend_sites.Note(site, parked);
@@ -2034,6 +2036,7 @@ void GpuSplit::WaitRender(std::source_location site) {
         CheckRenderLocks();
         ++render_joins;
         const Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
+        const AbCycle::BackIdle idle;
         const bool parked = render_follower->Wait();
         render_parks += parked ? 1 : 0;
         join_sites.Note(site, parked);
@@ -2258,7 +2261,8 @@ void GpuSplit::RenderLoop() {
                  query_sync.missing.load(std::memory_order_relaxed));
     }
     if (unlend_mesh) {
-        LOG_INFO(HW_GPU, "GPU render unlent mesh draws: must be 0: {} on an emulated mesh pipeline",
+        LOG_INFO(HW_GPU, "GPU render unlent mesh draws: {} on the compute fallback (must be 0 without "
+                 "EDEN_NX2_UNLENT_MESH_EMULATION)",
                  unlent_emulated_mesh.load(std::memory_order_relaxed));
     }
     if (unlend_clear) {
@@ -2564,6 +2568,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         u64 available = published.load(std::memory_order_acquire);
         if (available == read_position) {
             Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
+            AbCycle::BackIdle idle;
             if (idle_trace && idle_since == 0) {
                 idle_since = BackIdleTrace::Now();
             }
@@ -2592,12 +2597,14 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 // too, so the deferred submit can't overlap whatever the front does next.
                 bool notified_front = false;
                 if (!is_quiet) {
+                    idle.Pause();
                     if (!Posts(PostedOp::IdleHook)) {
                         WaitRender();
                     }
                     if (idle_hook != nullptr) {
                         idle_hook(idle_argument);
                     }
+                    idle.Resume();
                     back_quiet.store(true, std::memory_order_seq_cst);
                     is_quiet = true;
                     NotifyFront();

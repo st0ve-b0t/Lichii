@@ -279,6 +279,7 @@ add_executable(lichii
 
     lichii.qrc
     whats_new.qrc
+    bug_report_privacy.qrc
     lichii.rc
     migration_dialog.h migration_dialog.cpp
     nup_dialogs.h nup_dialogs.cpp
@@ -287,6 +288,7 @@ add_executable(lichii
     settings_transfer_dialog.h settings_transfer_dialog.cpp
     whats_new_dialog.h whats_new_dialog.cpp
     bug_report_dialog.h bug_report_dialog.cpp
+    bug_report_privacy_dialog.h bug_report_privacy_dialog.cpp
     bug_reporter.h bug_reporter.cpp
     migration_worker.h migration_worker.cpp
     libqt_common.h libqt_common.cpp

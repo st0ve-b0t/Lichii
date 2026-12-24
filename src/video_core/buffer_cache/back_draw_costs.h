@@ -7,46 +7,51 @@
 #include <array>
 #include <bit>
 #include <cstddef>
-#include <cstdlib>
 #include <utility>
 
 #include "common/common_types.h"
+#include "video_core/live_switch.h"
 
 namespace VideoCommon {
 
 namespace BackDrawCosts {
 
-[[nodiscard]] inline bool SwitchOn(const char* name) {
-    const char* const value = std::getenv(name);
-    return value != nullptr && value[0] == '1';
-}
-
 /// EDEN_NX2_ZPASS_KEEPS=1: a posted Z-pass report that is no fence does not end what the back's
 /// draws keep from the draw before (Nx2FastDraw::NoteSync). It reaches guest memory with a later
 /// fence, which notes a sync, and guest writes made after reading it reach later work only through
 /// a submission or an acquire, which note one too.
+[[nodiscard]] inline LiveSwitch& ZpassKeepsSwitch() {
+    static LiveSwitch value{"EDEN_NX2_ZPASS_KEEPS"};
+    return value;
+}
 [[nodiscard]] inline bool ZpassKeeps() {
-    static const bool on = SwitchOn("EDEN_NX2_ZPASS_KEEPS");
-    return on;
+    return ZpassKeepsSwitch().On();
 }
 
 /// EDEN_NX2_BACK_UNIFORM_KEEP=1: an unlent draw does not copy a uniform buffer nothing wrote since
 /// the last draw that copied it for the same slot; GPURender binds the bytes it kept.
+[[nodiscard]] inline LiveSwitch& BackUniformKeepSwitch() {
+    static LiveSwitch value{"EDEN_NX2_BACK_UNIFORM_KEEP"};
+    return value;
+}
 [[nodiscard]] inline bool BackUniformKeep() {
-    static const bool on = SwitchOn("EDEN_NX2_BACK_UNIFORM_KEEP");
-    return on;
+    return BackUniformKeepSwitch().On();
 }
 
 /// EDEN_NX2_UPLOAD_RUNS=1: an upload of guest-written pages takes the written pages right after
 /// them along, so that one mprotect watches them all.
+[[nodiscard]] inline LiveSwitch& UploadRunsSwitch() {
+    static LiveSwitch value{"EDEN_NX2_UPLOAD_RUNS"};
+    return value;
+}
 [[nodiscard]] inline bool UploadRuns() {
-    static const bool on = SwitchOn("EDEN_NX2_UPLOAD_RUNS");
-    return on;
+    return UploadRunsSwitch().On();
 }
 
 /// Written and read by the thread that owns the buffer cache (the back).
 struct Counts {
     u64 draws{};
+    u64 draws_before{};  ///< in the windows before this one
     u64 synced_draws{}; ///< draws with a sync noted since the draw before
     u64 zpass_reports{};
     u64 uniforms_copied{};

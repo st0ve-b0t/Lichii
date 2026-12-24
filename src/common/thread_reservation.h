@@ -11,10 +11,12 @@
 #include <cstddef>
 #include <optional>
 #include <span>
+#include <string_view>
 
 #include <sched.h>
 
 #include "common/common_types.h"
+#include "common/thread.h"
 
 namespace Common::detail {
 
@@ -64,6 +66,45 @@ struct ThreadAccess {
     CPU_OR(&restored, &current, &taken);
     return restored;
 }
+
+/// The mask a thread should have while the GPU pins are kept (EDEN_NX2_KEEP_GPU_PINS): its role's
+/// mask if it pinned itself, and otherwise its own without the back's CPUs. A thread with only the
+/// back's CPUs is left as it is, as by the reservation.
+[[nodiscard]] inline cpu_set_t KeptMask(const cpu_set_t& current, const cpu_set_t* role,
+                                        const cpu_set_t& back) noexcept {
+    if (role != nullptr) {
+        return *role;
+    }
+    cpu_set_t shared;
+    CPU_AND(&shared, &current, &back);
+    cpu_set_t kept;
+    CPU_XOR(&kept, &current, &shared);
+    return CPU_COUNT(&kept) != 0 ? kept : current;
+}
+
+/// The mask a thread gets while PinHold `hold` is in force, whatever it had, as GameMode does it.
+/// `all`: every CPU the process started with. `role`: the mask its own pin gave it, or null.
+[[nodiscard]] inline cpu_set_t HeldMask(PinHold hold, bool is_back, const cpu_set_t* role,
+                                        const cpu_set_t& back, const cpu_set_t& all) noexcept {
+    if (hold == PinHold::Free) {
+        return all;
+    }
+    if (is_back) {
+        return back;
+    }
+    if (hold == PinHold::Plan && role != nullptr) {
+        return *role;
+    }
+    return KeptMask(all, nullptr, back);
+}
+
+/// The state and the CPU it last ran on from a thread's /proc stat line, whose name may hold
+/// spaces and parentheses; '?' and -1 if it can't be read.
+struct ThreadStat {
+    char state = '?';
+    int cpu = -1;
+};
+[[nodiscard]] ThreadStat ParseThreadStat(std::string_view line) noexcept;
 
 [[nodiscard]] ThreadAccess ProcessThreadAccess() noexcept;
 /// As the public functions; neither throws. A listing that fails is tried again (up to three

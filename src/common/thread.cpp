@@ -6,10 +6,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -54,6 +58,7 @@
 #include <charconv>
 #include <mutex>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 
@@ -632,9 +637,15 @@ void SetCurrentThreadAffinity(const std::vector<u32>& cpus) {
     }
 }
 
+/// The processors the plan was made from: read once, before any thread is pinned.
+const std::vector<Common::LogicalProcessor>& PlannedProcessors() {
+    static const std::vector<Common::LogicalProcessor> processors = LinuxProcessors();
+    return processors;
+}
+
 const Common::GpuThreadPinning& LinuxPinningPlan() {
     static const Common::GpuThreadPinning plan = [] {
-        Common::GpuThreadPinning result = Common::PlanGpuThreadPinning(LinuxProcessors());
+        Common::GpuThreadPinning result = Common::PlanGpuThreadPinning(PlannedProcessors());
         if (result.back_core_reserved) {
             LOG_INFO(Common,
                      "GPU thread pinning: {} cores with SMT; while a GPU back thread runs, it "
@@ -798,6 +809,226 @@ struct CpuReservation {
 CpuReservation& Reservation() {
     static CpuReservation reservation;
     return reservation;
+}
+
+/// EDEN_NX2_KEEP_GPU_PINS. GameMode 1.8 and later gives every thread of a game its own CPU mask
+/// (on most CPUs, all of them) when the game registers and every 5 s after that, which undoes the
+/// pins. "watch" counts how often that happens and changes nothing; "1" also reserves the back's
+/// core on every CPU with a plan, not only four-core ones, and sets the masks again.
+/// EDEN_NX2_AB_CYCLE watches as well, and sets the masks its slices ask for (HoldGpuPins).
+enum class PinKeeping { Off, Watch, Keep };
+
+PinKeeping PinKeepingMode() {
+    static const PinKeeping mode = [] {
+        const char* const text = std::getenv("EDEN_NX2_KEEP_GPU_PINS");
+        if (text != nullptr && text[0] == '1') {
+            return PinKeeping::Keep;
+        }
+        const char* const cycle = std::getenv("EDEN_NX2_AB_CYCLE");
+        const bool cycles = cycle != nullptr && *cycle != '\0' && std::strcmp(cycle, "0") != 0;
+        return cycles || (text != nullptr && std::strcmp(text, "watch") == 0) ? PinKeeping::Watch
+                                                                              : PinKeeping::Off;
+    }();
+    return mode;
+}
+
+cpu_set_t CpuSetOf(const std::vector<u32>& cpus) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (const u32 cpu : cpus) {
+        if (cpu < CPU_SETSIZE) {
+            CPU_SET(cpu, &set);
+        }
+    }
+    return set;
+}
+
+/// The threads that pinned themselves, with their role's mask, and the thread that looks after
+/// them while a back runs.
+struct PinKeeper {
+    struct Pinned {
+        pid_t tid;
+        cpu_set_t mask;
+    };
+    std::mutex mutex;
+    std::vector<Pinned> pinned;
+    std::jthread thread;
+};
+
+std::atomic<Common::PinHold> g_pin_hold{Common::PinHold::None};
+/// Written by the keeper only.
+struct {
+    std::atomic<u64> checks;
+    std::atomic<u64> back_off;
+    std::atomic<u64> back_running;
+    std::atomic<u64> sibling_busy;
+} g_pin_checks;
+
+PinKeeper& Keeper() {
+    // Never destroyed: threads that pinned themselves can exit after the statics are gone.
+    static PinKeeper* const keeper = new PinKeeper();
+    return *keeper;
+}
+
+struct PinRegistration {
+    pid_t tid = 0;
+    ~PinRegistration() {
+        if (tid != 0) {
+            PinKeeper& keeper = Keeper();
+            std::scoped_lock lock{keeper.mutex};
+            std::erase_if(keeper.pinned, [this](const auto& pin) { return pin.tid == tid; });
+        }
+    }
+};
+
+void NotePinnedThread(const std::vector<u32>& cpus) {
+    static thread_local PinRegistration registration;
+    const pid_t tid = gettid();
+    PinKeeper& keeper = Keeper();
+    std::scoped_lock lock{keeper.mutex};
+    std::erase_if(keeper.pinned, [tid](const auto& pin) { return pin.tid == tid; });
+    keeper.pinned.push_back({tid, CpuSetOf(cpus)});
+    registration.tid = tid;
+}
+
+std::vector<PinKeeper::Pinned> PinnedThreads() {
+    PinKeeper& keeper = Keeper();
+    std::scoped_lock lock{keeper.mutex};
+    return keeper.pinned;
+}
+
+template <typename Visit>
+void VisitThreads(const Visit& visit) {
+    (void)ForEachProcessThread(
+        [](void* context, int tid) { (*static_cast<const Visit*>(context))(tid); },
+        const_cast<void*>(static_cast<const void*>(&visit)));
+}
+
+Common::detail::ThreadStat StatOf(pid_t tid) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", static_cast<int>(tid));
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    char line[1024];
+    const ssize_t size = read(fd, line, sizeof(line));
+    close(fd);
+    return size > 0 ? Common::detail::ParseThreadStat({line, static_cast<size_t>(size)})
+                    : Common::detail::ThreadStat{};
+}
+
+/// Counts whether another pinned thread runs on the core the back runs on now.
+void CheckSibling(pid_t back_tid) {
+    const auto back = StatOf(back_tid);
+    if (back.state != 'R') {
+        return;
+    }
+    g_pin_checks.back_running.fetch_add(1, std::memory_order_relaxed);
+    const auto core_of = [](int cpu) -> std::optional<u32> {
+        const auto& processors = PlannedProcessors();
+        const auto it = std::ranges::find(processors, static_cast<u32>(cpu),
+                                          &Common::LogicalProcessor::id);
+        return it != processors.end() ? std::optional{it->core} : std::nullopt;
+    };
+    const auto core = core_of(back.cpu);
+    const bool busy = core && std::ranges::any_of(PinnedThreads(), [&](const auto& pin) {
+        if (pin.tid == back_tid) {
+            return false;
+        }
+        const auto other = StatOf(pin.tid);
+        return other.state == 'R' && other.cpu != back.cpu && core_of(other.cpu) == core;
+    });
+    g_pin_checks.sibling_busy.fetch_add(busy ? 1 : 0, std::memory_order_relaxed);
+}
+
+void KeepPins(std::stop_token token, pid_t back_tid, cpu_set_t back) {
+    Common::SetCurrentThreadName("PinKeeper");
+    using Clock = std::chrono::steady_clock;
+    const bool keep = PinKeepingMode() == PinKeeping::Keep;
+    cpu_set_t all;
+    CPU_ZERO(&all);
+    for (const auto& processor : PlannedProcessors()) {
+        CPU_SET(static_cast<int>(processor.id), &all);
+    }
+    std::mutex sleep_mutex;
+    std::condition_variable_any sleep;
+    auto hold = Common::PinHold::None;
+    bool held = false;
+    u32 checks = 0;
+    u32 back_moved = 0;
+    u32 pins_moved = 0;
+    u32 others_moved = 0;
+    const auto set_masks = [&] {
+        const std::vector<PinKeeper::Pinned> pinned = PinnedThreads();
+        VisitThreads([&](int tid) {
+            cpu_set_t current;
+            if (sched_getaffinity(tid, sizeof(current), &current) != 0) {
+                return;
+            }
+            const auto it = std::ranges::find(pinned, tid, &PinKeeper::Pinned::tid);
+            const cpu_set_t* const role = it != pinned.end() ? &it->mask : nullptr;
+            const cpu_set_t wanted =
+                hold != Common::PinHold::None
+                    ? Common::detail::HeldMask(hold, tid == back_tid, role, back, all)
+                    : Common::detail::KeptMask(current, role, back);
+            if (CPU_EQUAL(&wanted, &current)) {
+                return;
+            }
+            ++(role != nullptr ? pins_moved : others_moved);
+            if (keep || hold != Common::PinHold::None) {
+                (void)sched_setaffinity(tid, sizeof(wanted), &wanted);
+            }
+        });
+    };
+    auto next_walk = Clock::now();
+    auto next_log = next_walk + std::chrono::seconds{10};
+    while (!token.stop_requested()) {
+        {
+            std::unique_lock lock{sleep_mutex};
+            sleep.wait_for(lock, token, std::chrono::milliseconds{100}, [] { return false; });
+        }
+        if (token.stop_requested()) {
+            break;
+        }
+        const auto now = Clock::now();
+        const auto asked = g_pin_hold.load(std::memory_order_relaxed);
+        const bool changed = asked != hold;
+        hold = asked;
+        held |= hold != Common::PinHold::None;
+        // The back's own mask tells when another program set them all; new threads are looked for
+        // less often.
+        cpu_set_t mask;
+        const bool read = sched_getaffinity(back_tid, sizeof(mask), &mask) == 0;
+        const bool off = read && !CPU_EQUAL(&mask, &back);
+        ++checks;
+        back_moved += off ? 1 : 0;
+        g_pin_checks.checks.fetch_add(1, std::memory_order_relaxed);
+        g_pin_checks.back_off.fetch_add(off ? 1 : 0, std::memory_order_relaxed);
+        CheckSibling(back_tid);
+        const bool moved = hold == Common::PinHold::Free ? read && !CPU_EQUAL(&mask, &all) : off;
+        if (changed || moved || now >= next_walk) {
+            next_walk = now + std::chrono::seconds{2};
+            set_masks();
+        }
+        if (now >= next_log) {
+            next_log = now + std::chrono::seconds{10};
+            // The cycle reports by setting instead.
+            if (!held) {
+                LOG_INFO(Common,
+                         "GPU pins {}: the back was off its own core in {} of {} checks; {} "
+                         "pinned threads found with another mask, {} other threads found on the "
+                         "back's core",
+                         keep ? "kept" : "watched", back_moved, checks, pins_moved, others_moved);
+            }
+            checks = back_moved = pins_moved = others_moved = 0;
+        }
+    }
+    if (held) {
+        // No back any more: nothing stays off its core.
+        hold = Common::PinHold::Free;
+        set_masks();
+    }
 }
 } // Anonymous namespace
 #endif
@@ -973,6 +1204,21 @@ void PinCurrentThread(PinnedRole role) {
                                                                    : plan.guest;
     if (!cpus.empty()) {
         SetCurrentThreadAffinity(cpus);
+        if (PinKeepingMode() != PinKeeping::Off) {
+            NotePinnedThread(cpus);
+            if (role == PinnedRole::GpuBack) {
+                // Started by the back but not pinned with it: it takes the guest cores' mask.
+                try {
+                    Keeper().thread =
+                        std::jthread([tid = gettid(), &plan](std::stop_token token) {
+                            SetCurrentThreadAffinity(plan.guest);
+                            KeepPins(token, tid, CpuSetOf(plan.back));
+                        });
+                } catch (const std::system_error&) {
+                    LOG_WARNING(Common, "GPU pins are not kept: no thread for it");
+                }
+            }
+        }
     }
 #else
     (void)role;
@@ -1211,6 +1457,26 @@ void RestoreReservation(CpuReservation& reservation, const detail::ThreadAccess&
 } // Anonymous namespace
 
 namespace detail {
+
+ThreadStat ParseThreadStat(std::string_view line) noexcept {
+    // "tid (name) state ppid ...": the CPU is the 37th field from the state on.
+    const size_t name_end = line.rfind(')');
+    if (name_end == std::string_view::npos || name_end + 2 >= line.size()) {
+        return {};
+    }
+    line.remove_prefix(name_end + 2);
+    const char state = line[0];
+    for (int field = 0; field < 36; ++field) {
+        const size_t space = line.find(' ');
+        if (space == std::string_view::npos) {
+            return {};
+        }
+        line.remove_prefix(space + 1);
+    }
+    int cpu = -1;
+    const auto [ptr, ec] = std::from_chars(line.data(), line.data() + line.size(), cpu);
+    return ec == std::errc{} ? ThreadStat{state, cpu} : ThreadStat{};
+}
 
 ThreadAccess ProcessThreadAccess() noexcept {
     return ThreadAccess{
@@ -1559,13 +1825,30 @@ bool ReserveGpuBackCore() noexcept {
         return false;
     }
     if (!plan->back_core_reserved) {
-        return true;
+        if (PinKeepingMode() != PinKeeping::Keep || plan->back.empty()) {
+            return true;
+        }
+        // The back starts with the mask of the front, which is pinned by now: it can only reserve
+        // CPUs of its own mask.
+        try {
+            std::vector<u32> cpus = plan->guest;
+            cpus.insert(cpus.end(), plan->front.begin(), plan->front.end());
+            cpus.insert(cpus.end(), plan->back.begin(), plan->back.end());
+            cpus.insert(cpus.end(), plan->render.begin(), plan->render.end());
+            SetCurrentThreadAffinity(cpus);
+        } catch (...) {
+            return true;
+        }
     }
     if (const auto count = ReserveCpusForCurrentThread(plan->back)) {
         try {
             LOG_INFO(Common, "GPU back core reserved: {} other threads moved off it", *count);
         } catch (...) {
         }
+        return true;
+    }
+    if (!plan->back_core_reserved) {
+        // Pinned as without EDEN_NX2_KEEP_GPU_PINS: the other pins keep most threads off the core.
         return true;
     }
     LOG_WARNING_NOTHROW(Common, "GPU back core not reserved: the GPU back thread is left unpinned");
@@ -1576,12 +1859,40 @@ bool ReserveGpuBackCore() noexcept {
 }
 
 void ReleaseGpuBackCore() noexcept {
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Stopped first: it would take the CPUs given back away again.
+    if (PinKeepingMode() != PinKeeping::Off) {
+        Keeper().thread = {};
+    }
+#endif
     ReleaseReservedCpus();
+}
+
+void HoldGpuPins(PinHold hold) noexcept {
+#if defined(__linux__) && !defined(__ANDROID__)
+    g_pin_hold.store(hold, std::memory_order_relaxed);
+#else
+    (void)hold;
+#endif
+}
+
+PinChecks ReadPinChecks() noexcept {
+#if defined(__linux__) && !defined(__ANDROID__)
+    constexpr auto order = std::memory_order_relaxed;
+    return {.checks = g_pin_checks.checks.load(order),
+            .back_off = g_pin_checks.back_off.load(order),
+            .back_running = g_pin_checks.back_running.load(order),
+            .sibling_busy = g_pin_checks.sibling_busy.load(order)};
+#else
+    return {};
+#endif
 }
 
 bool ReservesGpuBackCore() {
 #if defined(__linux__) && !defined(__ANDROID__)
-    return LinuxPinningPlan().back_core_reserved;
+    const GpuThreadPinning& plan = LinuxPinningPlan();
+    return plan.back_core_reserved ||
+           (PinKeepingMode() == PinKeeping::Keep && !plan.back.empty());
 #else
     return false;
 #endif
