@@ -2723,12 +2723,20 @@ void KeplerCompute::FrontQmdCheck(VideoCommon::GpuSplit& split) {
 static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
                                  const VideoCommon::FrontQmdView& qmd_view,
                                  const MemoryManager& memory_manager,
-                                 const NativeQmdScheduler::Descriptor& qmd) {
+                                 const NativeQmdScheduler::Descriptor& qmd,
+                                 VideoCommon::ListWriterName& name) {
     const GPUVAddr code_addr = (GPUVAddr{qmd[49] & 0x1ffff} << 32) | qmd[48];
-    VideoCommon::Nx2ComputeWrites::Schema schema;
-    if (!VideoCommon::Nx2ComputeWrites::Lookup(memory_manager.GetID(), code_addr, schema) ||
-        !schema.placeable) {
+    using VideoCommon::ListWriter;
+    const auto unplaced = [&name, code_addr](ListWriter why) {
+        name = {why, code_addr};
         return false;
+    };
+    VideoCommon::Nx2ComputeWrites::Schema schema;
+    if (!VideoCommon::Nx2ComputeWrites::Lookup(memory_manager.GetID(), code_addr, schema)) {
+        return unplaced(ListWriter::ShaderCold);
+    }
+    if (!schema.placeable) {
+        return unplaced(ListWriter::ShaderUnplaced);
     }
     const u32 cbuf_mask = qmd[20] & 0xff;
     const FrontQmdMemory qmd_mem{memory_manager};
@@ -2739,14 +2747,14 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         }
         const u32 high = qmd[33 + ns.cbuf_index * 2];
         if ((high & 0x1ff00) != 0) {
-            return false;
+            return unplaced(ListWriter::NullPointer);
         }
         const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + ns.cbuf_index * 2];
         u64 ptr_val{};
         if (!qmd_view.ReadPatchedBytes(split, qmd_mem, cbuf_addr + ns.cbuf_offset, &ptr_val,
                                        sizeof(ptr_val)) ||
             ptr_val != 0) {
-            return false;
+            return unplaced(ListWriter::NullPointer);
         }
     }
     if (schema.count == 0) {
@@ -2766,14 +2774,14 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         }
         const u32 high = qmd[33 + slot.cbuf_index * 2];
         if ((high & 0x1ff00) != 0) {
-            return false;
+            return unplaced(ListWriter::Descriptor);
         }
         const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + slot.cbuf_index * 2];
         GPUVAddr ptr_addr = cbuf_addr + slot.cbuf_offset;
         if (slot.indirect_offset != ~0U) {
             u64 holder{};
             if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, &holder, sizeof(holder))) {
-                return false;
+                return unplaced(ListWriter::Descriptor);
             }
             if (holder == 0) {
                 continue;
@@ -2783,7 +2791,7 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         std::array<u64, 2> desc_words{};
         if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, desc_words.data(),
                                        sizeof(desc_words))) {
-            return false;
+            return unplaced(ListWriter::Descriptor);
         }
         const GPUVAddr ssbo_addr = desc_words[0];
         if (ssbo_addr == 0) {
@@ -2814,7 +2822,7 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
             }
         }
         if (mark != 0) {
-            split.NotePlacedWriter(*device_addr, mark);
+            split.NotePlacedWriter(*device_addr, mark, ListWriter::Placed, code_addr);
         }
     }
     return true;
@@ -2846,13 +2854,14 @@ void KeplerCompute::FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& fs
     case 0xb0:
         if (SignalsQmd(method, argument)) {
             auto& view = GetFrontQmd();
+            VideoCommon::ListWriterName writer{VideoCommon::ListWriter::QmdUnvalued, 0};
             const bool placed = view.Signal(
                 split, FrontQmdMemory{memory_manager}, GPUVAddr{fs.registers[0xad]} << 8, argument,
                 nullptr, [&](const NativeQmdScheduler::Descriptor& qmd) {
-                    return PlaceNativeQmdWrites(split, view, memory_manager, qmd);
+                    return PlaceNativeQmdWrites(split, view, memory_manager, qmd, writer);
                 });
             if (!placed) {
-                split.NoteWriter();
+                split.NoteWriter(writer.why, writer.code);
             }
         }
         break;
@@ -2890,7 +2899,8 @@ void KeplerCompute::FrontNoteUpload(VideoCommon::GpuSplit& split, FrontState& fs
         fs.upload_kept = false; // Moved, or another write over it came between its methods
     }
     split.NoteWrite(memory_manager, range.address, range.size);
-    split.NotePlacedWriter(memory_manager, range.address, range.size);
+    split.NotePlacedWriter(memory_manager, range.address, range.size,
+                           VideoCommon::ListWriter::PlacedUpload);
     if (!fs.upload_kept) {
         return;
     }
@@ -2924,7 +2934,8 @@ void KeplerCompute::FrontNoteUploadBatch(VideoCommon::GpuSplit& split, FrontStat
         fs.upload_kept = false;
     }
     split.NoteWrite(memory_manager, range.address, range.size);
-    split.NotePlacedWriter(memory_manager, range.address, range.size);
+    split.NotePlacedWriter(memory_manager, range.address, range.size,
+                           VideoCommon::ListWriter::PlacedUpload);
     if (!fs.upload_kept) {
         return;
     }
@@ -2991,12 +3002,12 @@ void KeplerCompute::FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontStat
         if (!split.Ran(split.LastMappingChange())) {
             GetFrontQmd().Lose();
             split.NoteUnplacedWrite();
-            split.NoteWriter();
+            split.NoteWriter(VideoCommon::ListWriter::QmdUnmapped);
         }
         return;
     }
     split.NoteWrite(memory_manager, address, 256);
-    split.NotePlacedWriter(memory_manager, address, 256);
+    split.NotePlacedWriter(memory_manager, address, 256, VideoCommon::ListWriter::PlacedUpload);
     // The words the back writes (registers 0xc8 to 0x107).
     NativeQmdScheduler::Descriptor qmd;
     std::memcpy(qmd.data(), fs.registers.data() + 0xc8, sizeof(qmd));
@@ -3006,13 +3017,14 @@ void KeplerCompute::FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontStat
     }
     if ((fs.registers[0xa7] & (1U << 24)) != 0 || (fs.registers[0xcc] & (1U << 12)) == 0) {
         auto& view = GetFrontQmd();
-        const bool placed = view.Signal(
-            split, FrontQmdMemory{memory_manager}, address, 3, &qmd,
-            [&](const NativeQmdScheduler::Descriptor& launched) {
-                return PlaceNativeQmdWrites(split, view, memory_manager, launched);
-            });
+        VideoCommon::ListWriterName writer{VideoCommon::ListWriter::QmdUnvalued, 0};
+        const bool placed = view.Signal(split, FrontQmdMemory{memory_manager}, address, 3, &qmd,
+                                        [&](const NativeQmdScheduler::Descriptor& launched) {
+                                            return PlaceNativeQmdWrites(split, view, memory_manager,
+                                                                        launched, writer);
+                                        });
         if (!placed) {
-            split.NoteWriter();
+            split.NoteWriter(writer.why, writer.code);
         }
     }
 }

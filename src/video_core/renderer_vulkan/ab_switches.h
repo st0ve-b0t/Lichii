@@ -10,6 +10,7 @@
 #include "common/thread.h"
 #include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/buffer_cache/read_back_waits.h"
+#include "video_core/gpu_split.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_fast_draw.h"
@@ -86,6 +87,10 @@ inline constexpr std::array ab_switches{
     // The front and the guest cores share the other cores instead of being pinned as well.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_PIN_BACK_ONLY", &PinBackOnlySwitch, nullptr,
                                  KeepGpuPinsName},
+    // The front, at each poll of a waiting acquire by itself: only when it drains next.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_ACQUIRE_VALVE_LONG", &VideoCommon::AcquireValveLongSwitch,
+        [] { return VideoCommon::g_acquire_stats.valve_put_off.load(std::memory_order_relaxed); }},
 };
 static_assert(ab_switches.size() <= 32);
 

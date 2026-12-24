@@ -170,6 +170,7 @@ add_library(video_core STATIC
     nx2_render_view.h
     nx2_stutter_trace.cpp
     nx2_stutter_trace.h
+    nx2_list_wait_trace.h
     nx2_perf.h
     nx2_async_readback.h
     read_back_sites.h
