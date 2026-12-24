@@ -361,7 +361,19 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     const Plan every = Parse(Vulkan::default_ab_plan);
     CHECK(every.notes.empty());
     CHECK(every.configurations.size() == 8);
-    CHECK(every.configurations.back().on == (1U << Vulkan::ab_switches.size()) - 1);
+    // The last one has every switch of the others. The rest have to be asked for by name: they need
+    // another setting, or are about waits rather than work.
+    u32 named = 0;
+    for (const Configuration& configuration : every.configurations) {
+        named |= configuration.on;
+    }
+    CHECK(every.configurations.back().on == named);
+    CHECK((named | Bit("EDEN_NX2_UNLENT_MESH_EMULATION") | Bit("EDEN_NX2_READBACK_EXACT") |
+           Bit("EDEN_NX2_READBACK_SUBMIT")) == (1U << Vulkan::ab_switches.size()) - 1);
+    const Plan asked = Parse("mesh: UNLENT_MESH_EMULATION, readback: READBACK_EXACT + "
+                             "READBACK_SUBMIT");
+    CHECK(asked.notes.empty());
+    CHECK(asked.configurations.size() == 3);
 }
 
 TEST_CASE("AbCycle: every third slice is the baseline and rounds are complete", "[video_core]") {
