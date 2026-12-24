@@ -108,6 +108,10 @@ struct Harness {
     }
 
     Harness() {
+        MakeDirect();
+    }
+
+    void MakeDirect() {
         const auto offset = [this](const auto& array) {
             return static_cast<s32>(reinterpret_cast<const u8*>(array.data()) -
                                     reinterpret_cast<const u8*>(machine.regs.data()));
@@ -160,6 +164,9 @@ struct Harness {
 bool Same(Harness& harness, Tegra::TuringMacroJit& jit, std::span<const u32> code,
           std::vector<u32> parameters) {
     ++harness.generation;
+    if (harness.generation % TuringMacroDirect::MaxDiscards == 0) {
+        harness.MakeDirect(); // It would give up
+    }
     const auto& program = harness.Compile(code);
     if (program.entry == nullptr || parameters.size() < program.parameters) {
         return false;
@@ -319,6 +326,59 @@ TEST_CASE("Direct macro: once a computed method set the shadow RAM's mode, every
     REQUIRE(harness->Run(program, std::array<u32, 5>{ControlMethod, 1, 0, 0x202, 0}));
     CHECK(harness->calls == Writes{{ControlMethod, 1}, {0x201, 0}, {0x202, 0}});
     CHECK_FALSE(harness->Run(program, std::array<u32, 5>{0xe00, 1, 0, 0x202, 0}));
+}
+
+TEST_CASE("Direct macro: an emit of a computed method may move the parameters",
+          "[video_core][macro]") {
+    const auto harness = std::make_unique<Harness>();
+    const Mme computed{.out_method = {3, 0}, .out_emit = {4, 0}};
+    const auto code = Code(std::vector<Mme>{computed, Fifo(0x201), Fifo(0x202, true), Fifo(0x204)});
+    // As an MME DMA into the FIFO: the vector grows into other memory.
+    struct Moving {
+        std::vector<u32> fifo;
+        Writes calls;
+    } moving{.fifo = {0x158, 1, 11, 12, 13}, .calls = {}};
+    TuringMacroDirect direct{TuringMacroDirect::Layout{
+        .num_regs = NumRegs,
+        .control_method = ControlMethod,
+        .skippable = [](u32) { return false; },
+        .emitter = [](u32) -> TuringMacroDirect::EmitFn {
+            return [](TuringMacroDirect::Context* context, u32 method, u32 value) {
+                auto& self = *static_cast<Moving*>(context->user);
+                self.calls.emplace_back(method, value);
+                if (method == 0x158) {
+                    std::vector<u32> moved = self.fifo;
+                    moved.push_back(99);
+                    std::ranges::fill(self.fifo, 0xdeadU);
+                    self.fifo.swap(moved);
+                    context->params = self.fifo.data();
+                }
+                return true;
+            };
+        },
+    }};
+    const auto& moves = direct.Get(code, 1, 0, [](const auto&, const auto&) {});
+    REQUIRE(moves.entry != nullptr);
+    TuringMacroDirect::Context context{
+        .user = &moving,
+        .params = moving.fifo.data(),
+        .regs = harness->machine.regs.data(),
+    };
+    CHECK(moves.entry(&context) == 0);
+    CHECK(moving.calls == Writes{{0x158, 1}, {0x201, 11}, {0x202, 12}, {0x204, 13}});
+}
+
+TEST_CASE("Direct macro: gives up when macros are uploaded over and over", "[video_core][macro]") {
+    const auto harness = std::make_unique<Harness>();
+    const auto code = Code(std::vector<Mme>{Fifo(0x201, true), Fifo(0x202)});
+    for (u32 upload = 0; upload < TuringMacroDirect::MaxDiscards; ++upload) {
+        ++harness->generation;
+        REQUIRE(harness->Compile(code).entry != nullptr);
+    }
+    CHECK_FALSE(harness->direct->GaveUp());
+    ++harness->generation;
+    CHECK(harness->Compile(code).entry == nullptr);
+    CHECK(harness->direct->GaveUp());
 }
 
 TEST_CASE("Direct macro: what it leaves to the other compiler", "[video_core][macro]") {
