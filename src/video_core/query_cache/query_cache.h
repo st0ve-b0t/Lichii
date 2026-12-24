@@ -457,7 +457,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         auto& direct_words = Tegra::Nx2DirectReleaseWords::Get();
         if (op_mirrored && direct_words.Contains(op_addr)) {
             // The word got a direct release since the puller sent this one.
-            impl->pending_unregister.push_back(op_location);
+            impl->Unregister(op_location);
             return;
         }
         if (op_pointer == nullptr) {
