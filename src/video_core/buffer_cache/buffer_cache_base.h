@@ -41,6 +41,7 @@
 #include "video_core/buffer_cache/uniform_stream_reuse.h"
 #include "video_core/buffer_cache/virtual_range_cache.h"
 #include "video_core/buffer_cache/back_draw_costs.h"
+#include "video_core/buffer_cache/read_back_waits.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/dirty_flags.h"
@@ -106,6 +107,7 @@ struct Nx2UnlentReadDownload {
     u64 total_size_bytes{};
     std::shared_ptr<Nx2PendingReadTick<AsyncBuffer>> pending;
     bool early{};
+    bool submit{}; ///< An early one to submit at once (EDEN_NX2_READBACK_SUBMIT)
 
     Nx2UnlentReadDownload() = default;
     Nx2UnlentReadDownload(Nx2UnlentReadDownload&&) noexcept = default;
@@ -752,6 +754,7 @@ public:
     /// Drops queued speculative early-download pages (actual CPU reads still flush on demand).
     void DropEarlyDownloads() {
         early_pages.clear();
+        early_submit_wanted = false;
     }
     /// True when it recorded copies, which the GPU completes at `tick` (the caller submits).
     bool Nx2CopyListPages(u64 tick, bool batch_compute = false);
@@ -1294,13 +1297,15 @@ private:
     /// Records a read download of the GPU-modified bytes over `ranges` that no read download
     /// brings yet. `own`: the bytes the read itself asked for (the read check compares them).
     /// A read's download is submitted at once; an early one goes with the GPU thread's next
-    /// submission.
+    /// submission, or at once too with `submit`.
     void RecordReadDownload(std::span<const std::pair<DAddr, u64>> ranges,
                             std::span<const std::pair<DAddr, u64>> own, bool early,
-                            std::span<const std::pair<DAddr, u64>> extra = {});
+                            std::span<const std::pair<DAddr, u64>> extra = {},
+                            bool submit = false);
 
     std::array<std::pair<DAddr, u64>, 2> AdjacentReadRanges(DAddr addr, u64 size);
 
+    struct ReadBackPage;
     /// A guest read of the pages [begin, end): learns which pages the guest reads after the GPU
     /// writes them. `gpu_modified`: the read found GPU writes not yet in guest memory.
     void NoteReadBack(DAddr begin, DAddr end, bool gpu_modified);
@@ -1308,6 +1313,17 @@ private:
     /// A GPU write: the pages under it that the guest reads after each write get an early
     /// download once the writing work is recorded.
     void NoteReadBackWrite(DAddr device_addr, u64 size);
+
+    /// A guest read of [device_addr, device_addr + size) is about to wait for `page`. True when it
+    /// need not (EDEN_NX2_READBACK_EXACT): guest memory holds the bytes it asked for, as no GPU
+    /// write the cache recorded and no download on its way is over them. The wait would only bring
+    /// other bytes of the page, whose read trap is armed again.
+    bool PassExactRead(DAddr device_addr, u64 size, DAddr page, u64 page_size);
+    /// Takes whether the early downloads about to be recorded are to be submitted at once.
+    bool TakeEarlySubmit();
+    /// The learned page at `page`, or null.
+    ReadBackPage* FindReadBackPage(DAddr page);
+    void ReportReadBackWaits();
 
     /// Records the early downloads of the pages written since their last one (`mutex` held).
     void RecordEarlyDownloads();
@@ -1935,6 +1951,7 @@ private:
         u16 reads{};         ///< Writes in a row the guest read, up to EarlyAfterReads
         u16 unread_writes{}; ///< GPU writes since its last read
         bool written{};      ///< A GPU write since its last read
+        ReadBackWaits::ReadCycle cycle{};
     };
     /// Reads of a page's writes in a row before its writes get early downloads.
     static constexpr u16 EarlyAfterReads = 2;
@@ -1968,6 +1985,11 @@ private:
     u32 pending_early_downloads{};
     u32 early_landing_checks{};
     u32 early_dispatch_checks{};
+    const ReadBackWaits::Switches read_back_switches{};
+    ReadBackWaits::Counts read_back_waits{};
+    ReadBackWaits::Known read_back_known{}; ///< Of the page NoteReadBack saw last
+    bool early_submit_wanted{}; ///< One of early_pages is expected to be waited for
+    u32 early_submits_this_frame{};
 
     std::deque<Async_Buffer> async_buffers_death_ring;
 

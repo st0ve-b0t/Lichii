@@ -2298,6 +2298,132 @@ TEST_CASE("Pages read after each GPU write get their downloads right behind the 
     REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x1000));
 }
 
+TEST_CASE("A read of landed bytes waits for other bytes of its page unless EDEN_NX2_READBACK_EXACT",
+          "[buffer_ports]") {
+    const bool exact = GENERATE(false, true);
+    const EnvGate gate{exact ? "EDEN_NX2_READBACK_EXACT" : nullptr};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    // Two results on one page, both learned and landed.
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x40, frame);
+        ReadWord(f, 0x20000);
+        WriteByDispatch(f, id, 0x20040, 0x40, static_cast<u8>(0x10 + frame));
+        ReadWord(f, 0x20040);
+    }
+    const u32 waits = f.runtime.host_read_waits;
+    // The GPU writes the first again, and its download is still on its way.
+    WriteByDispatch(f, id, 0x20000, 0x40, 3);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+    const auto other = ReadWord(f, 0x20040);
+    REQUIRE(f.bytes[0x10040] == 0x12);
+    REQUIRE(f.runtime.host_read_waits == waits + (exact ? 0 : 1));
+    if (!exact) {
+        return;
+    }
+    // The core keeps no area, so its next read of the page asks again.
+    REQUIRE(other.preemtive);
+    REQUIRE(other.start_address == other.end_address);
+    // Bytes the GPU wrote still wait, also when the read only touches them.
+    REQUIRE(f.cache->GetFlushArea(0x2003c, 8)->in_flight);
+    REQUIRE(f.bytes[0x10000] == 2);
+    REQUIRE(ReadWord(f, 0x20000).in_flight);
+    REQUIRE(f.runtime.host_read_waits == waits + 1);
+    REQUIRE(f.bytes[0x10000] == 3);
+    REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x1000));
+}
+
+TEST_CASE("Exact reads take no page whose flush lands more than buffer writes", "[buffer_ports]") {
+    const EnvGate gate{"EDEN_NX2_READBACK_EXACT"};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    // No download is on its way: the read would flush the page. Without word on its query
+    // results it does.
+    WriteByDispatch(f, id, 0x20000, 0x40, 1);
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    bool allowed = false;
+    f.cache->SetReadRunPageFilter([&](DAddr, u64) { return allowed; });
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    allowed = true;
+    REQUIRE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20000, 4)->preemtive);
+    // A query result still to land there counts as not there yet.
+    REQUIRE(f.cache->NoteReportPending(0x20040, 4));
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    f.cache->FinishReport(0x20040, 4);
+    REQUIRE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+}
+
+TEST_CASE("Exact reads of a page end in a wait after MaxExactReads", "[buffer_ports]") {
+    const EnvGate gate{"EDEN_NX2_READBACK_EXACT"};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    WriteByDispatch(f, id, 0x20000, 0x40, 1);
+    for (u32 i = 0; i < VideoCommon::ReadBackWaits::MaxExactReads; ++i) {
+        REQUIRE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+    }
+    REQUIRE_FALSE(f.cache->GetFlushArea(0x20040, 4)->preemtive);
+}
+
+TEST_CASE("The early download a read waits for is submitted at once with EDEN_NX2_READBACK_SUBMIT",
+          "[buffer_ports]") {
+    const bool submit = GENERATE(false, true);
+    const EnvGate gate{submit ? "EDEN_NX2_READBACK_SUBMIT" : nullptr};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    // The guest reads after every second write, and waits.
+    for (u8 frame = 1; frame <= 4; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x40, frame);
+        WriteByDispatch(f, id, 0x20000, 0x40, static_cast<u8>(0x10 + frame));
+        ReadWord(f, 0x20000);
+        REQUIRE(f.bytes[0x10000] == 0x10 + frame);
+    }
+    // Reads 1 and 2 submitted their own. Read 3 found an early download on its way, so frame 4's
+    // second write is the one expected to be waited for; its first is not.
+    REQUIRE(f.runtime.host_read_barriers == (submit ? 3 : 2));
+    REQUIRE(f.runtime.queued_host_reads == (submit ? 3 : 4));
+}
+
+TEST_CASE("Early submissions stop at MaxEarlySubmits a frame", "[buffer_ports]") {
+    VideoCommon::ReadBackWaits::ReadCycle cycle;
+    REQUIRE_FALSE(cycle.Write(1));
+    REQUIRE_FALSE(cycle.Read(3)); // Nothing to compare with yet.
+    REQUIRE_FALSE(cycle.Write(3)); // That read did not wait.
+    REQUIRE(cycle.Read(3));
+    cycle.waited = true;
+    REQUIRE_FALSE(cycle.Write(2));
+    REQUIRE(cycle.Write(3));
+    REQUIRE_FALSE(cycle.Write(4));
+    REQUIRE_FALSE(cycle.Read(4));
+
+    const EnvGate gate{"EDEN_NX2_READBACK_SUBMIT"};
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    constexpr u32 Pages = VideoCommon::ReadBackWaits::MaxEarlySubmits + 1;
+    u32 submitted{}; // Of early downloads; no frame ends here.
+    for (u8 frame = 1; frame <= 4; ++frame) {
+        const u32 before = f.runtime.host_read_barriers;
+        for (u32 page = 0; page < Pages; ++page) {
+            WriteByDispatch(f, id, 0x20000 + page * 0x1000, 0x40, frame);
+        }
+        submitted += f.runtime.host_read_barriers - before;
+        for (u32 page = 0; page < Pages; ++page) {
+            const auto area = f.cache->GetFlushArea(0x20000 + page * 0x1000, 4);
+            if (!area->in_flight && !area->preemtive) {
+                f.cache->DownloadMemoryForRead(area->start_address, 0x1000);
+            }
+        }
+        f.cache->FinishReadDownloads(0x20000, Pages * 0x1000);
+    }
+    REQUIRE(submitted == VideoCommon::ReadBackWaits::MaxEarlySubmits);
+}
+
 TEST_CASE("Early downloads leave what a newer GPU write changed to a download of its own",
           "[buffer_ports]") {
     Fixture f;

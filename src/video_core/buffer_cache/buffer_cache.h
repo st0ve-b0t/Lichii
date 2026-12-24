@@ -236,6 +236,10 @@ void BufferCache<P>::TickFrame() {
     // Pages draws wrote: their early downloads, now that the frame's work is recorded.
     RecordEarlyDownloads();
     early_bytes_this_frame = 0;
+    early_submits_this_frame = 0;
+    if (frame_tick % 600 == 0) {
+        ReportReadBackWaits();
+    }
     // Read downloads no thread waited for (the other ranges the guest read before, early ones).
     if (!read_downloads.empty() && ResolvePendingReadDownload(read_downloads.front())) {
         (void)runtime.IsFreeNow(read_downloads.front().tick);
@@ -473,6 +477,13 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
                                      device_addr_end_aligned - device_addr_start_aligned);
         if (!WriteFinishedReadDownloads(device_addr_start_aligned,
                                         device_addr_end_aligned - device_addr_start_aligned)) {
+            if (PassExactRead(device_addr, size, device_addr_start_aligned, aligned_size)) {
+                return VideoCore::RasterizerDownloadArea{.preemtive = true};
+            }
+            ++read_back_waits.on_their_way;
+            if (ReadBackPage* const page = FindReadBackPage(device_addr_start_aligned)) {
+                page->cycle.waited = true;
+            }
             area->in_flight = true;
             return area;
         }
@@ -485,6 +496,16 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
     }
     if (check_early) {
         area->preemtive = false;
+    }
+    if (!area->preemtive) {
+        // The flush this read would ask for lands query results of the page too, which the buffer
+        // cache may not know of.
+        if (read_run_page_allowed &&
+            read_run_page_allowed(device_addr_start_aligned, aligned_size) &&
+            PassExactRead(device_addr, size, device_addr_start_aligned, aligned_size)) {
+            return VideoCore::RasterizerDownloadArea{.preemtive = true};
+        }
+        ++read_back_waits.own_downloads[static_cast<size_t>(read_back_known)];
     }
     // A preflushable mark persists and downloads later GPU writes at every fence. Native titles
     // instead keep read traps and flush on demand.
@@ -728,7 +749,7 @@ auto BufferCache<P>::AdjacentReadRanges(DAddr addr, u64 size)
 template <class P>
 void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> ranges,
                                         std::span<const std::pair<DAddr, u64>> own, bool early,
-                                        std::span<const std::pair<DAddr, u64>> extra) {
+                                        std::span<const std::pair<DAddr, u64>> extra, bool submit) {
     if constexpr (USE_MEMORY_MAPS) {
         struct Copy {
             BufferId buffer_id;
@@ -982,8 +1003,10 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
                      : (check_only ? read_check.alone_recorded : read_check.reads_recorded));
             download.check = std::move(check);
         }
-        // A read waits for its copies; an early download's go with the next submission.
-        download.tick = early ? runtime.QueueForHostRead() : runtime.SubmitForHostRead();
+        // A read waits for its copies; an early download's go with the next submission, unless
+        // the next read is expected to wait for them too.
+        download.tick =
+            early && !submit ? runtime.QueueForHostRead() : runtime.SubmitForHostRead();
         if (early) {
             ++pending_early_downloads;
             early_bytes_this_frame += total_size_bytes;
@@ -1144,7 +1167,7 @@ BufferCache<P>::PrepareUnlentReadDownload(DAddr device_addr, u64 size) {
             for (const DAddr page : early_pages) {
                 ranges.emplace_back(page, DEVICE_PAGESIZE);
             }
-            early_pages.clear();
+            DropEarlyDownloads();
         }
         if (download_cpu_read_ranges.load(std::memory_order_relaxed)) {
             download_cpu_read_ranges.store(false, std::memory_order_release);
@@ -1176,9 +1199,12 @@ BufferCache<P>::PrepareUnlentEarlyDownload() {
         early_pages.clear();
         if (pending_early_downloads >= MaxPendingEarlyDownloads ||
             early_bytes_this_frame >= EarlyBytesPerFrame) {
+            early_submit_wanted = false;
             return out;
         }
+        const bool submit = TakeEarlySubmit();
         out = PrepareUnlentDownloadRanges<Handle>(pages, true);
+        out.submit = submit && !out.copies.empty();
     }
     return out;
 }
@@ -1216,16 +1242,17 @@ void BufferCache<P>::PlayUnlentReadDownload(
         }
         // RecordListPageCopiesDirect already switched outside render pass and emitted the
         // host-read barrier directly on the scheduler without touching BufferArena.
+        const bool queued = download.early && !download.submit;
         u64 tick{};
         if constexpr (requires {
                           runtime.SubmitUnlentHostRead();
                           runtime.QueueUnlentHostRead();
                       }) {
-            tick = download.early ? runtime.QueueUnlentHostRead() : runtime.SubmitUnlentHostRead();
+            tick = queued ? runtime.QueueUnlentHostRead() : runtime.SubmitUnlentHostRead();
         } else if constexpr (requires { runtime.SubmitUnlentHostRead(); }) {
             tick = runtime.SubmitUnlentHostRead();
         } else {
-            tick = download.early ? runtime.QueueForHostRead() : runtime.SubmitForHostRead();
+            tick = queued ? runtime.QueueForHostRead() : runtime.SubmitForHostRead();
         }
         download.pending->staging = staging;
         download.pending->tick.store(tick, std::memory_order_release);
@@ -1371,6 +1398,7 @@ void BufferCache<P>::NoteWorkRecorded(bool dispatch) {
 template <class P>
 void BufferCache<P>::NoteReadBack(DAddr begin, DAddr end, bool gpu_modified) {
     if constexpr (USE_MEMORY_MAPS) {
+        using ReadBackWaits::Known;
         if (!gpu_modified && read_back_pages.empty()) {
             return;
         }
@@ -1391,11 +1419,17 @@ void BufferCache<P>::NoteReadBack(DAddr begin, DAddr end, bool gpu_modified) {
                 read_back_first.store(read_back_pages.front().page, std::memory_order_release);
                 read_back_last.store(read_back_pages.back().page, std::memory_order_release);
             }
+            read_back_known = it->unread_writes >= MaxUnreadWrites ? Known::Forgotten
+                              : it->reads == 0                     ? Known::New
+                              : it->reads < EarlyAfterReads        ? Known::Learning
+                                                                   : Known::Learned;
             if (!it->written) {
                 // Nothing new since its last read.
                 continue;
             }
             it->written = false;
+            ++read_back_waits.reads;
+            read_back_waits.expected += it->cycle.Read(it->unread_writes) ? 1 : 0;
             it->unread_writes = 0;
             it->reads = (std::min)(static_cast<u16>(it->reads + 1), EarlyAfterReads);
             it->last_read = ++read_back_reads;
@@ -1448,9 +1482,12 @@ void BufferCache<P>::NoteReadBackWrite(DAddr device_addr, u64 size) {
                 // The guest no longer reads it after its writes.
                 it->reads = 0;
             }
-            if (it->reads >= EarlyAfterReads &&
-                std::ranges::find(early_pages, it->page) == early_pages.end()) {
-                early_pages.push_back(it->page);
+            const bool awaited = it->cycle.Write(it->unread_writes);
+            if (it->reads >= EarlyAfterReads) {
+                early_submit_wanted |= awaited;
+                if (std::ranges::find(early_pages, it->page) == early_pages.end()) {
+                    early_pages.push_back(it->page);
+                }
             }
         }
     }
@@ -1470,10 +1507,89 @@ void BufferCache<P>::RecordEarlyDownloads() {
         // Bounded: past it, the reads of these pages flush on demand.
         if (pending_early_downloads >= MaxPendingEarlyDownloads ||
             early_bytes_this_frame >= EarlyBytesPerFrame) {
+            early_submit_wanted = false;
             return;
         }
-        RecordReadDownload(pages, pages, true);
+        const bool submit = TakeEarlySubmit();
+        RecordReadDownload(pages, pages, true, {}, submit);
     }
+}
+
+template <class P>
+typename BufferCache<P>::ReadBackPage* BufferCache<P>::FindReadBackPage(DAddr page) {
+    const auto it = std::ranges::lower_bound(read_back_pages, page, {}, &ReadBackPage::page);
+    return it != read_back_pages.end() && it->page == page ? &*it : nullptr;
+}
+
+template <class P>
+bool BufferCache<P>::PassExactRead(DAddr device_addr, u64 size, DAddr page, u64 page_size) {
+    VideoCore::AsyncReadback::t_bytes_landed = false;
+    if ((!read_back_switches.exact && !Nx2Profile::Enabled()) || ReadChecks() || size == 0 ||
+        page_size != DEVICE_PAGESIZE || !Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    // A flush copies the bytes in gpu_modified_ranges and nothing else, and a download on its way
+    // writes only its write_ranges. A query result still to land counts as not there yet.
+    if (gpu_modified_ranges.Intersects(device_addr, size) ||
+        std::ranges::any_of(read_downloads,
+                            [&](const ReadDownload& download) {
+                                return download.write_ranges.Intersects(device_addr, size);
+                            }) ||
+        std::ranges::any_of(pending_reports, [&](const PendingReport& report) {
+            return report.addr < device_addr + size && device_addr < report.addr + report.size;
+        })) {
+        return false;
+    }
+    ++read_back_waits.bytes_landed;
+    ReadBackPage* const entry = FindReadBackPage(page);
+    if (!read_back_switches.exact || entry == nullptr ||
+        entry->cycle.exact_reads >= ReadBackWaits::MaxExactReads) {
+        VideoCore::AsyncReadback::t_bytes_landed = true;
+        return false;
+    }
+    ++entry->cycle.exact_reads;
+    ++read_back_waits.exact;
+    // The core took the trap before it asked, and keeps no area for this read: the next read of
+    // the page asks again.
+    ForgetReadTraps(page, page_size);
+    ArmReadTraps(page, page_size);
+    return true;
+}
+
+template <class P>
+bool BufferCache<P>::TakeEarlySubmit() {
+    if (!std::exchange(early_submit_wanted, false)) {
+        return false;
+    }
+    ++read_back_waits.submits_wanted;
+    if (!read_back_switches.submit ||
+        early_submits_this_frame >= ReadBackWaits::MaxEarlySubmits) {
+        return false;
+    }
+    ++early_submits_this_frame;
+    ++read_back_waits.submits;
+    return true;
+}
+
+template <class P>
+void BufferCache<P>::ReportReadBackWaits() {
+    const auto counts = std::exchange(read_back_waits, {});
+    const u64 landed = VideoCore::AsyncReadback::g_counters.landed_reads.exchange(0);
+    const u64 landed_ns = VideoCore::AsyncReadback::g_counters.landed_read_ns.exchange(0);
+    if (!Nx2Profile::Enabled() || counts.reads + counts.on_their_way + counts.exact == 0) {
+        return;
+    }
+    const auto& own = counts.own_downloads;
+    LOG_INFO(HW_GPU,
+             "Read-back waits in 600 frames: {} reads found GPU writes, {} after as many writes as "
+             "the read before | {} waited for a download on its way, {} recorded their own (pages: "
+             "{} new, {} forgotten, {} learning, {} learned) | {} asked "
+             "only for bytes guest memory held already: {} went on at once, {} waited {:.1f} ms | "
+             "early downloads the next read was expected to wait for: {}, submitted at once {}",
+             counts.reads, counts.expected, counts.on_their_way,
+             own[0] + own[1] + own[2] + own[3], own[0], own[1], own[2], own[3],
+             counts.bytes_landed, counts.exact, landed,
+             static_cast<double>(landed_ns) / 1e6, counts.submits_wanted, counts.submits);
 }
 
 template <class P>
