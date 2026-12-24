@@ -738,6 +738,33 @@ bool DmaPusher::Step() {
                                dma_state.method));
             ListTrace::EndEntry(front_macro ? engine : nullptr, dma_state.method_count);
         };
+        // The counters' line of the GPU-written lists the front reads itself.
+        const auto note_list_read = [&](std::span<const CommandHeader> words, bool flushed) {
+            namespace ListIndirect = Nx2ListIndirect;
+            if (!ListIndirect::Stats::Enabled() || words.empty()) {
+                return;
+            }
+            const auto read =
+                list_read_timer.Finish(dma_state.dma_get, ListIndirect::Stats::NowNs());
+            if (!read) {
+                return;
+            }
+            // An entry an acquire suspended inside goes on after it: count it as commands.
+            const u32 due = command_resume_offset == 0 ? dma_state.method_count : 0;
+            const auto type = subchannel_type[dma_state.subchannel];
+            const char* const engine = command_resume_offset != 0                ? "resumed"
+                                       : due == 0                                ? "new"
+                                       : type == Engines::EngineTypes::Maxwell3D ? "3D"
+                                       : type == Engines::EngineTypes::KeplerCompute ? "compute"
+                                                                                     : "other";
+            const auto path = flushed        ? ListIndirect::ListReadPath::Flushed
+                              : read->second ? ListIndirect::ListReadPath::Waited
+                                             : ListIndirect::ListReadPath::AtOnce;
+            const u32 method = due == 0 ? 0 : dma_state.method;
+            const u32 count = due == 0 ? 0 : static_cast<u32>(header.size);
+            ListIndirect::Stats::Get().list_reads.Note({engine, method, due, count}, path,
+                                                       read->first, words.front().argument);
+        };
         if (submitted) {
             const std::span<const CommandHeader> commands{
                 command_list.submitted_words.data() +
@@ -769,6 +796,7 @@ bool DmaPusher::Step() {
                                            &pending) ||
                     pending)) {
             if (pending) {
+                list_read_timer.Suspended();
                 // Parsed again once the GPU copied the list; other channels run meanwhile.
                 if (ListTrace::g_enabled && list_trace_wait_start == 0) {
                     list_trace_wait_start = ListTrace::Now();
@@ -781,6 +809,7 @@ bool DmaPusher::Step() {
                 CheckLiveRead(live_read_reason, header, commands, submitted_copy);
             }
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Copy);
+            note_list_read(commands, false);
             const bool traced = begin_list_trace(ListTrace::Path::Copied);
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset,
@@ -801,6 +830,7 @@ bool DmaPusher::Step() {
                 CheckLiveRead(live_read_reason, header, commands, submitted_copy);
             }
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Slow);
+            note_list_read(commands, true);
             const bool traced = flushed && begin_list_trace(ListTrace::Path::Flushed);
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset,
@@ -1612,6 +1642,7 @@ bool DmaPusher::TakeGpuWrittenListWords(const CommandListHeader& header) {
     using Kept = Nx2ListIndirect::Stats::Kept;
     if (Nx2ListIndirect::Stats::Enabled()) {
         Nx2ListIndirect::Stats::MaybeLog();
+        list_read_timer.Start(dma_state.dma_get, Nx2ListIndirect::Stats::NowNs());
     }
     if (rasterizer == nullptr || command_resume_offset != 0 || !split.Active() ||
         !split.FrontMacros()) {
@@ -1657,6 +1688,7 @@ bool DmaPusher::TakeGpuWrittenListWords(const CommandListHeader& header) {
         return false;
     }
     Nx2ListIndirect::Stats::NoteTaken(dma_state.method, count);
+    list_read_timer.Cancel();
     // EDEN_NX2_LIST_INDIRECT_CHECK: the words as the old path reads them (waiting for their
     // writers), sent with the snapshot for the back to compare with what the host GPU uses.
     const bool check = Nx2ListIndirect::Stats::g_check;

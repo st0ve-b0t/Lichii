@@ -18,13 +18,15 @@
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "video_core/nx2_list_indirect.h"
+#include "video_core/nx2_list_reads.h"
 #include "video_core/nx2_owed_words.h"
 #include "video_core/nx2_profile.h"
 
 // What Nx2ListIndirect did, logged every 10 s by the front with EDEN_NX2_GPU_PROFILE or
 // EDEN_NX2_LIST_INDIRECT_CHECK:
 // - the GPU-written lists the front took without waiting for their writers, by what takes them
-//   (the compute macro method), and the lists it read as before, by why;
+//   (the compute macro method), and the lists it read as before, by why, and in a second line by
+//   what their words fed, how the front got them and how long the channel waited for them;
 // - the times it read list words back after all (waits the profile counts as "list copy
 //   writers"), how long it waited, and why;
 // - on the back: snapshots, indirect dispatches, grids read back, owed words and the dispatches
@@ -91,6 +93,7 @@ struct Counters {
     u64 reads{}; ///< Waits for list words read back
     u64 slots_read{};
     u64 read_ns{};
+    ListReads list_reads; ///< The lists read as before
     std::chrono::steady_clock::time_point last_log{std::chrono::steady_clock::now()};
     // The back's.
     std::atomic<u64> snapshots{};
@@ -234,6 +237,8 @@ inline void MaybeLog() {
              take(counters.grids_read), take(counters.owed), take(counters.owed_dropped),
              take(counters.owed_forgotten), take(counters.patched_binds), take(counters.landed),
              take(counters.landed_on_demand), owed_readers);
+    LOG_INFO(HW_GPU, "list reads {:.1f}s: GPU-written lists the front read itself: {}", seconds,
+             counters.list_reads.Take(8));
     if (g_check) {
         std::string checks;
         for (size_t i = 0; i < counters.compared.size(); ++i) {
