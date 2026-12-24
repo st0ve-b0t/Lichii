@@ -104,6 +104,7 @@ add_library(video_core STATIC
     host1x/vic_geometry.cpp
     host1x/vic_geometry.h
     late_read_counts.h
+    live_switch.h
     macro.cpp
     macro.h
     macro_memo.h
@@ -143,6 +144,8 @@ add_library(video_core STATIC
     native_qmd.h
     native_query_trace.h
     nx2.h
+    nx2_ab_cycle.cpp
+    nx2_ab_cycle.h
     nx2_back_idle_trace.cpp
     nx2_back_idle_trace.h
     nx2_list_macro_trace.cpp
@@ -213,6 +216,7 @@ add_library(video_core STATIC
     renderer_vulkan/present/util.h
     renderer_vulkan/present/window_adapt_pass.cpp
     renderer_vulkan/present/window_adapt_pass.h
+    renderer_vulkan/ab_switches.h
     renderer_vulkan/blit_image.cpp
     renderer_vulkan/blit_image.h
     renderer_vulkan/color_compression.h
