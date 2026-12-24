@@ -177,8 +177,6 @@ std::optional<AcquireCheck> CheckStream(DmaPusher& dma_pusher,
                                               dma_pusher.memory_manager.GetPointer(acquire.address)),
                                           acquire.value, last->entry);
                 }
-            } else {
-                split.NoteUnorderedPass(device);
             }
         }
         release = last->position;
@@ -324,9 +322,6 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
     };
     if (queued) {
         if (queued->known && acquire.Matches(queued->payload)) {
-            if (queued->fenced && VideoCommon::AcquiresByStream()) {
-                split.NoteUnorderedPass(*device);
-            }
             if (queued->fenced &&
                 (VideoCommon::g_acquire_fenced || VideoCommon::g_acquire_order_gequal)) {
                 auto& passed_entry = dma_pusher.puller.passed_entry;

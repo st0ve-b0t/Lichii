@@ -554,8 +554,7 @@ void GpuSplit::Stop() {
     last_pass_entry = 0;
     stream_checks.clear();
     mixed_words.clear();
-    unordered_passes.clear();
-    back_unordered_passes.clear();
+    back_fenced_words.clear();
     {
         std::scoped_lock lock{landing_mutex};
         last_landed.clear();
@@ -826,42 +825,30 @@ void GpuSplit::ForgetLanded() {
                                [landed](const auto& word) { return word.second < landed; });
 }
 
-void GpuSplit::NoteUnorderedPass(u64 device_address) {
-    const u64 word = device_address & ~u64{3};
-    const auto entry = UnlandedEntry(word);
-    if (!entry) {
+void GpuSplit::NoteFencedRelease(u64 device_address) {
+    const u64 entry = RunningEntry();
+    if (!AcquiresByStream() || !OnBackThread() || entry == ~u64{0}) {
         return;
     }
-    if (unordered_passes.size() >= 1024) {
-        boost::unordered::erase_if(unordered_passes,
-                                   [this](const auto& pass) { return !PassUnlanded(pass.second); });
+    if (back_fenced_words.size() >= 4096) {
+        boost::unordered::erase_if(back_fenced_words,
+                                   [this](const auto& word) { return !PassUnlanded(word.second); });
     }
-    if (u64& last = unordered_passes[word]; std::exchange(last, *entry) == *entry) {
-        return;
-    }
-    Defer(
-        [this, word, last = *entry] {
-            if (back_unordered_passes.size() >= 1024) {
-                boost::unordered::erase_if(back_unordered_passes, [this](const auto& pass) {
-                    return !PassUnlanded(pass.second);
-                });
-            }
-            back_unordered_passes[word] = last;
-        },
-        FastDrawNeutral, Writes::Noted);
+    back_fenced_words[device_address & ~u64{3}] = entry;
 }
 
 u64 GpuSplit::OrderReduction(u64 device_address) {
     const u64 ordered = OrderOnBack(OrderedWrite::Compute);
-    if (!OnBackThread() || back_unordered_passes.empty()) {
+    if (!OnBackThread() || back_fenced_words.empty()) {
         return ordered;
     }
-    const auto it = back_unordered_passes.find(device_address & ~u64{3});
-    if (it == back_unordered_passes.end() || !PassUnlanded(it->second)) {
+    const auto it = back_fenced_words.find(device_address & ~u64{3});
+    if (it == back_fenced_words.end() || !PassUnlanded(it->second)) {
         return ordered;
     }
     Count(g_acquire_stats.stream_reductions);
-    return std::max(ordered, it->second);
+    // The next one follows this one.
+    return std::max(ordered, std::exchange(it->second, RunningEntry()));
 }
 
 bool GpuSplit::OrderedAfterRelease(u64 device_address) const {
@@ -3003,7 +2990,7 @@ void GpuSplit::ReportAcquire() {
         LOG_INFO(HW_GPU,
                  "Stream acquires in 10 s: {} equal or mask passed before the release's fence, {} "
                  "wait for a later release undrained, {} left alone on {} words with both kinds of "
-                 "release; {} reductions waited for a release passed on, {} older releases kept off a "
+                 "release; {} reductions waited for a release to land, {} older releases kept off a "
                  "newer one; {} words read once it "
                  "landed, {} of them held less than passed on (0, or few where the guest CPU "
                  "resets a word)",

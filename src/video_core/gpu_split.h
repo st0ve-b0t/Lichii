@@ -181,7 +181,7 @@ struct AcquireStats {
     std::atomic<u64> stream_passes{}; ///< All of them, counted always and never reset
     std::atomic<u64> stream_mixed{};  ///< Decided as without it: the word got both kinds of release
     std::atomic<u64> stream_superseded{}; ///< Releases kept from landing over a newer one
-    std::atomic<u64> stream_reductions{}; ///< Reductions that waited for a release passed on
+    std::atomic<u64> stream_reductions{}; ///< Reductions that waited for a release to land
     std::atomic<u64> stream_short{};  ///< Not met by it: they wait for a later one, undrained
     std::atomic<u64> stream_checks{}; ///< Releases passed on whose word was read once they landed
     std::atomic<u64> stream_wrong{};  ///< ...and held less than the acquire passed on
@@ -1561,20 +1561,40 @@ public:
         last = std::max(last, entry);
         write(older);
     }
+    /// LandRelease for a reduction or maximum of the word at `address`: writes what `combine` makes
+    /// of its value and returns that. Whatever may wait for another thread is done before the lock,
+    /// which that thread may want.
+    template <typename Memory, typename Combine>
+    u32 LandCombined(Memory& memory, GPUVAddr address, u64 entry, Combine&& combine) {
+        u32 value = combine(memory.template Read<u32>(address));
+        const auto device = memory.GpuToCpuAddress(address);
+        u8* const pointer = AcquiresByStream() ? memory.GetPointer(address) : nullptr;
+        if (pointer == nullptr || !device) {
+            memory.template Write<u32>(address, value);
+            return value;
+        }
+        memory.BeforeWrite(address, sizeof(u32));
+        LandRelease(*device, entry, [&](bool) {
+            u32 current;
+            std::memcpy(&current, pointer, sizeof(current));
+            value = combine(current);
+            std::memcpy(pointer, &value, sizeof(value));
+        });
+        return value;
+    }
     /// Whether the word got both kinds of release (StreamWordAt).
     [[nodiscard]] bool MixedReleases(u64 device_address) const {
         return mixed_words.size() > MaxMixedWords ||
                mixed_words.contains(device_address & ~u64{3});
     }
-    /// AcquiresByStream: a greater-or-equal acquire passed on the fenced release last sent to the
-    /// word, and later writes do not wait for it. A reduction or maximum of the word does
-    /// (OrderReduction): it combines with what memory holds, which would be from before.
-    void NoteUnorderedPass(u64 device_address);
-    /// Front: whether a reduction of the word sent now waits so. It then lands as fenced writes do.
+    /// AcquiresByStream: a reduction or maximum of a word combines with what memory holds, so it
+    /// waits for the fenced releases sent to the word before it. Front: whether one sent now does.
+    /// It then lands as fenced writes do.
     [[nodiscard]] bool ReductionWaits(u64 device_address) const {
-        const auto it = unordered_passes.find(device_address & ~u64{3});
-        return it != unordered_passes.end() && PassUnlanded(it->second);
+        return AcquiresByStream() && UnlandedEntry(device_address & ~u64{3}).has_value();
     }
+    /// Back: the entry it runs made a fence-flagged release to the word.
+    void NoteFencedRelease(u64 device_address);
     /// Back: OrderOnBack for a reduction or maximum of the word.
     [[nodiscard]] u64 OrderReduction(u64 device_address);
     /// Whether a write sent now with Landing::Ordered runs after the last release sent to the word
@@ -2111,8 +2131,8 @@ private:
     /// Words that got both kinds (StreamWordAt). Past the limit no acquire is decided by stream.
     static constexpr size_t MaxMixedWords = 4096;
     Common::unordered_set<u64> mixed_words;
-    Common::unordered_map<u64, u64> unordered_passes; ///< NoteUnorderedPass: entry by word
-    Common::unordered_map<u64, u64> back_unordered_passes; ///< The back's, as of its entry
+    /// Back: the last entry with a fenced release to a word, or with a reduction that waits.
+    Common::unordered_map<u64, u64> back_fenced_words;
     std::mutex landing_mutex;
     Common::unordered_map<u64, u64> last_landed; ///< LandRelease: the newest entry, by word
     void ForgetLanded();

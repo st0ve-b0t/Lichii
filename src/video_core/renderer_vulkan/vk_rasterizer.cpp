@@ -4618,6 +4618,9 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
         VideoCommon::Nx2FastDraw::NoteSync();
         return;
     }
+    if (type == VideoCommon::QueryType::Payload && is_fence && cpu_addr) {
+        GpuSplit::Get().NoteFencedRelease(*cpu_addr);
+    }
     if (type == VideoCommon::QueryType::Payload && is_fence &&
         PostFenceReport(gpu_addr, flags, payload, subreport)) {
         return;

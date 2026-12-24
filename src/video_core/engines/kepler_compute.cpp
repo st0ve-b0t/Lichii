@@ -134,9 +134,12 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
         const VideoCore::OrderedFenceScope order{
             VideoCommon::GpuSplit::Get().OrderReduction(
                 memory_manager.GpuToCpuAddress(address).value_or(~u64{0}))};
-        rasterizer->SignalFence([this, address, payload, reduction] {
-            memory_manager.Write<u32>(address, ReduceSemaphore(reduction, false,
-                                                               memory_manager.Read<u32>(address), payload));
+        rasterizer->SignalFence([this, address, payload, reduction,
+                                 entry = VideoCommon::GpuSplit::Get().RunningEntry()] {
+            VideoCommon::GpuSplit::Get().LandCombined(
+                memory_manager, address, entry, [&](u32 current) {
+                    return ReduceSemaphore(reduction, false, current, payload);
+                });
         });
         return;
     }
@@ -517,12 +520,8 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         const auto combine = [&](u32 current) {
                             return ReduceSemaphore((flags >> 20) & 7, (flags >> 24) & 1, current, payload);
                         };
-                        u32 value{};
-                        VideoCommon::GpuSplit::Get().LandRelease(
-                            memory_manager.GpuToCpuAddress(address).value_or(0), entry, [&](bool) {
-                                value = combine(memory_manager.Read<u32>(address));
-                                memory_manager.Write<u32>(address, value);
-                            });
+                        const u32 value = VideoCommon::GpuSplit::Get().LandCombined(
+                            memory_manager, address, entry, combine);
                         VideoCommon::Nx2DrainCheck::BackReleased(value);
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
                             Tegra::Nx2DirectReleaseWords::Get().Note(address);
@@ -559,12 +558,8 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     rasterizer->SignalFence([this, address, payload,
                                              entry = VideoCommon::GpuSplit::Get().RunningEntry()] {
                         const auto combine = [payload](u32 current) { return (std::max)(current, payload); };
-                        u32 value{};
-                        VideoCommon::GpuSplit::Get().LandRelease(
-                            memory_manager.GpuToCpuAddress(address).value_or(0), entry, [&](bool) {
-                                value = combine(memory_manager.Read<u32>(address));
-                                memory_manager.Write<u32>(address, value);
-                            });
+                        const u32 value = VideoCommon::GpuSplit::Get().LandCombined(
+                            memory_manager, address, entry, combine);
                         VideoCommon::Nx2DrainCheck::BackReleased(value);
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
                             Tegra::Nx2DirectReleaseWords::Get().Note(address);
