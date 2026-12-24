@@ -363,7 +363,7 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     const u32 pins = Bit("EDEN_NX2_KEEP_GPU_PINS");
     const u32 back_only = Bit("EDEN_NX2_PIN_BACK_ONLY");
     CHECK(every.notes.empty());
-    CHECK(every.configurations.size() == 8);
+    CHECK(every.configurations.size() == 9);
     CHECK(every.configurations[5].on == pins);
     CHECK(every.configurations[6].on == (pins | back_only));
     CHECK(every.configurations.back().on ==

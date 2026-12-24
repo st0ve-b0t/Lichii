@@ -3573,6 +3573,15 @@ private:
     void FrontCaptureMmeWrite(const FrontState& state, u32 method, u32 value, bool from_macro);
     void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
                        std::span<const u32> parameters);
+    void FrontRunGeneral(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
+                         MacroEngine& engine, u32 method, u32 start,
+                         std::span<const u32> parameters);
+    void FrontEndMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
+    struct FrontDirectCall;
+    struct DirectCheck;
+    void FrontMakeDirect(FrontState& state);
+    bool FrontRunDirect(VideoCommon::GpuSplit& split, FrontState& state, const MacroEngine& engine,
+                        u32 method, u32 start, std::span<const u32> parameters);
     bool FrontRunOnBack(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
                         const MacroEngine& engine, u32 start, std::span<const u32> parameters);
     void FrontCbBind(VideoCommon::GpuSplit& split, FrontState& state, u32 address, u32 value);

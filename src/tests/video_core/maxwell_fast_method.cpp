@@ -45,6 +45,7 @@
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_drain_check.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_front_macros.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_null/null_rasterizer.h"
@@ -3548,6 +3549,7 @@ TEST_CASE("Split front sends state writes to the back as register blocks that ma
     // fast paths as the first's (CallMethodFast attributes fast draw breaks differently).
     f.slow.fast_maxwell3d = true;
     constexpr u32 subsequent = 1u << 26;
+    [[maybe_unused]] const u64 direct_calls = VideoCommon::FrontMacros::g_direct_calls.load();
     std::mt19937 rng{7};
     const auto random = [&rng](u32 range) { return static_cast<u32>(rng() % range); };
     for (u32 round = 0; round < 400; ++round) {
@@ -3578,7 +3580,10 @@ TEST_CASE("Split front sends state writes to the back as register blocks that ma
                 steps.push_back({ShadowControl, random(4), true});
             }
         }
+        // Every other round, the first engine's macros are run directly.
+        VideoCommon::FrontMacros::DirectSwitch().Set(round % 2 != 0);
         const RunResult blocks = run(0, steps);
+        VideoCommon::FrontMacros::DirectSwitch().Set(false);
         const RunResult single = run(1, steps);
         REQUIRE(blocks.regs == single.regs);
         REQUIRE(blocks.shadow == single.shadow);
@@ -3596,6 +3601,9 @@ TEST_CASE("Split front sends state writes to the back as register blocks that ma
             }
         }
     }
+#ifdef ARCHITECTURE_x86_64
+    CHECK(VideoCommon::FrontMacros::g_direct_calls.load() != direct_calls);
+#endif
 }
 
 TEST_CASE("Unsplit draw reuse requires the sole GPU scheduler owner",
