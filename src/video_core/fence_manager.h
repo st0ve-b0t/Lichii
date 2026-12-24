@@ -30,6 +30,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/nx2_async_readback.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/rasterizer_interface.h"
@@ -579,7 +580,14 @@ private:
                 take_front();
             }
             if (!batch.front().fence->IsStubbed()) {
+                namespace Probe = VideoCommon::DelayProbe;
+                // A fence the host GPU passed long ago is late already.
+                const bool delay = Probe::Switch<Probe::Place::Releases>().On() &&
+                                   !IsFenceSignaled(batch.front().fence);
                 WaitFence(batch.front().fence);
+                if (delay) {
+                    Probe::Spin(Probe::Place::Releases);
+                }
             }
             const Common::CriticalPath::WorkScope releasing{
                 Common::CriticalPath::Site::FenceRelease};

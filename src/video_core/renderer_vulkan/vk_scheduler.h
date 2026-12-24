@@ -47,7 +47,9 @@ namespace Vulkan {
 class CommandPool;
 class Device;
 class Framebuffer;
+class GpuDelay;
 class GraphicsPipeline;
+class MemoryAllocator;
 class StateTracker;
 class UploadBatch;
 
@@ -312,6 +314,9 @@ public:
     }
 
     // Registers a callback to perform on queue submission.
+    /// Lets EDEN_NX2_DELAY_GPU add work to each submission.
+    void AddGpuDelay(MemoryAllocator& allocator);
+
     void RegisterOnSubmit(std::function<void()>&& func) {
         on_submit = std::move(func);
     }
@@ -983,6 +988,7 @@ private:
     std::unique_ptr<CommandChunk> chunk;
     u64 chunks_sent{}; ///< Under queue_mutex
     std::function<void()> on_submit;
+    std::unique_ptr<GpuDelay> gpu_delay; ///< The worker's
 
     State state;
     u64 recording_epoch = 0;
