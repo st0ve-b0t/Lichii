@@ -350,6 +350,11 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(plan.configurations[3].on == (zpass | uniform));
     CHECK(plan.notes.size() == 4);
 
+    // Flipped, it could leave a channel waiting for good.
+    const Plan stream = Parse("ACQUIRE_STREAM");
+    CHECK(stream.configurations.size() == 1);
+    CHECK(stream.notes.size() == 1);
+
     // A switch set at launch is on in the baseline, and alone it is no setting of its own.
     const Plan based = Parse("ZPASS_KEEPS,UPLOAD_RUNS", zpass);
     REQUIRE(based.configurations.size() == 2);

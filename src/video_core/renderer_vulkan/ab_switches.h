@@ -126,6 +126,9 @@ inline constexpr std::array ab_launch_only{
                                      "its thread and queue are made with the scheduler"},
     VideoCommon::AbCycle::LaunchOnly{"EDEN_NX2_RADV_DCC",
                                      "it decides how images are created, and they stay that way"},
+    VideoCommon::AbCycle::LaunchOnly{"EDEN_NX2_ACQUIRE_STREAM",
+                                     "a release it kept in order, and one it did not, can meet on "
+                                     "one word when it changes: a channel could wait for good"},
 };
 
 /// EDEN_NX2_AB_CYCLE=1. Grouped by what they save, so that each gets enough slices in one run: in

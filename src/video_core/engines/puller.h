@@ -98,6 +98,10 @@ public:
     /// before it landed (GpuSplit::NoteEarlyPass).
     u64 passed_entry{};
 
+    /// Whether CanResumeAcquire last found the acquire met by a release that was sent but has yet
+    /// to land (for the traces: no other thread ended the wait).
+    bool met_by_sent{};
+
     Puller() = default;
     /// Leaves the semaphore waiters, so a channel torn down mid-wait leaves no slot (and no host
     /// pointer to its semaphore word) for the next session's GPU thread.

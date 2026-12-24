@@ -104,6 +104,9 @@ public:
 
     template <typename T>
     void Write(GPUVAddr addr, T data);
+    /// What Write does before it stores: finishes the guest reads of the bytes, whose downloads
+    /// would land over it. It may wait for GPURender.
+    void BeforeWrite(GPUVAddr addr, size_t size);
 
     [[nodiscard]] u8* GetPointer(GPUVAddr addr);
     [[nodiscard]] const u8* GetPointer(GPUVAddr addr) const;

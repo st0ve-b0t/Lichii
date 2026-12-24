@@ -128,7 +128,7 @@ struct LongWaits {
     void Log(u64 frames) {
         static constexpr std::array<const char*, static_cast<size_t>(Progress::Count)> names{
             "guest submission", "other guest command", "semaphore word in memory",
-            "GPU release", "list copy"};
+            "GPU release", "release sent, not landed", "list copy"};
         const auto per_frame = [frames](u64 ns) {
             return frames == 0 ? 0.0
                                : static_cast<double>(ns) / 1e6 / static_cast<double>(frames);

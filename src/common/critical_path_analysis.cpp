@@ -53,6 +53,8 @@ constexpr auto Sites = [] {
         {"suspended channels, until a list copy", Match::AtLeast, Channel::GpuTick});
     set(Site::FrontPendingRelease,
         {"suspended channels, until a GPU release", Match::Same, Channel::Semaphore});
+    set(Site::FrontPendingSent,
+        {"suspended channels, until a release sent but not landed", Match::Own});
     set(Site::FrontPendingWord,
         {"suspended channels, until a word stored by an unknown thread", Match::Same, Channel::Semaphore});
     set(Site::FrontDrain, {"wait for the back", Match::Position, Channel::WakeFront});

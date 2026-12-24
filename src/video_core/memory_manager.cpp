@@ -508,26 +508,30 @@ T MemoryManager::Read(GPUVAddr addr) const {
     return {};
 }
 
-template <typename T>
-void MemoryManager::Write(GPUVAddr addr, T data) {
+void MemoryManager::BeforeWrite(GPUVAddr addr, size_t size) {
     if (auto& split = VideoCommon::GpuSplit::Get(); split.Guarding()) [[unlikely]] {
-        split.GuardStreamWrite(addr, sizeof(T));
+        split.GuardStreamWrite(addr, size);
         if (const auto address = GpuToCpuAddress(addr)) {
-            split.StampWrite(*address, sizeof(T), VideoCommon::GpuSplit::Writer::Word);
+            split.StampWrite(*address, size, VideoCommon::GpuSplit::Writer::Word);
         }
     }
     // A download for a guest read not yet in guest memory would land over this write later.
     if (VideoCore::g_read_downloads.load(std::memory_order_relaxed) != 0) {
         if (const auto address = GpuToCpuAddress(addr);
             address && rasterizer != nullptr &&
-            VideoCore::ReadDownloadsMayCover(*address, sizeof(T))) {
+            VideoCore::ReadDownloadsMayCover(*address, size)) {
             if (VideoCore::ReadCheckWrites::Enabled()) {
-                VideoCore::ReadCheckWrites::Note(*address, sizeof(T),
+                VideoCore::ReadCheckWrites::Note(*address, size,
                                                  "MemoryManager::Write (a semaphore or report)");
             }
-            rasterizer->FinishRead(*address, sizeof(T));
+            rasterizer->FinishRead(*address, size);
         }
     }
+}
+
+template <typename T>
+void MemoryManager::Write(GPUVAddr addr, T data) {
+    BeforeWrite(addr, sizeof(T));
 
     if (auto page_pointer{GetPointer(addr)}; page_pointer) {
         // NOTE: Avoid adding any extra logic to this fast-path block

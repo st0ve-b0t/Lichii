@@ -87,12 +87,19 @@ void KickPendingFences(DmaPusher& dma_pusher) {
 // Whether memory at an equal or mask acquire's word may be older than what its channel released
 // there or passed on, and from which entry on a write counts (GpuSplit::AwaitsLanding).
 std::optional<u64> AwaitsLanding(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire) {
-    if (!VideoCommon::g_acquire_fenced || acquire.WaitsToReach()) {
+    auto& split = VideoCommon::GpuSplit::Get();
+    // Also with the switches off (tests) while a release passed on has yet to land.
+    if ((!VideoCommon::g_acquire_fenced && !VideoCommon::AcquiresByStream() &&
+         !split.EarlyPassUnlanded()) ||
+        acquire.WaitsToReach()) {
         return std::nullopt;
     }
-    auto& split = VideoCommon::GpuSplit::Get();
     const auto device = dma_pusher.memory_manager.GpuToCpuAddress(acquire.address);
     if (!device || !split.Active()) {
+        return std::nullopt;
+    }
+    // Waiting for the older kind to land could miss the newer one for good (StreamWordAt).
+    if (!VideoCommon::g_acquire_fenced && split.MixedReleases(*device)) {
         return std::nullopt;
     }
     return split.AwaitsLanding(&dma_pusher.puller, *device, dma_pusher.puller.passed_entry);
@@ -112,7 +119,7 @@ void NoteRelease(DmaPusher& dma_pusher, GPUVAddr address, u32 payload, bool four
         return;
     }
     split.NoteSemaphoreWrite(*device, payload, true, false, landing);
-    if (VideoCommon::g_acquire_fenced) {
+    if (VideoCommon::g_acquire_fenced || VideoCommon::AcquiresByStream()) {
         split.NoteChannelRelease(&dma_pusher.puller, *device);
     }
     if (four_words) {
@@ -138,6 +145,59 @@ enum class AcquireCheck {
     NotMet,      ///< Nothing sent to the word can meet it yet
     Drain,       ///< Drain the split and read the word as before
 };
+
+// EDEN_NX2_ACQUIRE_STREAM: decides an acquire by the last release sent to its word, or not at all.
+// What the acquire waits for is the GPU work before that release, which the host GPU runs before
+// all work sent from here on. What the guest sees keeps its order: after an equal or mask acquire
+// later writes follow the release (GpuSplit::NoteEarlyPass), as with g_acquire_fenced.
+std::optional<AcquireCheck> CheckStream(DmaPusher& dma_pusher,
+                                        const Puller::PendingAcquire& acquire, u64 device,
+                                        u64& release, bool resumed_poll) {
+    auto& split = VideoCommon::GpuSplit::Get();
+    auto& stats = VideoCommon::g_acquire_stats;
+    // Compute launches gathered so far may write there too (SettledWordAt).
+    (void)split.Position();
+    const auto last = split.StreamWordAt(dma_pusher.memory_manager, acquire.address, device);
+    if (!last || (last->at_least && !acquire.WaitsToReach())) {
+        return std::nullopt;
+    }
+    if (acquire.Matches(last->payload)) {
+        if (last->unlanded) {
+            // Greater-or-equal acquires pass on a fenced release without the order as before.
+            const bool order = !acquire.WaitsToReach() || VideoCommon::g_acquire_order_gequal;
+            auto& passed_entry = dma_pusher.puller.passed_entry;
+            passed_entry =
+                std::max(passed_entry, split.NoteEarlyPass(&dma_pusher.puller, device, order));
+            if (order) {
+                stats.stream_passes.fetch_add(1, std::memory_order_relaxed);
+                if (VideoCommon::g_acquire_counting &&
+                    acquire.operation != Nx2SemaphoreWaiters::AcquireMask) {
+                    split.CheckStreamPass(device,
+                                          reinterpret_cast<u32*>(
+                                              dma_pusher.memory_manager.GetPointer(acquire.address)),
+                                          acquire.value, last->entry);
+                }
+            }
+        }
+        release = last->position;
+        return AcquireCheck::MetByQueued;
+    }
+    if (last->at_least) {
+        return std::nullopt;
+    }
+    if (acquire.Matches(dma_pusher.memory_manager.Read<u32>(acquire.address))) {
+        return std::nullopt; // Memory meets it, or the guest CPU just did.
+    }
+    // The release it waits for has yet to be sent, or is an older one still to land, which latches
+    // the waiter: no drain brings either sooner. The 1 ms valve stays.
+    if (!split.Ran(last->position)) {
+        split.Publish();
+    }
+    if (!resumed_poll) {
+        VideoCommon::Count(stats.stream_short);
+    }
+    return AcquireCheck::NotMet;
+}
 
 // Checks an acquire without draining the split. The words Switch 2 syncs on only advance (NVN2
 // even releases QMD completions as maxima, KeplerCompute::ProcessNativeMethod), so a value that
@@ -170,6 +230,12 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
     if (!device || Nx2MayBeGpuWritten(*device, sizeof(u32))) {
         VideoCommon::Count(stats.drain_word);
         return AcquireCheck::Drain;
+    }
+    if (VideoCommon::AcquiresByStream()) {
+        if (const auto check =
+                CheckStream(dma_pusher, acquire, *device, release, resumed_poll)) {
+            return *check;
+        }
     }
     if (!acquire.WaitsToReach()) {
         VideoCommon::AcquireUnsettled why{};
@@ -377,12 +443,14 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
         VideoCommon::Count(stats.latched);
         return true;
     }
+    met_by_sent = false;
     u64 release = 0;
     bool valve = false;
     switch (const AcquireCheck check = CheckWithoutDrain(dma_pusher, *pending_acquire, release, true);
             check) {
     case AcquireCheck::MetByQueued:
         // What the front reads after the acquire waits for the work sent before the release.
+        met_by_sent = true;
         VideoCommon::GpuSplit::Get().NoteSync(release);
         VideoCommon::Count(stats.by_queued);
         [[fallthrough]];

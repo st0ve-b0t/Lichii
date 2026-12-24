@@ -73,6 +73,7 @@ enum class Site : u8 {
     FrontPendingCommand, ///< Channels suspended; ended by a guest command
     FrontPendingList,    ///< ...by the host GPU's copy of a command list
     FrontPendingRelease, ///< ...by a GPU release of the semaphore
+    FrontPendingSent,    ///< ...by a release the front sent itself, before it landed
     FrontPendingWord,    ///< ...by the word in memory: stored by a guest thread nobody knows
     FrontDrain,          ///< The back (or GPURender) has to reach a position; detail: DrainSite
     FrontSnapshot,       ///< A command list's copy

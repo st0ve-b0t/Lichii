@@ -387,9 +387,14 @@ void DmaPusher::NoteResumed() const {
     }
     const auto& waiters = Nx2SemaphoreWaiters::Get();
     const bool released = waiters.Latched(&puller);
-    VideoCommon::BackIdleTrace::NoteProgress(released ? Progress::Release : Progress::Word,
+    // The front sent the release itself, for another channel.
+    const bool sent = !released && puller.met_by_sent;
+    VideoCommon::BackIdleTrace::NoteProgress(released ? Progress::Release
+                                             : sent   ? Progress::Sent
+                                                      : Progress::Word,
                                              puller.PendingAcquireAddress());
     CriticalPath::PendingOver(released ? CriticalPath::Site::FrontPendingRelease
+                              : sent   ? CriticalPath::Site::FrontPendingSent
                                        : CriticalPath::Site::FrontPendingWord,
                               waiters.AddressOf(&puller));
 }
@@ -479,6 +484,18 @@ bool DmaPusher::Step() {
         }
         pending_list_tick.reset();
         resumed_list_read = true;
+        if (list_wait_start != std::chrono::steady_clock::time_point{}) {
+            auto& stats = VideoCommon::g_acquire_stats;
+            const auto waited = std::chrono::steady_clock::now() - std::exchange(list_wait_start, {});
+            const u64 ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count());
+            VideoCommon::Count(stats.list_waits);
+            VideoCommon::Count(stats.list_wait_ns, ns);
+            if (list_wait_early) {
+                VideoCommon::Count(stats.list_waits_early);
+                VideoCommon::Count(stats.list_wait_early_ns, ns);
+            }
+        }
     }
     // Only for the entry that suspended: an acquire still waiting, the safe-read path or a stopped
     // split must not leave it set for a later list (which would then skip its writer wait).
@@ -1595,6 +1612,10 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
                 // The copy is still on the GPU: the channel waits for it without blocking the
                 // others (Step parses this entry again once IsGpuTickDone).
                 pending_list_tick = tick;
+                if (VideoCommon::g_acquire_counting) {
+                    list_wait_start = std::chrono::steady_clock::now();
+                    list_wait_early = split.PassUnlanded(puller.passed_entry);
+                }
                 *pending = true;
                 return false;
             }

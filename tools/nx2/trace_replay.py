@@ -129,7 +129,9 @@ def difference(a, b):
     return {"max": largest, "mean": total / count, "psnr": psnr}
 
 
-def compare_runs(base_dir, base, head_dir, head):
+def compare_runs(base_dir, base, head_dir, head, detailed=math.inf):
+    """One row per frame. How much they differ (seconds a frame) for the first `detailed` that do,
+    saying so when that is limited."""
     rows = []
     base_frames = {frame["index"]: frame for frame in base["frames"]}
     head_frames = {frame["index"]: frame for frame in head["frames"]}
@@ -137,7 +139,10 @@ def compare_runs(base_dir, base, head_dir, head):
         row = {"index": index, "base": base_frames.get(index), "head": head_frames.get(index)}
         if row["base"] and row["head"]:
             row["equal"] = row["base"]["hash"] == row["head"]["hash"]
-            if not row["equal"]:
+            if not row["equal"] and detailed > 0:
+                detailed -= 1
+                if detailed != math.inf:
+                    print(f"  frame {index} differs, measuring by how much ...", flush=True)
                 row["difference"] = difference(read_png(Path(base_dir) / row["base"]["file"]),
                                                read_png(Path(head_dir) / row["head"]["file"]))
         else:
@@ -500,6 +505,9 @@ def check_game(result):
 
 def same(args):
     out = Path(args.out)
+    # For bench: the pace and the recording it was found for. Only a check that passed leaves one.
+    usable = out / "pace.txt"
+    usable.unlink(missing_ok=True)
     cli = prepare(args)
     if cli is None:
         return 1
@@ -515,6 +523,7 @@ def same(args):
         work.mkdir(parents=True)
         command = [str(cli), "--replay", str(Path(args.trace).resolve()), "--out", str(work),
                    "--pace", pace, "--frames", str(args.frames), *args.extra]
+        print(f"{pace} {name}: replaying ...", flush=True)
         worked, tail = run_cli(command, own_environment(out, switches), args.timeout)
         result = json.loads((work / "frames.json").read_text()) if worked else {}
         if not result.get("frames"):
@@ -525,13 +534,13 @@ def same(args):
             base = (work, result)
             print(f"{pace} {name}: {len(result['frames'])} frames")
             return result, []
-        rows = compare_runs(base[0], base[1], work, result)
+        rows = compare_runs(base[0], base[1], work, result, detailed=3)
         bad = [row for row in rows if not row["equal"]]
         did, words = acted(switches, result.get("switches", {}))
         print(f"{pace} {name}: {len(rows)} frames, {len(bad)} differ" +
               (f" ({words})" if switches else "") +
-              "".join(f"\n  frame {row['index']}: {row.get('difference', 'missing')}"
-                      for row in bad[:10]), flush=True)
+              "".join(f"\n  frame {row['index']}: {row['difference']}"
+                      for row in bad if "difference" in row), flush=True)
         if switches and did is False:
             print(f"  NOT TESTED: {name} did nothing in these frames")
             idle.append(f"{pace} {name}")
@@ -555,18 +564,19 @@ def same(args):
         elif args.pace:
             paces.append(args.pace)
         else:
-            if not check_game(first[0]):
+            like_the_game = check_game(first[0])
+            if not like_the_game:
                 problems.append("the game's picture")
             # As in bench the CPU runs ahead: the pictures must not change.
             for pace in ("guest", "strict"):
                 overlapping = run(BASELINE, {}, pace)
                 if overlapping is not None and not overlapping[1]:
                     paces.append(pace)
-                    (out / "pace.txt").write_text(pace + "\n")
-                    print(f"bench can use --pace {pace}")
+                    if like_the_game:
+                        usable.write_text(f"{pace} {Path(args.trace).name}\n")
+                        print(f"bench can use --pace {pace}")
                     break
             else:
-                (out / "pace.txt").unlink(missing_ok=True)
                 print("FAILED: the pictures change once the CPU runs ahead of the GPU: this "
                       "recording can't be timed")
                 problems.append("overlapping replays")

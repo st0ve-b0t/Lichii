@@ -80,6 +80,7 @@ enum class Progress : u8 {
     OtherCommand, ///< ...or another command (a map, a flush, a frame's end)
     Word,         ///< A suspended channel's semaphore word met it in memory: mostly guest CPU stores
     Release,      ///< A GPU release met a suspended channel's acquire
+    Sent,         ///< ...or one the front sent itself did, before it landed
     ListCopy,     ///< The host GPU finished copying a command list
     Count,
 };

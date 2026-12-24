@@ -467,10 +467,22 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             if (op_pointer_timestamp != nullptr) {
                 std::memcpy(op_pointer_timestamp, &timestamp, sizeof(timestamp));
             }
-            std::memcpy(op_pointer, &query_base->value, sizeof(query_base->value));
+            VideoCommon::GpuSplit::Get().LandRelease(
+                op_cpu_addr, query_base->release_entry, [&](bool superseded) {
+                    // The newer release may be of the first word only.
+                    const size_t skip = superseded ? sizeof(u32) : 0;
+                    std::memcpy(op_pointer + skip,
+                                reinterpret_cast<const u8*>(&query_base->value) + skip,
+                                sizeof(query_base->value) - skip);
+                });
         } else {
-            u32 value = static_cast<u32>(query_base->value);
-            std::memcpy(op_pointer, &value, sizeof(value));
+            VideoCommon::GpuSplit::Get().LandRelease(
+                op_cpu_addr, query_base->release_entry, [&](bool superseded) {
+                    if (!superseded) {
+                        const u32 value = static_cast<u32>(query_base->value);
+                        std::memcpy(op_pointer, &value, sizeof(value));
+                    }
+                });
         }
         if (!op_mirrored && op_counter_type == QueryType::Payload) {
             direct_words.Note(op_addr);
@@ -565,9 +577,13 @@ void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 p
                 impl->device_memory.template GetPointer<u8>(cpu_addr + 8)) {
             std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
         }
-        std::memcpy(pointer, &value, sizeof(value));
+        VideoCommon::GpuSplit& split = VideoCommon::GpuSplit::Get();
+        split.LandRelease(cpu_addr, split.RunningEntry(),
+                          [&](bool) { std::memcpy(pointer, &value, sizeof(value)); });
     } else {
-        std::memcpy(pointer, &payload, sizeof(payload));
+        VideoCommon::GpuSplit& split = VideoCommon::GpuSplit::Get();
+        split.LandRelease(cpu_addr, split.RunningEntry(),
+                          [&](bool) { std::memcpy(pointer, &payload, sizeof(payload)); });
     }
     if (!mirrored) {
         direct_words.Note(addr);
