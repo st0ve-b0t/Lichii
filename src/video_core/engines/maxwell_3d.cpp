@@ -2768,6 +2768,15 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             }
         }
         const auto parameter_count = parameters.size();
+        // FIFO DMA reads append to fs.parameters. Borrowed parameters are copied there once: later
+        // reads must keep the words appended before, and appending may move the vector.
+        bool owned = fs.parameters.data() == parameters.data();
+        const auto own = [&] {
+            if (!owned) {
+                fs.parameters.assign(parameters.begin(), parameters.end());
+                owned = true;
+            }
+        };
         const auto read = [&](u32 address) {
             return address >= Regs::NUM_REGS ? 0U
                    : fs.method_flags[address].back_owned ? FrontRegister(split, fs, address)
@@ -2783,8 +2792,8 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
         const auto write = [&](u32 address, u32 value) {
             FrontWrite(split, fs, address, value, true, true);
             if (address == dma_read || address == dma_read_fifoed) [[unlikely]] {
-                if (address == dma_read_fifoed && fs.parameters.data() != parameters.data()) {
-                    fs.parameters.assign(parameters.begin(), parameters.end());
+                if (address == dma_read_fifoed) {
+                    own();
                 }
                 FrontDmaRead(split, fs, method, address, value);
             } else if (address == dma_write) [[unlikely]] {
@@ -2817,6 +2826,7 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             std::span<const u32> parameters;
             u32 macro_method;
             bool fast_track;
+            bool owned;
         };
         const auto front_jit_read = [](TuringMacroJit::State* st, u32 address) -> u32 {
             auto* const ctx = static_cast<FrontJitCtx*>(st->user);
@@ -2879,8 +2889,9 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             }
             ctx->self->FrontWrite(*ctx->split, fs_ref, address, value, true, true);
             if (address == dma_read || address == dma_read_fifoed) [[unlikely]] {
-                if (address == dma_read_fifoed && fs_ref.parameters.data() != ctx->parameters.data()) {
+                if (address == dma_read_fifoed && !ctx->owned) {
                     fs_ref.parameters.assign(ctx->parameters.begin(), ctx->parameters.end());
+                    ctx->owned = true;
                 }
                 ctx->self->FrontDmaRead(*ctx->split, fs_ref, ctx->macro_method, address, value);
                 if (address == dma_read_fifoed) {
@@ -2927,10 +2938,10 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
                 }
             }
         }
-        if (trace != nullptr && fs.parameters.data() != parameters.data()) [[unlikely]] {
-            fs.parameters.assign(parameters.begin(), parameters.end());
+        if (trace != nullptr) [[unlikely]] {
+            own();
         }
-        FrontJitCtx jit_ctx{this, &fs, &split, parameters, method, compute_fast_track()};
+        FrontJitCtx jit_ctx{this, &fs, &split, parameters, method, compute_fast_track(), owned};
         const auto result =
             trace == nullptr
                 ? engine.native_jit->ExecuteRaw(start, parameters, fs.parameters, dram, &jit_ctx,
@@ -2940,9 +2951,7 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
                                                     traced_read, traced_emit)
                 : engine.native_jit->Execute(start, fs.parameters, dram, traced_read, traced_emit);
 #else
-        if (fs.parameters.data() != parameters.data()) {
-            fs.parameters.assign(parameters.begin(), parameters.end());
-        }
+        own();
         engine.native_interpreter.active_dram = &native_data_ram;
         const auto result = engine.native_interpreter.Execute(engine.native_code, start,
                                                                fs.parameters, traced_read,

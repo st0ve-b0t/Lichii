@@ -3637,3 +3637,89 @@ TEST_CASE("Deferred inline invalidations reach the buffer cache even with SkipCp
     CHECK_FALSE(True(std::get<2>(recorder.invalidations[0]) & VideoCommon::CacheType::BufferCache));
     CHECK(True(std::get<2>(recorder.invalidations[0]) & VideoCommon::CacheType::TextureCache));
 }
+
+// Reported by RomainROCH on #3206, test from #3208: MME_DMA_READ_FIFOED appends to the macro's
+// parameters. The second read in a call must keep the words of the first, whether the front
+// borrows the parameters (one multi-method run) or holds them itself, and then may move them.
+TEST_CASE("Split front macros keep the words of every FIFO DMA read",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    Fixture f;
+    f.system.Initialize();
+    Kernel::KProcess process{f.system.Kernel()};
+    SCOPE_EXIT {
+        f.system.Kernel().UnregisterKernelObject(&process);
+    };
+    auto& table = process.GetPageTable().GetImpl();
+    table.Resize(20, 12);
+    constexpr VAddr cpu_address = 0x4000;
+    constexpr DAddr device_address = 0x10000;
+    constexpr GPUVAddr gpu_address = 0x100000;
+    auto* backing = f.physical.GetPointerFromRaw<u8>(0x10000);
+    table.entries.GetAndFault(cpu_address >> 12)
+        .Store(false, Common::PageType::Memory, 1,
+               reinterpret_cast<uintptr_t>(backing) - cpu_address);
+    process.GetMemory().SetCurrentPageTable(process);
+    const auto asid = f.device_memory.RegisterProcess(&process.GetMemory());
+    f.device_memory.BindInterface(&f.rasterizer);
+    f.device_memory.Map(device_address, cpu_address, 0x1000, asid);
+    SCOPE_EXIT {
+        f.device_memory.Unmap(device_address, 0x1000);
+        f.device_memory.UnregisterProcess(asid);
+    };
+    f.memory.BindRasterizer(&f.rasterizer);
+    f.memory.Map(gpu_address, device_address, 0x1000, Tegra::PTEKind::PITCH, false);
+    std::memset(backing, 0, 0x1000);
+    constexpr std::array<u32, 2> words{0x111, 0x222};
+    std::memcpy(backing + 0x40, words.data(), sizeof(words));
+
+    auto& engine = f.fast;
+    engine.SetNativeTuringMacroMode(true);
+    const auto split_owner = std::make_unique<VideoCommon::GpuSplit>(); // Too big for the stack
+    VideoCommon::GpuSplit& split = *split_owner;
+    Access::Start(split, f.system);
+    SCOPE_EXIT {
+        split.Stop();
+    };
+    const auto front = [&](u32 method, u32 argument) {
+        engine.FrontCallMethod(f.system, split, method, argument, true);
+    };
+    constexpr u32 first = MAXWELL3D_REG_INDEX(shadow_scratch) + 1;
+    // Reads one word, then two, from the address in 0x154/0x155, and sends the three appended
+    // words to three scratch registers. The last load also clears a data RAM word, which keeps
+    // the macro on the front.
+    std::vector<u32> code;
+    for (const auto instruction : {FifoInstruction(0x158, false), FifoInstruction(0x158, false),
+                                   FifoInstruction(first, false), FifoInstruction(first + 1, false),
+                                   Encode(Mme{.end = true,
+                                              .op = {0, 31},
+                                              .imm = {first + 2, 0},
+                                              .out_method = {5, 0},
+                                              .out_emit = {3, 0}}),
+                                   Encode(Mme{})}) {
+        code.insert(code.end(), instruction.begin(), instruction.end());
+    }
+    front(MAXWELL3D_REG_INDEX(load_mme.instruction_ptr), 0);
+    engine.FrontCallMultiMethod(f.system, split, MAXWELL3D_REG_INDEX(load_mme.instruction),
+                                code.data(), static_cast<u32>(code.size()),
+                                static_cast<u32>(code.size()));
+    front(MAXWELL3D_REG_INDEX(load_mme.start_address_ptr), 0);
+    front(MAXWELL3D_REG_INDEX(load_mme.start_address), 0);
+    front(0x154, static_cast<u32>((gpu_address + 0x40) >> 32));
+    front(0x155, static_cast<u32>(gpu_address + 0x40));
+
+    SECTION("one run of parameters") {
+        constexpr std::array<u32, 2> counts{1, 2};
+        engine.FrontCallMultiMethod(f.system, split, 0xe00, counts.data(),
+                                    static_cast<u32>(counts.size()),
+                                    static_cast<u32>(counts.size()));
+    }
+    SECTION("one parameter at a time") {
+        engine.FrontCallMethod(f.system, split, 0xe00, 1, false);
+        engine.FrontCallMethod(f.system, split, 0xe01, 2, true);
+    }
+    split.Drain(VideoCommon::DrainSite::Other);
+    CHECK(engine.regs.reg_array[first] == words[0]);
+    CHECK(engine.regs.reg_array[first + 1] == words[0]);
+    CHECK(engine.regs.reg_array[first + 2] == words[1]);
+}
