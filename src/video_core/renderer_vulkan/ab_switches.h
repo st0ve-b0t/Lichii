@@ -14,6 +14,7 @@
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_front_macros.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/vertex_input_cache.h"
 
@@ -91,6 +92,11 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_ACQUIRE_VALVE_LONG", &VideoCommon::AcquireValveLongSwitch,
         [] { return VideoCommon::g_acquire_stats.valve_put_off.load(std::memory_order_relaxed); }},
+    // The front, which goes on while the switches flip: each macro call decides for itself, and
+    // both ways leave the same state.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_MACRO_DIRECT", &VideoCommon::FrontMacros::DirectSwitch,
+        [] { return VideoCommon::FrontMacros::g_direct_calls.load(std::memory_order_relaxed); }},
 };
 static_assert(ab_switches.size() <= 32);
 
@@ -108,9 +114,9 @@ inline constexpr std::array ab_launch_only{
 /// Compute Fallback.
 inline constexpr const char* default_ab_plan =
     "mesh: UNLENT_MESH_EMULATION, work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
-    "draws: UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
+    "macros: MACRO_DIRECT, valve: ACQUIRE_VALVE_LONG, "
     "all: UNLENT_MESH_EMULATION + ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
-    "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
+    "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + MACRO_DIRECT";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

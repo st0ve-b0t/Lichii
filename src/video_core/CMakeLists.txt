@@ -110,6 +110,7 @@ add_library(video_core STATIC
     macro.h
     macro_memo.h
     macro_turing.h
+    macro_turing_direct.h
     fence_manager.h
     frame_gen_choice.h
     front_qmd.h
@@ -163,6 +164,7 @@ add_library(video_core STATIC
     nx2_refused_shaders.h
     nx2_fast_draw.cpp
     nx2_fast_draw.h
+    nx2_front_macros.h
     nx2_list_indirect.h
     nx2_list_indirect_stats.h
     nx2_owed_words.h

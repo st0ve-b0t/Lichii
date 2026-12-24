@@ -30,6 +30,7 @@
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_cmdpage_diag.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_front_macros.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_list_indirect_stats.h"
 #include "video_core/nx2_list_macro_trace.h"
@@ -42,6 +43,7 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/textures/texture.h"
 #ifdef ARCHITECTURE_x86_64
+#include "video_core/macro_turing_direct.h"
 #include "video_core/macro_turing_jit.h"
 #endif
 
@@ -49,6 +51,8 @@ namespace Tegra::Engines {
 
 /// First register id that is actually a Macro call.
 constexpr u32 MacroRegistersStart = 0xE00;
+
+namespace FrontMacros = VideoCommon::FrontMacros;
 
 Maxwell3D::Maxwell3D(MemoryManager& memory_manager_)
     : draw_manager()
@@ -1997,6 +2001,9 @@ struct Maxwell3D::FrontState {
     u64 back_last{};                 ///< The position after the last macro sent to the back
     std::atomic<u32> back_escapes{}; ///< Back macros that wrote outside their write set
     u32 back_escapes_seen{};
+#ifdef ARCHITECTURE_x86_64
+    std::unique_ptr<TuringMacroDirect> direct; ///< FrontRunDirect's code, made on first use
+#endif
 };
 
 namespace {
@@ -2756,6 +2763,17 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
     auto& engine = GetNativeMacroEngine();
     const auto positions = GetNativeMacroPositions();
     const u32 start = positions[((method - MacroRegistersStart) >> 1) % positions.size()];
+    if (!FrontMacros::DirectSwitch().On() ||
+        !FrontRunDirect(split, fs, engine, method, start, parameters)) {
+        FrontRunGeneral(system, split, fs, engine, method, start, parameters);
+    }
+    FrontEndMacro(system, split, fs);
+}
+
+// A macro on the back, or on the code TuringMacroJit makes of all of them.
+void Maxwell3D::FrontRunGeneral(Core::System& system, VideoCommon::GpuSplit& split, FrontState& fs,
+                                MacroEngine& engine, u32 method, u32 start,
+                                std::span<const u32> parameters) {
     VideoCommon::Nx2Profile::CountMethod(method, false);
     namespace ListTrace = VideoCommon::ListMacroTrace;
     ListTrace::Call* const trace =
@@ -2969,6 +2987,10 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
         ListTrace::EndCall(*trace, on_back, engine.native_interpreter.data_ram_reads,
                            engine.native_interpreter.data_ram_writes);
     }
+}
+
+inline void Maxwell3D::FrontEndMacro(Core::System& system, VideoCommon::GpuSplit& split,
+                                     FrontState& fs) {
     if (!fs.parameters.empty()) [[unlikely]] {
         fs.parameters.clear();
     }
@@ -2984,6 +3006,355 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
     if (fs.verify && (++fs.calls & 4095) == 0) [[unlikely]] {
         FrontVerify(split, fs);
     }
+}
+
+#ifdef ARCHITECTURE_x86_64
+struct Maxwell3D::FrontDirectCall : TuringMacroDirect::Context {
+    Maxwell3D* self;
+    FrontState* fs;
+    VideoCommon::GpuSplit* split;
+    std::span<const u32> parameters;
+    u32 macro_method;
+    std::vector<std::pair<u32, u32>>* calls{}; ///< Notes the writes the code calls out for
+
+    static FrontDirectCall& From(Context* context) {
+        return *static_cast<FrontDirectCall*>(context);
+    }
+
+    static u32 Read(Context* context, u32 address) {
+        auto& call = From(context);
+        return call.self->FrontRegister(*call.split, *call.fs, address);
+    }
+
+    /// For EDEN_NX2_MACRO_DIRECT_VERIFY, whose code calls only this.
+    static bool EmitNoted(Context* context, u32 method, u32 value) {
+        if (auto* const calls = From(context).calls; calls != nullptr) {
+            calls->emplace_back(method, value);
+        }
+        return Emit(context, method, value);
+    }
+
+    /// A register that is only state, unless the back owns it.
+    static bool EmitState(Context* context, u32 method, u32 value) {
+        auto& call = From(context);
+        auto& fs = *call.fs;
+        const auto flags = fs.method_flags[method];
+        if (!flags.fast_state || call.careful != 0) [[unlikely]] {
+            return Emit(context, method, value);
+        }
+        if (fs.pending_instances != 0) [[unlikely]] {
+            call.self->FrontFlushInstances(*call.split, fs);
+        }
+        if (!flags.keeps_instance_coalesce) [[likely]] {
+            fs.instance_coalesce_ready = false;
+        }
+        fs.shadow[method] = value;
+        fs.regs[method] = value;
+        call.split->StateWrite(call.self, method, value, {flags.dirty0, flags.dirty1},
+                               !flags.fast_draw_param, fs.draw_pending);
+        fs.sink_pending = false;
+        return true;
+    }
+
+    static bool EmitCbData(Context* context, u32 method, u32 value) {
+        auto& call = From(context);
+        auto& fs = *call.fs;
+        if (!fs.method_flags[method].fast_cb_data || call.careful != 0) [[unlikely]] {
+            return Emit(context, method, value);
+        }
+        if (fs.pending_instances != 0) [[unlikely]] {
+            call.self->FrontFlushInstances(*call.split, fs);
+        }
+        fs.instance_coalesce_ready = false;
+        fs.shadow[method] = value;
+        fs.regs[method] = value;
+        const u32 offset = fs.regs[MAXWELL3D_REG_INDEX(const_buffer.offset)];
+        fs.regs[MAXWELL3D_REG_INDEX(const_buffer.offset)] = offset + sizeof(u32);
+        const GPUVAddr cb_base =
+            (GPUVAddr{fs.regs[MAXWELL3D_REG_INDEX(const_buffer.address_high)]} << 32) |
+            fs.regs[MAXWELL3D_REG_INDEX(const_buffer.address_low)];
+        call.split->CbDataWrite(call.self, call.self->memory_manager,
+                                method - FrontState::CbDataBase, cb_base + offset, value,
+                                fs.draw_pending);
+        fs.sink_pending = false;
+        return true;
+    }
+
+    static bool EmitCbBind(Context* context, u32 method, u32 value) {
+        auto& call = From(context);
+        if (!call.fs->method_flags[method].fast_cb_bind || call.careful != 0) [[unlikely]] {
+            return Emit(context, method, value);
+        }
+        call.self->FrontCbBind(*call.split, *call.fs, method, value);
+        return true;
+    }
+
+    /// Any register, as FrontRunMacro's other ways to run a macro write it.
+    static bool Emit(Context* context, u32 method, u32 value) {
+        if (method >= MacroRegistersStart) [[unlikely]] {
+            return false;
+        }
+        auto& call = From(context);
+        auto& fs = *call.fs;
+        if (call.careful == 0) {
+            const auto flags = fs.method_flags[method];
+            if (flags.fast_state) {
+                return EmitState(context, method, value);
+            }
+            if (flags.fast_cb_data) {
+                return EmitCbData(context, method, value);
+            }
+            if (flags.fast_cb_bind) {
+                return EmitCbBind(context, method, value);
+            }
+        }
+        call.self->FrontWrite(*call.split, fs, method, value, true, true);
+        switch (method) {
+        case FrontState::DmaReadFifoed:
+            if (fs.parameters.data() != call.parameters.data()) {
+                fs.parameters.assign(call.parameters.begin(), call.parameters.end());
+            }
+            [[fallthrough]];
+        case FrontState::DmaRead:
+            call.self->FrontDmaRead(*call.split, fs, call.macro_method, method, value);
+            break;
+        case FrontState::DmaWrite:
+            call.self->FrontDmaWrite(*call.split, fs, value);
+            break;
+        case FrontState::DmaReduction:
+            call.self->FrontDmaReduction(*call.split, fs, value);
+            break;
+        case FrontState::DmaSync:
+            call.self->FrontDmaSync(*call.split, fs, value);
+            break;
+        case MAXWELL3D_REG_INDEX(shadow_ram_control):
+            call.careful = 1;
+            break;
+        default:
+            break;
+        }
+        return true;
+    }
+};
+#endif
+
+#ifdef ARCHITECTURE_x86_64
+namespace {
+
+/// Says once per macro what it is: its code is known only while the game runs.
+void LogDirectMacro(std::span<const u32> code, u32 method, u32 start, size_t parameters,
+                    const TuringMacroDirect::Program& program,
+                    const TuringMacroDirect::Report& report) {
+    const auto effects = TuringMacroInterpreter::AnalyzeEffects(code, start);
+    std::string words;
+    for (const u32 pc : effects.instructions) {
+        if (words.size() > 1600) {
+            words += " ...";
+            break;
+        }
+        words += fmt::format(" {:x}:{:08x}{:08x}{:08x}", pc - start, code[pc * 3 + 2],
+                             code[pc * 3 + 1], code[pc * 3]);
+    }
+    LOG_INFO(HW_GPU, "Macro direct: {:#x} at {:#x}, {} parameters, {}; writes {:#x}{}; code{}",
+             method, start, parameters,
+             program.entry != nullptr
+                 ? fmt::format("compiled ({} instructions on its paths, {} bytes, needs {})",
+                               report.nodes, report.bytes, program.parameters)
+                 : fmt::format("not compiled: {}", report.reason),
+             fmt::join(effects.methods, ","), effects.methods_known ? "" : " and more", words);
+}
+
+} // Anonymous namespace
+
+/// EDEN_NX2_MACRO_DIRECT_VERIFY: the interpreter's run of a call on copies, before the call.
+struct Maxwell3D::DirectCheck {
+    std::vector<std::pair<u32, u32>> calls;    ///< Writes the compiled code called out for
+    std::vector<std::pair<u32, u32>> expected; ///< The ones it had to
+    std::vector<std::pair<u32, u32>> held;     ///< Every register written and its last value
+    std::array<u32, 0xc00> dram;
+    bool comparable{true};
+
+    /// Runs a call and checks it. Returns whether it failed.
+    static bool Run(FrontDirectCall& call, std::span<const u32> code, u32 start,
+                    const TuringMacroDirect::Program& program) {
+        const auto check = std::make_unique<DirectCheck>(call, code, start);
+        call.calls = &check->calls;
+        const bool failed = program.entry(&call) != 0;
+        check->Compare(call, start, failed);
+        return failed;
+    }
+
+    DirectCheck(FrontDirectCall& call, std::span<const u32> code, u32 start) {
+        auto& fs = *call.fs;
+        dram = call.self->native_data_ram;
+        const auto find = [this](u32 method) {
+            return std::ranges::find(held, method, &std::pair<u32, u32>::first);
+        };
+        const auto read = [&](u32 method) {
+            const auto it = find(method);
+            return it != held.end()              ? it->second
+                   : method >= Regs::NUM_REGS ? 0
+                                              : call.self->FrontRegister(*call.split, fs, method);
+        };
+        const auto set = [&](u32 method, u32 value) {
+            if (const auto it = find(method); it != held.end()) {
+                it->second = value;
+            } else {
+                held.emplace_back(method, value);
+            }
+        };
+        const auto emit = [&](u32 method, u32 value) {
+            if (method >= Regs::NUM_REGS) {
+                return false;
+            }
+            const auto it = find(method);
+            const u32 now = it != held.end() ? it->second : fs.regs[method];
+            const u32 shadow = it != held.end() ? it->second : fs.shadow[method];
+            if (fs.fast_skip_mask[method] == 0 || now != value || shadow != value) {
+                expected.emplace_back(method, value);
+            }
+            if (method == MAXWELL3D_REG_INDEX(shadow_ram_control)) {
+                comparable = false; // Writes after it go by another mode
+            }
+            set(method, value);
+            if (method >= FrontState::CbDataBase && method < FrontState::CbDataBase + 16) {
+                constexpr u32 offset = MAXWELL3D_REG_INDEX(const_buffer.offset);
+                set(offset, read(offset) + 4);
+            } else if (method == MAXWELL3D_REG_INDEX(falcon[4])) {
+                set(MAXWELL3D_REG_INDEX(shadow_scratch), 1);
+            }
+            return true;
+        };
+        static TuringMacroInterpreter interpreter;
+        interpreter.active_dram = &dram;
+        std::vector<u32> parameters{call.parameters.begin(), call.parameters.end()};
+        // Reading a register the macro never set fails here, and is 0 to compiled code.
+        comparable = interpreter.Execute(code, start, parameters, read, emit).success && comparable;
+    }
+
+    void Compare(const FrontDirectCall& call, u32 start, bool failed) const {
+        static u64 checked{}, unknown{}, wrong{};
+        if (!comparable) {
+            ++unknown;
+        } else {
+            const auto& fs = *call.fs;
+            const bool same_registers = std::ranges::all_of(held, [&fs](const auto& write) {
+                return fs.regs[write.first] == write.second;
+            });
+            if (failed || !same_registers || calls != expected ||
+                dram != call.self->native_data_ram) {
+                if (++wrong <= 16) {
+                    LOG_ERROR(HW_GPU,
+                              "Macro direct check: {:#x} at {:#x} with {:#x} sent {}, not {} "
+                              "(failed {}, registers right {}, data RAM right {})",
+                              call.macro_method, start, fmt::join(call.parameters, ","), calls,
+                              expected, failed, same_registers,
+                              dram == call.self->native_data_ram);
+                }
+            }
+        }
+        if ((++checked & ((u64{1} << 22) - 1)) == 0) {
+            LOG_INFO(HW_GPU, "Macro direct check: {} calls, {} wrong, {} not comparable", checked,
+                     wrong, unknown);
+        }
+    }
+};
+#endif
+
+void Maxwell3D::FrontMakeDirect(FrontState& fs) {
+#ifdef ARCHITECTURE_x86_64
+    const auto offset = [&fs](const auto& array) {
+        return static_cast<s32>(reinterpret_cast<const u8*>(array.data()) -
+                                reinterpret_cast<const u8*>(fs.regs.data()));
+    };
+    fs.direct = std::make_unique<TuringMacroDirect>(TuringMacroDirect::Layout{
+        .shadow = offset(fs.shadow),
+        .skip_mask = offset(fs.fast_skip_mask),
+        .read_mask = offset(fs.fast_read_mask),
+        .num_regs = Regs::NUM_REGS,
+        .control_method = MAXWELL3D_REG_INDEX(shadow_ram_control),
+        .skippable = [&fs](u32 m) {
+            return !fs.method_flags[m].executable && !FrontState::IsDmaTrigger(m);
+        },
+        .emitter = [&fs](u32 m) -> TuringMacroDirect::EmitFn {
+            if (FrontMacros::DirectVerify()) {
+                return &FrontDirectCall::EmitNoted;
+            }
+            if (m >= Regs::NUM_REGS) {
+                return &FrontDirectCall::Emit;
+            }
+            if (m >= FrontState::CbDataBase && m < FrontState::CbDataBase + 16) {
+                return &FrontDirectCall::EmitCbData;
+            }
+            if (FrontState::IsBindGroupConfig(m)) {
+                return &FrontDirectCall::EmitCbBind;
+            }
+            const auto flags = fs.method_flags[m];
+            return flags.executable || flags.loop_method || FrontState::IsDmaTrigger(m)
+                       ? &FrontDirectCall::Emit
+                       : &FrontDirectCall::EmitState;
+        },
+    });
+#endif
+}
+
+// EDEN_NX2_MACRO_DIRECT: runs a macro compiled into one function (TuringMacroDirect), with the
+// effects FrontRunMacro's other way has. Returns false, having done nothing, where that way has
+// more to do than run the code: tracing, counting and checking switches, shadow RAM modes other
+// than the tracking ones, a macro for the back, list words to read back first.
+bool Maxwell3D::FrontRunDirect(VideoCommon::GpuSplit& split, FrontState& fs,
+                               const MacroEngine& engine, u32 method, u32 start,
+                               std::span<const u32> parameters) {
+#ifdef ARCHITECTURE_x86_64
+    if (!fs.state_blocks || !fs.skip_same || fs.verify ||
+        (fs.control != Regs::ShadowRamControl::Track &&
+         fs.control != Regs::ShadowRamControl::TrackWithFilter) ||
+        VideoCommon::Nx2Profile::Enabled() || VideoCommon::MmeCapture::active ||
+        VideoCommon::ListMacroTrace::g_enabled ||
+        fs.back_escapes.load(std::memory_order_relaxed) != fs.back_escapes_seen) [[unlikely]] {
+        return false;
+    }
+    if (!fs.direct) [[unlikely]] {
+        FrontMakeDirect(fs);
+    }
+    const auto& program =
+        fs.direct->Get(engine.native_code, engine.native_code_generation, start,
+                       [&](const auto& made, const auto& report) {
+                           LogDirectMacro(engine.native_code, method, start, parameters.size(),
+                                          made, report);
+                       });
+    if (program.entry == nullptr || parameters.size() < program.parameters ||
+        (program.reads_dram && Nx2ListIndirect::HasFrontHolds())) [[unlikely]] {
+        FrontMacros::Count(FrontMacros::g_other_calls);
+        return false;
+    }
+    if ((FrontMacros::Count(FrontMacros::g_direct_calls) & ((u64{1} << 26) - 1)) == 0)
+        [[unlikely]] {
+        LOG_INFO(HW_GPU, "Macro direct: {} calls, {} more ran the other way",
+                 FrontMacros::g_direct_calls.load(), FrontMacros::g_other_calls.load());
+    }
+    FrontDirectCall call;
+    call.params = parameters.data();
+    call.regs = fs.regs.data();
+    call.dram = native_data_ram.data();
+    call.read = &FrontDirectCall::Read;
+    call.self = this;
+    call.fs = &fs;
+    call.split = &split;
+    call.parameters = parameters;
+    call.macro_method = method;
+    const bool failed = FrontMacros::DirectVerify()
+                            ? DirectCheck::Run(call, engine.native_code, start, program)
+                            : program.entry(&call) != 0;
+    if (failed) [[unlikely]] {
+        GetNativeMacroEngine().native_execution_failed = true;
+        LOG_ERROR(HW_GPU, "Native MME (direct) failed: start={:#x}, {} parameters", start,
+                  parameters.size());
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 // A macro whose code reads memory into its FIFO (MME_DMA_READ_FIFOED) and writes only registers
