@@ -964,7 +964,7 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(nullptr, nullptr);
     if (ab_cycle) {
-        ab_cycle->Report("RESULTS at the end", true);
+        ab_cycle->Close();
         ab_cycle.reset(); // puts the switches back
         Common::HoldGpuPins(Common::PinHold::None);
     }
