@@ -363,9 +363,9 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     const u32 pins = Bit("EDEN_NX2_KEEP_GPU_PINS");
     const u32 back_only = Bit("EDEN_NX2_PIN_BACK_ONLY");
     CHECK(every.notes.empty());
-    CHECK(every.configurations.size() == 10);
-    CHECK(every.configurations[7].on == pins);
-    CHECK(every.configurations[8].on == (pins | back_only));
+    CHECK(every.configurations.size() == 8);
+    CHECK(every.configurations[5].on == pins);
+    CHECK(every.configurations[6].on == (pins | back_only));
     CHECK(every.configurations.back().on ==
           ((1U << Vulkan::ab_switches.size()) - 1 - back_only));
 }
@@ -503,14 +503,14 @@ TEST_CASE("AbCycle: a run finds what saves time and what doesn't", "[video_core]
     CHECK(game.Before("FINISHED", "no verdict yet"));
     game.cycle.Report("RESULTS at the end", true);
     CHECK(game.Lines("RESULTS so far") >= 5);
-    CHECK(game.Row("uploads").find("FASTER") != std::string::npos);
-    CHECK(game.Row("input").find("SLOWER") != std::string::npos);
+    CHECK(game.Row("work").find("FASTER") != std::string::npos);
+    CHECK(game.Row("draws").find("SLOWER") != std::string::npos);
     // A "probably" comes up by chance now and then, a plain verdict hardly ever.
-    CHECK(game.Row("images").find("FASTER") == std::string::npos);
-    CHECK(game.Row("images").find("SLOWER") == std::string::npos);
+    CHECK(game.Row("mesh").find("FASTER") == std::string::npos);
+    CHECK(game.Row("mesh").find("SLOWER") == std::string::npos);
     CHECK(game.Row("off").find("compared with") != std::string::npos);
     // Every setting got its turn, for about as long.
-    CHECK(game.frames_by_setting.size() == 10);
+    CHECK(game.frames_by_setting.size() == 8);
 }
 
 TEST_CASE("AbCycle: it waits for the spot and starts over in another", "[video_core]") {

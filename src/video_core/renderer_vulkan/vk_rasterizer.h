@@ -629,7 +629,7 @@ private:
     boost::container::small_vector<StagingBufferRef, 4> mesh_draw_buffers;
     bool mesh_arena_used{};
     bool mesh_chunking_logged{};
-    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed);
+    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups);
     void ReleaseMeshEmulationBuffers();
 
     /// Fast draw (nx2_fast_draw.h): what the last recorded draw left bound.

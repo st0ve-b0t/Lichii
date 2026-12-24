@@ -81,6 +81,9 @@ inline thread_local bool t_finished_reads_only{};
 inline thread_local bool t_plays_read_downloads{};
 /// The reads this thread waited for (EDEN_NX2_GUEST_THREAD_STATS tells read-backs apart by it).
 inline thread_local u64 t_reads{};
+/// Set by BufferCache::PassExactRead for the read this thread is about to wait for: guest memory
+/// holds the bytes it asked for already.
+inline thread_local bool t_bytes_landed{};
 
 [[nodiscard]] inline u64 Now() {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -133,6 +136,10 @@ struct Counters {
     /// they set, and for those sent before the macro code changes
     std::atomic<u64> back_waits{};
     std::atomic<u64> back_wait_ns{};
+    /// Reads that waited though guest memory held the bytes they asked for (ReadBackWaits), and
+    /// the time they waited; BufferCache::ReportReadBackWaits takes them
+    std::atomic<u64> landed_reads{};
+    std::atomic<u64> landed_read_ns{};
     std::atomic<u64> window_start{};
 };
 
@@ -146,6 +153,11 @@ inline void CountRead(Read kind, u64 ns) {
     ++t_reads;
     Add(g_counters.reads[static_cast<size_t>(kind)], 1);
     Add(g_counters.read_ns[static_cast<size_t>(kind)], ns);
+    if (t_bytes_landed) {
+        t_bytes_landed = false;
+        Add(g_counters.landed_reads, 1);
+        Add(g_counters.landed_read_ns, ns);
+    }
 }
 
 /// BufferCache::FinishReadDownloads waited ns for the host GPU.

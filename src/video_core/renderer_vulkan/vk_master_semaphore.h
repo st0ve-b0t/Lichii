@@ -61,8 +61,9 @@ public:
         bool already_accepted{};
     };
     [[nodiscard]] WaitSample BeginWaitSample(u64 tick) const;
-    void EndWaitSample(WaitSample sample, u64 tick, WaitSource source,
-                       bool timed_out = false) const;
+    /// Returns the ns until the driver accepted the submission and from then on, if known.
+    std::optional<std::pair<u64, u64>> EndWaitSample(WaitSample sample, u64 tick, WaitSource source,
+                                                     bool timed_out = false) const;
     static void ReportWaitSamples(double seconds);
 
     /// Submits the device graphics queue, updating the tick as necessary

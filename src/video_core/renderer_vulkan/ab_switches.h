@@ -9,6 +9,7 @@
 #include "common/common_types.h"
 #include "common/thread.h"
 #include "video_core/buffer_cache/back_draw_costs.h"
+#include "video_core/buffer_cache/read_back_waits.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_fast_draw.h"
@@ -38,8 +39,9 @@ inline void HoldPins() {
 
 /// The switches EDEN_NX2_AB_CYCLE can flip in a running game. To add one, make it a LiveSwitch and
 /// add its line here. It may only be read by GPUBack and GPURender (FlipSwitches runs with both
-/// between packets), and if it keeps anything from draw to draw that is only right, or only kept
-/// up, while it is on, FlipSwitches must drop that.
+/// between packets), or by other threads too if each read of it stands alone, and if it keeps
+/// anything from draw to draw that is only right, or only kept up, while it is on, FlipSwitches
+/// must drop that.
 inline constexpr std::array ab_switches{
     // Back. Whether a report notes a sync. Noting one is always allowed, and without it the keeps
     // stay right by the switch's own argument, so nothing depends on when it flips.
@@ -66,6 +68,19 @@ inline constexpr std::array ab_switches{
     // leaves early had nothing to record, and its flags stay raised for the walk.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_DYNAMIC_SKIP", &UnlentDynamicSkipSwitch,
                                  [] { return g_unlent_draw_costs.dynamic_unchanged; }},
+    // Back. Decides per draw how it is sent. Both ways leave the same state behind, on the back
+    // too. Does nothing unless Mesh shaders is Compute Fallback, which a launch sets.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_MESH_EMULATION", &UnlentMeshEmulationSwitch,
+                                 [] { return g_unlent_draw_costs.mesh_emulations; }},
+    // Guest threads and the back, under the buffer cache's mutex. Guest threads go on while the
+    // switches flip: every read decides for itself, and either way is right at any time
+    // (ReadBackWaits).
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_READBACK_EXACT", &VideoCommon::ReadBackWaits::ExactSwitch,
+        [] { return VideoCommon::ReadBackWaits::g_exact_reads.load(std::memory_order_relaxed); }},
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_READBACK_SUBMIT", &VideoCommon::ReadBackWaits::SubmitSwitch,
+        [] { return VideoCommon::ReadBackWaits::g_early_submits.load(std::memory_order_relaxed); }},
     // Where threads run, not what draws do: HoldPins hands it to the thread that keeps the pins.
     VideoCommon::AbCycle::Switch{KeepGpuPinsName, &KeepGpuPinsSwitch},
     // The front and the guest cores share the other cores instead of being pinned as well.
@@ -81,14 +96,16 @@ inline constexpr std::array ab_launch_only{
                                      "it decides how images are created, and they stay that way"},
 };
 
-/// EDEN_NX2_AB_CYCLE=1
+/// EDEN_NX2_AB_CYCLE=1. Grouped by what they save, so that each gets enough slices in one run.
+/// "mesh" does nothing unless Mesh shaders is Compute Fallback.
 inline constexpr const char* default_ab_plan =
-    "reports: ZPASS_KEEPS, reports+uniforms: ZPASS_KEEPS + BACK_UNIFORM_KEEP, "
-    "uploads: UPLOAD_RUNS, images: UNLENT_IMAGES_ACROSS_FRAMES, input: UNLENT_INPUT_DEDUP, "
-    "dynamic: UNLENT_DYNAMIC_SKIP, pins: KEEP_GPU_PINS, "
-    "pins-back: KEEP_GPU_PINS + PIN_BACK_ONLY, "
+    "work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
+    "draws: UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
+    "mesh: UNLENT_MESH_EMULATION, readback: READBACK_EXACT + READBACK_SUBMIT, "
+    "pins: KEEP_GPU_PINS, pins-back: KEEP_GPU_PINS + PIN_BACK_ONLY, "
     "all: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + UNLENT_IMAGES_ACROSS_FRAMES + "
-    "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + KEEP_GPU_PINS";
+    "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + UNLENT_MESH_EMULATION + READBACK_EXACT + "
+    "READBACK_SUBMIT + KEEP_GPU_PINS";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

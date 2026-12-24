@@ -528,7 +528,7 @@ public:
     void NoteUnlentClearView() {
         clears.view_differences.fetch_add(1, std::memory_order_relaxed);
     }
-    /// GPURender: an unlent draw on an emulated mesh pipeline, skipped (must be 0).
+    /// GPURender: an unlent draw on an emulated mesh pipeline (EDEN_NX2_UNLENT_MESH_EMULATION).
     void NoteUnlentEmulatedMesh() {
         unlent_emulated_mesh.fetch_add(1, std::memory_order_relaxed);
     }
