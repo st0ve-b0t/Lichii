@@ -88,3 +88,27 @@ TEST_CASE("GPU pass table keeps load ops apart and adds frames up", "[video_core
     CHECK(table.Frames() == 0);
     CHECK(table.Sorted().empty());
 }
+
+TEST_CASE("GPU pass table names what ended a pass and what ran between", "[video_core][gpu_pass_table]") {
+    constexpr Site copy = SiteOf("src/video_core/vk_texture_cache.cpp", 3393);
+    constexpr Site mesh = SiteOf("C:\\src\\vk_graphics_pipeline.cpp", 3883);
+    STATIC_REQUIRE(copy == Site{"vk_texture_cache.cpp", 3393});
+    STATIC_REQUIRE(mesh.file == "vk_graphics_pipeline.cpp");
+    Table table;
+    const std::array stamps{
+        Stamp{.key = Pass(2560), .ticks = 10, .ended_by = copy},
+        Stamp{.key = {.site = copy}, .ticks = 14},
+        Stamp{.key = Pass(2560), .ticks = 20, .ended_by = mesh},
+        Stamp{.key = {.site = mesh}, .ticks = 21},
+        Stamp{.key = Pass(2560), .ticks = 30, .ended_by = mesh},
+    };
+    const std::array submissions{Submission{0, 30}};
+    table.AddFrame(stamps, submissions, 1.0);
+    const auto ends = Find(table, Pass(2560)).EndedBy();
+    REQUIRE(ends.size() == 2);
+    CHECK(ends[0] == std::pair{mesh, u64{2}});
+    CHECK(ends[1] == std::pair{copy, u64{1}});
+    CHECK(Find(table, Key{.site = copy}).ms == Catch::Approx(4.0));
+    CHECK(Find(table, Key{.site = mesh}).ms == Catch::Approx(1.0));
+    CHECK(Find(table, Key{.site = mesh}).ended_by.empty());
+}

@@ -7663,14 +7663,16 @@ void RasterizerVulkan::ReportUnlentDrawCosts() {
                  "earlier frame), resolved for {:.0f} new handles, {:.0f} earlier frame, {:.0f} "
                  "tables or views changed, {:.0f} headers changed, {:.0f} uploads, {:.0f} "
                  "uncacheable | vertex input: {:.0f} recorded, {:.0f} repeats {} | dynamic state: "
-                 "{:.0f} unchanged {}",
+                 "{:.0f} unchanged {} | emulated mesh draws: {:.0f} left the pass open, {:.0f} ran "
+                 "in place",
                  rate(costs.draws), rate(costs.image_hits), rate(costs.image_hits_across_frames),
                  missed(ImageMiss::Handles), missed(ImageMiss::Frame), missed(ImageMiss::Tables),
                  missed(ImageMiss::Headers), missed(ImageMiss::Upload),
                  missed(ImageMiss::Uncacheable), rate(costs.inputs_recorded),
                  rate(costs.inputs_repeated),
                  UnlentInputDedup() ? "left out" : "recorded again", rate(costs.dynamic_unchanged),
-                 UnlentDynamicSkip() ? "left early" : "walked");
+                 UnlentDynamicSkip() ? "left early" : "walked", rate(costs.mesh_hoisted),
+                 rate(costs.mesh_in_place));
     }
     costs = {.window_start = now};
 }
