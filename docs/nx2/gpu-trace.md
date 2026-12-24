@@ -81,7 +81,7 @@ python3 tools/nx2/trace_replay.py same --cli <eden-cli or AppImage> <trace> --ou
 
 Run `same` first. It replays the trace drained (`ordered`) without switches twice and with each set,
 then once more with the CPU running ahead (`guest`, or `strict` if that changes pictures; `pace.txt`
-in its folder says which `bench` can use), and compares every frame. It also checks the recording
+in its folder says which `bench` can use for which trace, once the check passed), and compares every frame. It also checks the recording
 itself: a trace in guest order made by the file trigger holds one picture the game showed, and one of
 the replayed frames must look like it. The switches that `EDEN_NX2_AB_CYCLE` knows count what they did
 (`switches` in `frames.json`), and one that did nothing is reported as not tested. Pictures are deleted
