@@ -45,6 +45,10 @@ inline constexpr std::array ab_switches{
     // leaves early had nothing to record, and its flags stay raised for the walk.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_DYNAMIC_SKIP", &UnlentDynamicSkipSwitch,
                                  [] { return g_unlent_draw_costs.dynamic_unchanged; }},
+    // Back. Decides per draw how it is sent. Both ways leave the same state behind, on the back
+    // too. Does nothing unless Mesh shaders is Compute Fallback, which a launch sets.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_MESH_EMULATION", &UnlentMeshEmulationSwitch,
+                                 [] { return g_unlent_draw_costs.mesh_emulations; }},
 };
 static_assert(ab_switches.size() <= 32);
 
