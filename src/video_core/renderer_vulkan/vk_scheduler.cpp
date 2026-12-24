@@ -666,6 +666,10 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     }
     const VkFramebuffer framebuffer_handle = framebuffer->Handle();
     const VkExtent2D render_area = framebuffer->RenderArea();
+    if (keep_hoist_slots &&
+        (!hoist_awaits_pass || record_serial != hoist_record_serial || uploads_pending)) {
+        OpenHoistSlot();
+    }
     ++render_pass_serial;
     if (hoist_awaits_pass) {
         hoist_awaits_pass = false;

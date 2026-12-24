@@ -569,11 +569,9 @@ private:
 
     /// Whether this pipeline's emulated mesh dispatches may run before the render pass they feed
     /// (Scheduler::OpenHoistSlot). On MoltenVK, whose GPUs are tile based and pay for every
-    /// reopened pass (Apple M6: 35.2 to 36.0 fps in Ocarina of Time); a desktop GPU reopens a pass
-    /// for free and gains nothing (RADV), so the dispatches stay in place there.
-    [[nodiscard]] bool HoistsMeshDispatches() const noexcept {
-        return mesh_emulation.has_value() && device.IsMoltenVK();
-    }
+    /// reopened pass (Apple M6: 35.2 to 36.0 fps in Ocarina of Time). A Steam Deck gained nothing
+    /// (RADV), so elsewhere the dispatches stay in place without EDEN_NX2_MESH_HOIST.
+    [[nodiscard]] bool HoistsMeshDispatches() const noexcept;
 
     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
 

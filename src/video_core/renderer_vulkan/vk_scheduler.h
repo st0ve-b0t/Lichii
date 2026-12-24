@@ -210,6 +210,11 @@ public:
     /// at the slot, before that pass, so they need not end it.
     void OpenHoistSlot();
 
+    /// Whether every render pass begins with a slot, not only one that OpenHoistSlot precedes.
+    void KeepHoistSlots(bool keep) noexcept {
+        keep_hoist_slots = keep;
+    }
+
     /// Drops the slot: what is recorded next may write what a hoisted command would read.
     void CloseHoistSlot() {
         JoinRecorders();
@@ -610,6 +615,7 @@ private:
     std::shared_ptr<std::vector<HoistedCommand>> hoist_slot;
     u64 hoist_pass_serial{};   ///< render_pass_serial of the pass the slot precedes
     u64 hoist_record_serial{}; ///< record_serial right after the slot was recorded
+    bool keep_hoist_slots{};   ///< KeepHoistSlots
     bool hoist_awaits_pass{};  ///< The pass after the slot has not begun yet
     u64 record_serial{};    ///< Commands recorded
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
