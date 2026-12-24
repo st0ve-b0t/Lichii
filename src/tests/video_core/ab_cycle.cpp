@@ -357,11 +357,17 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(based.configurations[0].on == zpass);
     CHECK(based.configurations[1].on == (zpass | uploads));
 
-    // The default list is complete: every switch, and all of them together.
+    // The default list is complete: every switch, and all of them together but the one that makes
+    // another of the pins.
     const Plan every = Parse(Vulkan::default_ab_plan);
+    const u32 pins = Bit("EDEN_NX2_KEEP_GPU_PINS");
+    const u32 back_only = Bit("EDEN_NX2_PIN_BACK_ONLY");
     CHECK(every.notes.empty());
-    CHECK(every.configurations.size() == 8);
-    CHECK(every.configurations.back().on == (1U << Vulkan::ab_switches.size()) - 1);
+    CHECK(every.configurations.size() == 10);
+    CHECK(every.configurations[7].on == pins);
+    CHECK(every.configurations[8].on == (pins | back_only));
+    CHECK(every.configurations.back().on ==
+          ((1U << Vulkan::ab_switches.size()) - 1 - back_only));
 }
 
 TEST_CASE("AbCycle: every third slice is the baseline and rounds are complete", "[video_core]") {
@@ -499,10 +505,12 @@ TEST_CASE("AbCycle: a run finds what saves time and what doesn't", "[video_core]
     CHECK(game.Lines("RESULTS so far") >= 5);
     CHECK(game.Row("uploads").find("FASTER") != std::string::npos);
     CHECK(game.Row("input").find("SLOWER") != std::string::npos);
-    CHECK(game.Row("images").find("no clear difference") != std::string::npos);
+    // A "probably" comes up by chance now and then, a plain verdict hardly ever.
+    CHECK(game.Row("images").find("FASTER") == std::string::npos);
+    CHECK(game.Row("images").find("SLOWER") == std::string::npos);
     CHECK(game.Row("off").find("compared with") != std::string::npos);
     // Every setting got its turn, for about as long.
-    CHECK(game.frames_by_setting.size() == 8);
+    CHECK(game.frames_by_setting.size() == 10);
 }
 
 TEST_CASE("AbCycle: it waits for the spot and starts over in another", "[video_core]") {
@@ -573,6 +581,57 @@ TEST_CASE("AbCycle: pairs that share a baseline slice are not independent", "[vi
     CHECK(results[1].frame->mean == Approx(expected.mean));
     CHECK(results[1].frame->half95 == Approx(expected.half95));
     CHECK(expected.half95 > MeanDifference(differences).half95);
+}
+
+namespace {
+
+/// What a keeper sees that puts the masks in place half a second after a flip.
+struct FakePins {
+    static inline Placement seen{};
+    static inline bool pinned{};
+    static inline double flipped{};
+
+    static void Check(double now, bool asked) {
+        if (asked != pinned && now - flipped > 0.5) {
+            pinned = asked;
+        }
+        ++seen.checks;
+        seen.off += pinned ? 0 : 1;
+        ++seen.running;
+        seen.shared += pinned ? 0 : seen.checks % 4 == 0;
+    }
+};
+
+} // Anonymous namespace
+
+TEST_CASE("AbCycle: where the back ran is counted by setting, without the warm-up",
+          "[video_core]") {
+    std::vector<std::string> log;
+    Cycle cycle{Parse("pins:KEEP_GPU_PINS"), Vulkan::ab_switches, {.delay = 0.0, .minutes = 2.0},
+                [&](const std::string& line) { log.push_back(line); }, [] { return FakePins::seen; }};
+    CHECK(cycle.Uses("EDEN_NX2_KEEP_GPU_PINS"));
+    CHECK_FALSE(cycle.Uses("EDEN_NX2_UPLOAD_RUNS"));
+    bool asked = false;
+    Sample sample{};
+    for (int frame = 0; frame < 6000; ++frame) {
+        const double now = 1.0 + frame * 0.025;
+        sample.present_ns = static_cast<u64>(now * 1e9);
+        sample.ticks = sample.present_ns;
+        sample.draws += 2220;
+        if (frame % 4 == 0) {
+            FakePins::Check(now, asked);
+        }
+        if (const auto on = cycle.Frame(sample)) {
+            asked = *on != 0;
+            FakePins::flipped = now;
+            cycle.Flipped();
+        }
+    }
+    const auto line = std::ranges::find_if(
+        log, [](const std::string& text) { return text.starts_with("GPUBack not held"); });
+    REQUIRE(line != log.end());
+    CHECK(line->find("off 100% / 2") != std::string::npos);
+    CHECK(line->find("pins 0% / 0%") != std::string::npos);
 }
 
 TEST_CASE("AbCycle: the end of a cycle puts the switches back", "[video_core]") {

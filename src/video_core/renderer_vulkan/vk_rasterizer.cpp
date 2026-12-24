@@ -37,6 +37,7 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/thread.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/inline_write_pieces.h"
@@ -779,6 +780,11 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                          ab_switches, VideoCommon::AbCycle::ReadOptions(),
                          [](const std::string& line) {
                              LOG_INFO(Render_Vulkan, "AB cycle | {}", line);
+                         },
+                         []() -> VideoCommon::AbCycle::Placement {
+                             const Common::PinChecks seen = Common::ReadPinChecks();
+                             return {seen.checks, seen.back_off, seen.back_running,
+                                     seen.sibling_busy};
                          });
     }
     oot_performance_scale =
@@ -956,6 +962,7 @@ RasterizerVulkan::~RasterizerVulkan() {
     if (ab_cycle) {
         ab_cycle->Report("RESULTS at the end", true);
         ab_cycle.reset(); // puts the switches back
+        Common::HoldGpuPins(Common::PinHold::None);
     }
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
@@ -6852,6 +6859,9 @@ void RasterizerVulkan::TickAbCycle(u64 present_ns) {
         FlipSwitches(ab_switches, on,
                      {.uniforms = buffer_cache.DeferredKeep(), .vertex_input = recorded_input});
         buffer_cache.SwitchesFlipped();
+        if (ab_cycle->Uses(KeepGpuPinsName)) {
+            HoldPins();
+        }
         ab_cycle->Flipped();
     });
 }

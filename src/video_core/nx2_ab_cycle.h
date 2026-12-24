@@ -26,7 +26,7 @@
 //                                   "+" joins switches, "x:" names a configuration
 //   EDEN_NX2_AB_CYCLE_DELAY         seconds before it looks for a steady scene (20)
 //   EDEN_NX2_AB_CYCLE_SLICE         seconds a slice (5, the first one of them not measured)
-//   EDEN_NX2_AB_CYCLE_MINUTES       when it says that the test is done (8); it goes on after that
+//   EDEN_NX2_AB_CYCLE_MINUTES       when it says that the test is done (9); it goes on after that
 //   EDEN_NX2_AB_CYCLE_MIN_DRAWS     draws a frame below which it doesn't start (1000: menus)
 // A switch set in the environment as well is on in every slice, the baseline's included.
 namespace VideoCommon::AbCycle {
@@ -151,11 +151,19 @@ struct Result {
                                              std::span<const Result> results,
                                              std::span<const Slice> slices, bool final);
 
+/// Where the back ran, counted since the start (Common::PinChecks).
+struct Placement {
+    u64 checks{};
+    u64 off{};     ///< it was allowed off its own core
+    u64 running{}; ///< checks that found it running
+    u64 shared{};  ///< of those, with another busy thread on the same core
+};
+
 struct Options {
     double delay{20.0};
     double slice{5.0};
     double warmup{1.0};
-    double minutes{8.0};
+    double minutes{9.0};
     double min_draws{1000.0};
 };
 [[nodiscard]] Options ReadOptions();
@@ -171,7 +179,7 @@ struct Sample {
 class Cycle {
 public:
     Cycle(Plan plan, std::span<const Switch> switches, const Options& options,
-          std::function<void(const std::string&)> log);
+          std::function<void(const std::string&)> log, Placement (*placement)() = nullptr);
     /// Puts the switches back as they were at launch, for the next game in this process. The GPU
     /// threads have stopped by then.
     ~Cycle();
@@ -182,6 +190,8 @@ public:
     /// them where nothing runs that reads them, and calls Flipped there.
     [[nodiscard]] std::optional<u32> Frame(const Sample& sample);
     void Flipped();
+    /// Whether any setting turns `name` on.
+    [[nodiscard]] bool Uses(std::string_view name) const;
 
     /// Logs what there is so far, with verdicts when it is the `final` look at it.
     void Report(std::string_view title, bool final);
@@ -196,6 +206,7 @@ private:
     [[nodiscard]] u32 Begin(size_t configuration, const Sample& sample);
     [[nodiscard]] std::vector<u64> ReadWork() const;
     void ReportWork();
+    void ReportPlacement();
 
     Plan plan;
     std::span<const Switch> switches;
@@ -230,6 +241,10 @@ private:
         u64 frames{};
     };
     std::vector<Work> work; ///< by configuration
+
+    Placement (*placement)();
+    Placement placement_start{};       ///< at the end of the slice's warm-up
+    std::vector<Placement> placements; ///< by configuration, over what is measured
 };
 
 /// The value of EDEN_NX2_AB_CYCLE, null when it is off.

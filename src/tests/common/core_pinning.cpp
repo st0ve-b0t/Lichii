@@ -479,6 +479,46 @@ TEST_CASE("Core pinning: kept pins are a role's mask, and nothing else on the ba
 
 // Reserves two of the CPUs this process may run on, whatever the host: the threads keep their
 // own masks less those two, and get exactly their old masks back.
+TEST_CASE("Core pinning: held masks don't depend on what a thread had", "[common][core_pinning]") {
+    using Common::PinHold;
+    using Common::detail::HeldMask;
+    const std::array<u32, 2> back_cpus{2, 8};
+    const std::array<u32, 2> front_cpus{1, 7};
+    const std::array<u32, 12> every_cpu{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const std::array<u32, 10> other_cpus{0, 1, 3, 4, 5, 6, 7, 9, 10, 11};
+    const cpu_set_t back = MaskOf(back_cpus);
+    const cpu_set_t front = MaskOf(front_cpus);
+    const cpu_set_t all = MaskOf(every_cpu);
+    const cpu_set_t others = MaskOf(other_cpus);
+    const auto is = [&](PinHold hold, bool is_back, const cpu_set_t* role, const cpu_set_t& mask) {
+        const cpu_set_t held = HeldMask(hold, is_back, role, back, all);
+        return CPU_EQUAL(&held, &mask) != 0;
+    };
+    CHECK(is(PinHold::Free, true, &back, all));
+    CHECK(is(PinHold::Free, false, &front, all));
+    CHECK(is(PinHold::Free, false, nullptr, all));
+    CHECK(is(PinHold::Plan, true, &back, back));
+    CHECK(is(PinHold::Plan, false, &front, front));
+    CHECK(is(PinHold::Plan, false, nullptr, others));
+    CHECK(is(PinHold::Back, true, &back, back));
+    CHECK(is(PinHold::Back, false, &front, others));
+    CHECK(is(PinHold::Back, false, nullptr, others));
+}
+
+TEST_CASE("Core pinning: a thread's state and CPU from /proc", "[common][core_pinning]") {
+    using Common::detail::ParseThreadStat;
+    std::string line = "42 (a) R (b) S 1";
+    for (int field = 5; field < 39; ++field) {
+        line += " 0";
+    }
+    line += " 11 0 0";
+    CHECK(ParseThreadStat(line).state == 'S');
+    CHECK(ParseThreadStat(line).cpu == 11);
+    CHECK(ParseThreadStat("42 (x) R 1 2").cpu == -1);
+    CHECK(ParseThreadStat("").state == '?');
+    CHECK(ParseThreadStat("42 (x)").cpu == -1);
+}
+
 TEST_CASE("Core pinning: a reservation keeps each thread's own mask and restores it",
           "[common][core_pinning]") {
     const cpu_set_t allowed = ThreadMask(0);

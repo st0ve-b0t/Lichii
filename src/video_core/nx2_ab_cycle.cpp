@@ -544,9 +544,10 @@ Options ReadOptions() {
 }
 
 Cycle::Cycle(Plan plan_, std::span<const Switch> switches_, const Options& options_,
-             std::function<void(const std::string&)> log_)
+             std::function<void(const std::string&)> log_, Placement (*placement_)())
     : plan{std::move(plan_)}, switches{switches_}, options{options_}, log{std::move(log_)},
-      schedule{plan.configurations.size()}, work(plan.configurations.size()) {
+      schedule{plan.configurations.size()}, work(plan.configurations.size()),
+      placement{placement_}, placements(plan.configurations.size()) {
     for (const std::string& note : plan.notes) {
         log(note);
     }
@@ -593,6 +594,7 @@ std::optional<u32> Cycle::Frame(const Sample& sample) {
             log("This is another place: starting over");
             slices.clear();
             work.assign(work.size(), {});
+            placements.assign(placements.size(), {});
             measured = reported = 0.0;
             done = false;
         }
@@ -610,6 +612,7 @@ std::optional<u32> Cycle::Frame(const Sample& sample) {
         if (into >= options.warmup) {
             measuring = true;
             samples.assign(1, sample);
+            placement_start = placement != nullptr ? placement() : Placement{};
         }
         return std::nullopt;
     }
@@ -665,6 +668,14 @@ bool Cycle::Steady(const Sample& sample) {
 }
 
 bool Cycle::EndSlice() {
+    if (placement != nullptr) {
+        const Placement end = placement();
+        Placement& own = placements[configuration];
+        own.checks += end.checks - placement_start.checks;
+        own.off += end.off - placement_start.off;
+        own.running += end.running - placement_start.running;
+        own.shared += end.shared - placement_start.shared;
+    }
     const Sample& first = samples.front();
     const Sample& last = samples.back();
     const size_t count = samples.size() - 1;
@@ -718,6 +729,13 @@ std::vector<u64> Cycle::ReadWork() const {
     return counts;
 }
 
+bool Cycle::Uses(std::string_view name) const {
+    const size_t index = FindName(switches, name);
+    return std::ranges::any_of(plan.configurations, [index](const Configuration& configuration) {
+        return ((u64{configuration.on} >> index) & 1) != 0;
+    });
+}
+
 void Cycle::Flipped() {
     const std::vector<u64> counts = ReadWork();
     if (!work_start.empty()) {
@@ -750,7 +768,33 @@ void Cycle::Report(std::string_view title, bool final) {
         log(line);
     }
     ReportWork();
+    ReportPlacement();
     log("END of results");
+}
+
+void Cycle::ReportPlacement() {
+    if (placement == nullptr) {
+        return;
+    }
+    const auto percent = [](u64 part, u64 whole) {
+        return whole != 0 ? fmt::format("{:.0f}%", 100.0 * static_cast<double>(part) /
+                                                       static_cast<double>(whole))
+                          : std::string{"?"};
+    };
+    std::string text;
+    for (size_t index = 0; index < placements.size(); ++index) {
+        const Placement& own = placements[index];
+        if (own.checks != 0) {
+            text += fmt::format("{}{} {} / {}", text.empty() ? "" : ", ",
+                                plan.configurations[index].name, percent(own.off, own.checks),
+                                percent(own.shared, own.running));
+        }
+    }
+    log(text.empty() ? "GPUBack's core was not checked: the CPU has no pinning plan, or pinning is "
+                       "off"
+                     : "GPUBack not held on its own core / its core shared with another busy "
+                       "emulator thread, share of checks: " +
+                           text);
 }
 
 void Cycle::ReportWork() {

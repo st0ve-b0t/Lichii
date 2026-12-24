@@ -7,13 +7,34 @@
 #include <span>
 
 #include "common/common_types.h"
+#include "common/thread.h"
 #include "video_core/buffer_cache/back_draw_costs.h"
+#include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/vertex_input_cache.h"
 
 namespace Vulkan {
+
+inline constexpr const char* KeepGpuPinsName = "EDEN_NX2_KEEP_GPU_PINS";
+inline VideoCommon::LiveSwitch& KeepGpuPinsSwitch() {
+    static VideoCommon::LiveSwitch keep{KeepGpuPinsName};
+    return keep;
+}
+/// Only for the cycle: at launch it does nothing.
+inline VideoCommon::LiveSwitch& PinBackOnlySwitch() {
+    static VideoCommon::LiveSwitch back_only{"EDEN_NX2_PIN_BACK_ONLY"};
+    return back_only;
+}
+/// Has the threads run where the switches say. Off is what GameMode makes of the pins every 5 s:
+/// every thread on every CPU. A plain store, so it may run where the GPU threads wait; the masks
+/// change on the keeper's thread within about 0.1 s, during the slice's warm-up.
+inline void HoldPins() {
+    Common::HoldGpuPins(!KeepGpuPinsSwitch().On()   ? Common::PinHold::Free
+                        : PinBackOnlySwitch().On() ? Common::PinHold::Back
+                                                   : Common::PinHold::Plan);
+}
 
 /// The switches EDEN_NX2_AB_CYCLE can flip in a running game. To add one, make it a LiveSwitch and
 /// add its line here. It may only be read by GPUBack and GPURender (FlipSwitches runs with both
@@ -45,6 +66,11 @@ inline constexpr std::array ab_switches{
     // leaves early had nothing to record, and its flags stay raised for the walk.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_DYNAMIC_SKIP", &UnlentDynamicSkipSwitch,
                                  [] { return g_unlent_draw_costs.dynamic_unchanged; }},
+    // Where threads run, not what draws do: HoldPins hands it to the thread that keeps the pins.
+    VideoCommon::AbCycle::Switch{KeepGpuPinsName, &KeepGpuPinsSwitch},
+    // The front and the guest cores share the other cores instead of being pinned as well.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_PIN_BACK_ONLY", &PinBackOnlySwitch, nullptr,
+                                 KeepGpuPinsName},
 };
 static_assert(ab_switches.size() <= 32);
 
@@ -59,9 +85,10 @@ inline constexpr std::array ab_launch_only{
 inline constexpr const char* default_ab_plan =
     "reports: ZPASS_KEEPS, reports+uniforms: ZPASS_KEEPS + BACK_UNIFORM_KEEP, "
     "uploads: UPLOAD_RUNS, images: UNLENT_IMAGES_ACROSS_FRAMES, input: UNLENT_INPUT_DEDUP, "
-    "dynamic: UNLENT_DYNAMIC_SKIP, "
+    "dynamic: UNLENT_DYNAMIC_SKIP, pins: KEEP_GPU_PINS, "
+    "pins-back: KEEP_GPU_PINS + PIN_BACK_ONLY, "
     "all: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + UNLENT_IMAGES_ACROSS_FRAMES + "
-    "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
+    "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + KEEP_GPU_PINS";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

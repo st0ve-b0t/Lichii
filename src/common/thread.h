@@ -246,6 +246,26 @@ void ReleaseGpuBackCore() noexcept;
 /// Whether PinCurrentThread pins any role on this machine (Linux; false elsewhere).
 [[nodiscard]] bool PlansGpuThreadPinning();
 
+/// Where EDEN_NX2_AB_CYCLE has the process's threads run (Linux, with a pinning plan, while a back
+/// runs). From the first other than None on, every thread's mask is set, whatever it was.
+enum class PinHold : u32 {
+    None, ///< left alone
+    Free, ///< every thread on every CPU, as GameMode leaves them
+    Plan, ///< the plan's pins, and nothing else on the back's core
+    Back, ///< the back alone on its core, every other thread on every other CPU
+};
+/// Only stores it: the thread that keeps the pins sets the masks, within about 0.1 s.
+void HoldGpuPins(PinHold hold) noexcept;
+
+/// What the thread that keeps the pins saw, ten times a second, since the process started.
+struct PinChecks {
+    u64 checks{};
+    u64 back_off{};     ///< the back's mask was not its own core
+    u64 back_running{}; ///< the back was running, so that the next one was looked at
+    u64 sibling_busy{}; ///< another of the threads that pin themselves ran on the same core
+};
+[[nodiscard]] PinChecks ReadPinChecks() noexcept;
+
 void RefreshThreadPolicies();
 void PollThreadPolicies();
 
