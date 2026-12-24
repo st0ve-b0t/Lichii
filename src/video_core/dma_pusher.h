@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <optional>
@@ -396,6 +397,10 @@ public:
     VideoCore::RasterizerInterface* rasterizer = nullptr;
     /// Host GPU tick of the command list copy this channel waits for (ReadGpuWrittenCommands).
     std::optional<u64> pending_list_tick;
+    /// While acquires count: when it began to wait for that, and whether the release it last
+    /// passed on early had yet to land (AcquireStats::list_waits_early).
+    std::chrono::steady_clock::time_point list_wait_start{};
+    bool list_wait_early{};
     /// The entry parsed next was suspended on pending_list_tick, which is done now.
     bool resumed_list_read{};
     /// When the channel suspended on pending_list_tick (EDEN_NX2_LIST_MACRO_TRACE), else 0.

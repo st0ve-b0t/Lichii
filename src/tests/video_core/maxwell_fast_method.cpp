@@ -2862,12 +2862,13 @@ TEST_CASE("Work after an early acquire stays ordered after the release it passed
     constexpr u32 WideRelease = 0x2;                 // Lands as the back runs it
     constexpr GPUVAddr word = MappedPages::gpu_address + 0x1000;
     constexpr GPUVAddr done = word + 0x40;
-    enum class Mode { Off, Fenced, OrderGequal };
-    const auto mode = GENERATE(Mode::Off, Mode::Fenced, Mode::OrderGequal);
+    enum class Mode { Off, Fenced, OrderGequal, Stream };
+    const auto mode = GENERATE(Mode::Off, Mode::Fenced, Mode::OrderGequal, Mode::Stream);
     CAPTURE(static_cast<int>(mode));
-    const bool early = mode != Mode::Off && GENERATE(false, true);
+    const bool stream = mode == Mode::Stream;
+    const bool early = stream || (mode != Mode::Off && GENERATE(false, true));
     CAPTURE(early);
-    const bool fenced = mode == Mode::Fenced;
+    const bool fenced = mode == Mode::Fenced || stream;
     const u32 passing = mode == Mode::OrderGequal ? Gequal : Equal;
     const auto fixture = std::make_unique<Fixture>();
     Fixture& f = *fixture;
@@ -2887,13 +2888,16 @@ TEST_CASE("Work after an early acquire stays ordered after the release it passed
     auto& split = VideoCommon::GpuSplit::Get();
     Access::Start(split, f.system);
     Access::SetFrontMacros(split);
-    const bool was_fenced = std::exchange(VideoCommon::g_acquire_fenced, fenced);
+    const bool was_fenced = std::exchange(VideoCommon::g_acquire_fenced, mode == Mode::Fenced);
+    const bool was_stream = VideoCommon::AcquiresByStream();
+    VideoCommon::AcquireStreamSwitch().Set(stream);
     const bool was_ordered =
         std::exchange(VideoCommon::g_acquire_order_gequal, mode == Mode::OrderGequal);
     const bool was_early = std::exchange(VideoCommon::g_acquire_order_early, early);
     SCOPE_EXIT {
         split.Stop();
         VideoCommon::g_acquire_fenced = was_fenced;
+        VideoCommon::AcquireStreamSwitch().Set(was_stream);
         VideoCommon::g_acquire_order_gequal = was_ordered;
         VideoCommon::g_acquire_order_early = was_early;
         Tegra::g_nx2_ampere = ampere;
@@ -3023,6 +3027,63 @@ TEST_CASE("Work after an early acquire stays ordered after the release it passed
         semaphore(a, word, 13, OneWordRelease);
         run_fence();
         CHECK(b.puller.ResumeAcquire(b));
+    }
+    if (stream) {
+        auto& stats = VideoCommon::g_acquire_stats;
+        const bool counting = std::exchange(VideoCommon::g_acquire_counting, true);
+        SCOPE_EXIT {
+            VideoCommon::g_acquire_counting = counting;
+        };
+        const u64 drained = stats.drained.load();
+        SECTION("A release that an older one may land over passes without a drain") {
+            const u32 operation = GENERATE(0x1U, 0x4U); // Equal, Gequal
+            semaphore(a, word, 1, OneWordRelease);
+            semaphore(a, word, 2, WideRelease);
+            semaphore(b, word, 2, operation);
+            CHECK_FALSE(b.puller.HasPendingAcquire());
+            CHECK(stats.drained.load() == drained);
+        }
+        SECTION("The last release falling short makes the channel wait, not pass on an older one") {
+            semaphore(a, word, 5, OneWordRelease);
+            semaphore(a, word, 6, OneWordRelease);
+            semaphore(b, word, 7, Gequal);
+            CHECK(b.puller.HasPendingAcquire());
+            semaphore(a, word, 7, OneWordRelease);
+            CHECK(b.puller.ResumeAcquire(b));
+        }
+        SECTION("The guest CPU's store meets an acquire the last release does not") {
+            semaphore(a, word, 1, OneWordRelease);
+            f.memory.Write<u32>(word, 9);
+            semaphore(b, word, 9, Gequal);
+            finish_acquire(b);
+            CHECK_FALSE(b.puller.HasPendingAcquire());
+        }
+        SECTION("A release of unknown value decides nothing") {
+            semaphore(a, word, 1, OneWordRelease);
+            split.NoteSemaphoreWrite(MappedPages::device_address + 0x1000, 0, false);
+            semaphore(b, word, 1, Equal);
+            finish_acquire(b);
+            CHECK(stats.drained.load() > drained);
+        }
+        SECTION("Off again, no acquire goes back past what its channel passed on") {
+            f.memory.Write<u32>(word, 7);
+            semaphore(a, word, 8, OneWordRelease);
+            semaphore(a, word, 8, Equal);
+            CHECK_FALSE(a.puller.HasPendingAcquire());
+            VideoCommon::AcquireStreamSwitch().Set(false);
+            semaphore(a, word, 7, Equal);
+            CHECK(a.puller.HasPendingAcquire());
+        }
+        SECTION("What was passed on is read back once it landed") {
+            const u64 checks = stats.stream_checks.load();
+            const u64 wrong = stats.stream_wrong.load();
+            semaphore(a, word, 1, OneWordRelease);
+            semaphore(b, word, 1, Equal);
+            run_fence();
+            split.CheckStreamPass(0, nullptr, 0, 0);
+            CHECK(stats.stream_checks.load() == checks + 1);
+            CHECK(stats.stream_wrong.load() == wrong);
+        }
     }
     // Without g_acquire_fenced these two pass on what memory held before the channel's release.
     if (fenced) {

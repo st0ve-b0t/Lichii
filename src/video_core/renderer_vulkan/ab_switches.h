@@ -10,6 +10,7 @@
 #include "common/thread.h"
 #include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/buffer_cache/read_back_waits.h"
+#include "video_core/gpu_split.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_fast_draw.h"
@@ -81,6 +82,14 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_READBACK_SUBMIT", &VideoCommon::ReadBackWaits::SubmitSwitch,
         [] { return VideoCommon::ReadBackWaits::g_early_submits.load(std::memory_order_relaxed); }},
+    // The front, for each acquire by itself. What outlives a flip is the order behind the releases
+    // passed on, which both ways keep until those landed (GpuSplit::EarlyPassUnlanded).
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_ACQUIRE_STREAM", &VideoCommon::AcquireStreamSwitch,
+        [] {
+            const auto& stats = VideoCommon::g_acquire_stats;
+            return stats.stream_passes.load(std::memory_order_relaxed);
+        }},
     // Where threads run, not what draws do: HoldPins hands it to the thread that keeps the pins.
     VideoCommon::AbCycle::Switch{KeepGpuPinsName, &KeepGpuPinsSwitch},
     // The front and the guest cores share the other cores instead of being pinned as well.

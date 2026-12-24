@@ -215,7 +215,12 @@ void GpuSplit::MaybeStart(Core::System& system_) {
     };
     g_acquire_fenced = asked("EDEN_NX2_ACQUIRE_FENCED");
     g_acquire_order_gequal = asked("EDEN_NX2_ACQUIRE_ORDER_GEQUAL");
-    g_acquire_order_early = asked("EDEN_NX2_ACQUIRE_ORDER_EARLY");
+    // Without an early pass it changes nothing, so it can stay on while the stream switch flips.
+    g_acquire_order_early = asked("EDEN_NX2_ACQUIRE_ORDER_EARLY") || AcquiresByStream() ||
+                            std::getenv("EDEN_NX2_AB_CYCLE") != nullptr;
+    if (AcquiresByStream()) {
+        LOG_INFO(HW_GPU, "Acquires pass on the last release sent to their word");
+    }
     if (g_acquire_fenced || g_acquire_order_gequal) {
         LOG_INFO(HW_GPU,
                  "Early acquires: equal and mask {}, writes after greater-or-equal {}, ordered "
@@ -542,6 +547,8 @@ void GpuSplit::Stop() {
     semaphore_writes_limit = 1024;
     mirror_semaphore_writes.clear();
     early_passes.clear();
+    last_pass_entry = 0;
+    stream_checks.clear();
     order_open = false;
     order_entry = 0;
     ordered_done = 0;
@@ -730,7 +737,9 @@ void GpuSplit::NoteSemaphoreWrite(u64 device_address, u32 payload, bool known, b
         .known = known,
         .at_least = at_least,
         .fenced = landing != Landing::AtRun,
-        .ordered = landing == Landing::Ordered,
+        .ordered = landing == Landing::Ordered,        .sent_entry = EntryTag(last_entry_start),
+        .sent_known = known,
+        .sent_at_least = at_least,
     };
     const u64 word = device_address & ~u64{3};
     if (const auto mit = mirror_semaphore_writes.find(word);
@@ -781,7 +790,9 @@ void GpuSplit::NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool kn
         .known = known,
         .at_least = false,
         .fenced = landing != Landing::AtRun,
-        .ordered = landing == Landing::Ordered,
+        .ordered = landing == Landing::Ordered,        .sent_entry = EntryTag(last_entry_start),
+        .sent_known = known,
+        .sent_at_least = false,
     };
     const u64 word = device_address & ~u64{3};
     if (const auto sit = semaphore_writes.find(word);
@@ -805,6 +816,75 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedMirrorSemaphoreWri
     }
     return QueuedSemaphoreWrite{it->second.payload, it->second.known, it->second.at_least,
                                 it->second.fenced, it->second.position};
+}
+
+std::optional<GpuSplit::StreamWord> GpuSplit::StreamWordAt(const Tegra::MemoryManager& memory,
+                                                           GPUVAddr address,
+                                                           u64 device_address) const {
+    if (device_address % sizeof(u32) != 0 || memory.OverlapsSyncpointShim(address, sizeof(u32))) {
+        return std::nullopt;
+    }
+    // Of one entry the mirrored note names the value: NoteUnknownWrites hides it from the other.
+    const SemaphoreWrite* last = nullptr;
+    for (const auto* const writes : {&mirror_semaphore_writes, &semaphore_writes}) {
+        const auto it = writes->find(device_address);
+        if (it != writes->end() && (last == nullptr || it->second.position > last->position)) {
+            last = &it->second;
+        }
+    }
+    if (last == nullptr || !last->sent_known || InMemory(*last)) {
+        return std::nullopt;
+    }
+    // A release the front did not note, sent after it, may be to the word.
+    if (!UnnotedReleasesLanded() && unnoted_releases_landed > last->sent_entry) {
+        return std::nullopt;
+    }
+    // Other writes sent after it, as SettledWordAt takes them.
+    const u64 other = OtherWritesTarget(memory, address);
+    const u64 any = Tegra::Nx2InSemaphoreFirstPage(address)
+                        ? other
+                        : (std::max)(other, (std::min)(last_any_write, write_position));
+    if (any > last->position && !Ran(any)) {
+        return std::nullopt;
+    }
+    return StreamWord{
+        .payload = last->payload,
+        .at_least = last->sent_at_least,
+        .unlanded = last->fenced,
+        .obscured = !last->known,
+        .position = last->position,
+        .entry = last->entry,
+    };
+}
+
+bool GpuSplit::OrderedAfterRelease(u64 device_address) const {
+    const auto it = semaphore_writes.find(device_address & ~u64{3});
+    return order_open && it != semaphore_writes.end() &&
+           (it->second.ordered || it->second.entry <= order_entry);
+}
+
+void GpuSplit::CheckStreamPass(u64 device_address, u32* word, u32 value, u64 entry) {
+    RunStreamChecks();
+    if (word != nullptr && stream_checks.size() < 256) {
+        stream_checks.push_back({device_address, word, value, entry});
+    }
+}
+
+void GpuSplit::RunStreamChecks() {
+    const u64 landed = fenced_landed.load(std::memory_order_acquire);
+    std::erase_if(stream_checks, [landed](const StreamCheck& check) {
+        if (landed <= check.entry) {
+            return false;
+        }
+        const u32 guest = Common::AtomicRef<u32>{*check.word}.load(std::memory_order_relaxed);
+        const u32 now =
+            Tegra::Nx2MirrorShadow::Get().Read(check.device_address, guest).value_or(guest);
+        Count(g_acquire_stats.stream_checks);
+        if (now < check.value) {
+            Count(g_acquire_stats.stream_wrong);
+        }
+        return true;
+    });
 }
 
 std::optional<u64> GpuSplit::UnlandedEntry(u64 word) const {
@@ -861,6 +941,9 @@ u64 GpuSplit::NoteEarlyPass(const void* channel, u64 device_address, bool order)
         return 0; // It landed meanwhile.
     }
     NoteChannelWord(channel, word, *entry);
+    if (AcquiresByStream()) {
+        last_pass_entry = std::max(last_pass_entry, *entry);
+    }
     const auto after = OrderAfterPass(word);
     if (order) {
         Count(g_acquire_stats.early_passes);
@@ -945,7 +1028,9 @@ void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
         .known = false,
         .at_least = false,
         .fenced = landing != Landing::AtRun,
-        .ordered = landing == Landing::Ordered,
+        .ordered = landing == Landing::Ordered,        .sent_entry = EntryTag(last_entry_start),
+        .sent_known = false,
+        .sent_at_least = false,
     };
     SemaphoreWrite& slot = syncpoint_writes[id];
     if (!write.fenced && slot.fenced && !InMemory(slot)) {
@@ -2823,7 +2908,30 @@ void GpuSplit::ReportAcquire() {
              unsettled[1], unsettled[2], unsettled[3], unsettled[4], drain_settings, drain_word,
              drain_queued, polls, acquire_polls, list_polls, back_waits, back_sleeps, spin_ms,
              early_publishes, settles);
-    if (g_acquire_fenced || g_acquire_order_gequal) {
+    RunStreamChecks();
+    const u64 stream_checked = take(stats.stream_checks);
+    const u64 stream_wrong = take(stats.stream_wrong);
+    const u64 stream_drains = take(stats.stream_drains);
+    const u64 stream_waits = take(stats.stream_waits);
+    const u64 stream_short = take(stats.stream_short);
+    if (AcquiresByStream() || stream_checked != 0) {
+        LOG_INFO(HW_GPU,
+                 "Stream acquires in 10 s: {} passed that drained before, {} that waited for a "
+                 "fence, {} wait for a later release undrained; {} words read once the release "
+                 "landed, {} of them held less than passed on (0, or few where the guest CPU "
+                 "resets a word)",
+                 stream_drains, stream_waits, stream_short, stream_checked, stream_wrong);
+    }
+    const u64 list_waits = take(stats.list_waits);
+    const u64 list_wait_ns = take(stats.list_wait_ns);
+    const u64 list_waits_early = take(stats.list_waits_early);
+    const u64 list_wait_early_ns = take(stats.list_wait_early_ns);
+    LOG_INFO(HW_GPU,
+             "Channels waited for the host GPU to copy a command list {} times in 10 s, {:.1f} ms; "
+             "{} of them, {:.1f} ms, before the release their channel passed on early landed",
+             list_waits, static_cast<double>(list_wait_ns) / 1e6, list_waits_early,
+             static_cast<double>(list_wait_early_ns) / 1e6);
+    if (g_acquire_fenced || g_acquire_order_gequal || AcquiresByStream()) {
         if (order_open) {
             CountOrderTime();
         }

@@ -652,7 +652,10 @@ private:
         // The word a reduction or a maximum combines the payload with, before this write.
         Base base{0, QmdBase::Unknown};
         if (device && (reduction || maximum)) {
-            base = WordAt(split, memory, address, *device, landing == GpuSplit::Landing::Fenced);
+            const bool follows = AcquiresByStream() && landing == GpuSplit::Landing::Ordered &&
+                                 split.OrderedAfterRelease(*device);
+            base = WordAt(split, memory, address, *device, landing == GpuSplit::Landing::Fenced,
+                          follows);
         }
         memory.NoteSemaphoreRelease(split, address, size);
         if (!device) {
@@ -715,7 +718,8 @@ private:
     /// far as the front knows it; `fenced`: the write combining with it lands as a fence
     /// operation. Exactly:
     /// - the last release noted there, if it lands before this write (as the back runs it, or as
-    ///   an earlier fence operation) and nothing sent since may have written over it but noted
+    ///   an earlier fence operation, or as `follows` says) and nothing sent since may have written
+    ///   over it but noted
     ///   releases to other words (OtherWritesTarget: the note map knows those word by word);
     /// - memory, if every write sent there landed: no note there is queued (QueuedSemaphoreWriteAt
     ///   keeps a fenced one until it landed), the back ran the other writes sent there, GPU work
@@ -727,7 +731,7 @@ private:
     /// memory, and the front would count it twice.
     template <typename Memory>
     [[nodiscard]] Base WordAt(const GpuSplit& split, const Memory& memory, GPUVAddr address,
-                              u64 device, bool fenced) const {
+                              u64 device, bool fenced, bool follows = false) const {
         // The back reads the syncpoint shim from the syncpoints.
         if (memory.InSyncpointShim(address, sizeof(u32)) ||
             Tegra::Nx2MirrorShadow::Get().Diverts(device)) {
@@ -737,8 +741,9 @@ private:
         const auto queued = split.QueuedSemaphoreWriteAt(device);
         // A fenced release the back ran may not have landed yet, and the back reads memory: from
         // there, as below.
-        if (queued && !(queued->fenced && split.Ran(queued->position))) {
-            if (queued->known && queued->position >= target && (!queued->fenced || fenced)) {
+        if (queued && (follows || !(queued->fenced && split.Ran(queued->position)))) {
+            if (queued->known && queued->position >= target &&
+                (!queued->fenced || fenced || follows)) {
                 return {queued->payload,
                         queued->at_least ? QmdBase::LowerBound : QmdBase::ExactNote};
             }

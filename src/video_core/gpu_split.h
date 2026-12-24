@@ -22,6 +22,7 @@
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
 #include "common/spin_recursive_mutex.h"
+#include "video_core/live_switch.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_render_follower.h"
 #include "video_core/late_read_counts.h"
@@ -169,6 +170,19 @@ struct AcquireStats {
     std::atomic<u64> order_windows{}; ///< Times writes began to be ordered behind an early pass
     std::atomic<u64> order_ns{};      ///< How long the front sent them ordered
     std::atomic<u64> order_held{};    ///< Of `ordered`, with g_acquire_order_early: had to wait
+    /// AcquiresByStream: acquires met by the last release sent, by what they did without it
+    std::atomic<u64> stream_passes{}; ///< All of them, counted always and never reset
+    std::atomic<u64> stream_drains{}; ///< ...drained: the word's value in memory was unknown
+    std::atomic<u64> stream_waits{};  ///< ...waited for the release's fence
+    std::atomic<u64> stream_short{};  ///< Not met by it: they wait for a later one, undrained
+    std::atomic<u64> stream_checks{}; ///< Releases passed on whose word was read once they landed
+    std::atomic<u64> stream_wrong{};  ///< ...and held less than the acquire passed on
+    /// Channels that waited for the host GPU's copy of a command list, and how long
+    std::atomic<u64> list_waits{};
+    std::atomic<u64> list_wait_ns{};
+    /// Of those: before the release their channel had passed on early landed
+    std::atomic<u64> list_waits_early{};
+    std::atomic<u64> list_wait_early_ns{};
     /// Writes that wait for their fence instead of landing as the back runs them (OrderedWrite)
     std::array<std::atomic<u64>, static_cast<size_t>(OrderedWrite::Count)> ordered{};
 };
@@ -187,6 +201,18 @@ inline bool g_acquire_order_gequal{};
 /// passed on landed (GpuSplit::RunOrdered), instead of as a fence operation of its own behind
 /// every fence made before it.
 inline bool g_acquire_order_early{};
+/// EDEN_NX2_ACQUIRE_STREAM=1: an acquire met by the last release sent to its word passes, whatever
+/// the word in memory holds until the fences of that release and of older ones ran: the host GPU
+/// runs the channels' work in the order the front sends it, so it is past the release's work by
+/// then (GpuSplit::StreamWordAt). As g_acquire_fenced, with g_acquire_order_early's order.
+/// EDEN_NX2_AB_CYCLE can flip it: only the front reads it.
+inline LiveSwitch& AcquireStreamSwitch() {
+    static LiveSwitch stream{"EDEN_NX2_ACQUIRE_STREAM"};
+    return stream;
+}
+inline bool AcquiresByStream() {
+    return AcquireStreamSwitch().On();
+}
 /// EDEN_NX2_ACQUIRE_VERIFY=1: acquires decided without a drain drain anyway and compare.
 inline bool g_acquire_verify{};
 
@@ -1458,6 +1484,36 @@ public:
     /// yet.
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
         u64 device_address) const;
+    /// What the GPU has at a semaphore word once it ran everything sent so far: the last release
+    /// sent there, mirrored ones included, while memory may not hold it yet. None where that
+    /// release has no known value, or where the back has yet to run another write that may reach
+    /// the word after it.
+    struct StreamWord {
+        u32 payload;
+        bool at_least;
+        bool unlanded; ///< A fence operation has yet to write the word
+        bool obscured; ///< An older fenced write may still land over it in memory
+        u64 position;  ///< The back ran the release by then (Ran)
+        u64 entry;     ///< Once this landed, memory is past the release
+    };
+    [[nodiscard]] std::optional<StreamWord> StreamWordAt(const Tegra::MemoryManager& memory,
+                                                         GPUVAddr address,
+                                                         u64 device_address) const;
+    /// Whether a write sent now with Landing::Ordered runs after the last release sent to the word
+    /// landed: a reduction then combines with that release's value.
+    [[nodiscard]] bool OrderedAfterRelease(u64 device_address) const;
+    /// Whether a release that an acquire passed on early has yet to land.
+    [[nodiscard]] bool EarlyPassUnlanded() const {
+        return PassUnlanded(last_pass_entry);
+    }
+    /// ...the one of `passed_entry` (Puller::passed_entry).
+    [[nodiscard]] bool PassUnlanded(u64 passed_entry) const {
+        return passed_entry != 0 &&
+               fenced_landed.load(std::memory_order_acquire) <= passed_entry;
+    }
+    /// While acquires count: reads `word` once `entry` landed, and counts it as wrong if it is
+    /// below `value`, which an acquire passed on.
+    void CheckStreamPass(u64 device_address, u32* word, u32 value, u64 entry);
     /// Records a mirrored semaphore release into `device_address` (used to settle diverted words
     /// without draining when Nx2MirrorShadow holds mirrored values).
     void NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known, Landing landing);
@@ -1910,6 +1966,10 @@ private:
         bool at_least;
         bool fenced;
         bool ordered; ///< Landing::Ordered, and nothing sent before may land over it
+        /// The release itself, which LandUnder keeps (StreamWordAt)
+        u64 sent_entry;
+        bool sent_known;
+        bool sent_at_least;
 
         /// A fenced write sent before may land after this one: until both did, the word holds
         /// either.
@@ -1940,6 +2000,15 @@ private:
     [[nodiscard]] std::optional<u64> UnlandedEntry(u64 word) const;
     /// The entry the writes after an early pass on `word` have to follow, if any.
     [[nodiscard]] std::optional<u64> OrderAfterPass(u64 word) const;
+    u64 last_pass_entry{}; ///< The newest entry an acquire passed on before it landed
+    struct StreamCheck {
+        u64 device_address;
+        u32* word;
+        u32 value;
+        u64 entry;
+    };
+    std::vector<StreamCheck> stream_checks; ///< Passes whose release has yet to land
+    void RunStreamChecks();
     bool order_open{};  ///< The front sends writes ordered (NoteEarlyPass)
     /// The order ends once this landed: the last release passed on early, or without
     /// g_acquire_order_early the last write ordered behind it
