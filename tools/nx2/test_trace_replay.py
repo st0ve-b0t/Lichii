@@ -89,6 +89,36 @@ class TraceReplayTest(unittest.TestCase):
             self.assertEqual(rows[0]["difference"]["max"], 6)
             self.assertTrue(trace_replay.compare_runs(base, frames, base, frames)[0]["equal"])
 
+    def test_variants_name_their_switches(self):
+        self.assertEqual(trace_replay.parse_variant("valve:ACQUIRE_VALVE=3,RADV_DEBUG=zerovram"),
+                         ("valve", {"EDEN_NX2_ACQUIRE_VALVE": "3", "RADV_DEBUG": "zerovram"}))
+        self.assertEqual(trace_replay.parse_variant("EDEN_NX2_SPLIT=0"),
+                         ("EDEN_NX2_SPLIT=0", {"EDEN_NX2_SPLIT": "0"}))
+        for text in ("off:A=1", "name:"):
+            with self.assertRaises(trace_replay.argparse.ArgumentTypeError):
+                trace_replay.parse_variant(text)
+
+    def test_bench_compares_runs_of_one_round(self):
+        def run(ms, back):
+            return {"frame_ms": [ms] * 19 + [500.0], "threads": {"GPUBack": {"cpu_ms": back}}}
+        # The machine slows down by 5 ms from round to round, the switch always saves 1.
+        rounds = [{"off": run(20.0 + 5 * i, 12.0), "fast": run(19.0 + 5 * i + 0.1 * (i % 2), 11.0),
+                   "none": run(20.0 + 5 * i + (-1) ** i, 12.0)} for i in range(6)]
+        rounds.append({"off": run(50.0, 12.0)})
+        report = trace_replay.bench_report(rounds, ["fast", "none", "broken"])
+        lines = report.splitlines()
+        self.assertIn("7 runs", lines[0])
+        self.assertRegex(report, r"fast: -0\.950 .* 6 pairs\): FASTER")
+        self.assertRegex(report, r"GPUBack: 12\.00 ms on a core, -1\.000")
+        self.assertRegex(report, r"none: .*not clear")
+        self.assertIn("broken: no run worked", report)
+
+    def test_an_interval_needs_two_pairs(self):
+        self.assertEqual(trace_replay.interval([1.0]), (1.0, math.inf))
+        mean, half = trace_replay.interval([1.0, 3.0])
+        self.assertEqual(mean, 2.0)
+        self.assertAlmostEqual(half, 12.71, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

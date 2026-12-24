@@ -6,11 +6,17 @@
   trace_replay.py replay --cli <eden-cli> <trace> --out <dir>
   trace_replay.py compare --base <eden-cli> --head <eden-cli> <trace> --out <dir>
   trace_replay.py check --cli <eden-cli> --corpus tests/gpu_traces/corpus.json [--traces <dir>]
+  trace_replay.py bench --cli <eden-cli or AppImage> <trace> --out <dir> --variant <name>:A=1,B=0
+  trace_replay.py same --cli <eden-cli or AppImage> <trace> --out <dir> --variant <name>:A=1,B=0
 
 compare replays one trace on two builds and writes <out>/index.html with the frames side by
 side and, per frame, the hashes, the largest channel difference, the mean difference and PSNR.
 check replays every corpus trace it can find and compares the frame hashes with the expected
 ones for the replaying device class; it exits 1 on a mismatch.
+bench times a trace recorded in guest order with and without switches (environment variables;
+EDEN_NX2_ may be left out), in turns and in new processes, until the rounds or the minutes are
+over, and prints how the frame time and the threads' times differ. same replays a trace with and
+without the switches and compares the frames; it exits 1 if any differs. Neither needs a player.
 """
 
 import argparse
@@ -19,10 +25,13 @@ import html
 import json
 import math
 import os
+import shutil
 import struct
+import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from pathlib import Path
 
@@ -216,6 +225,208 @@ def check(cli, corpus_path, traces_dir, out, require):
     return failures
 
 
+BASELINE = "off"
+# The threads whose time bench lists first.
+GPU_THREADS = ("GPU", "GPUBack", "GPURender", "VulkanWorker")
+
+
+def find_cli(path, out):
+    """eden-cli itself, or the one inside an AppImage, unpacked to <out>/app once."""
+    path = Path(path).resolve()
+    if path.suffix != ".AppImage":
+        return path
+    app = Path(out).resolve() / "app"
+    stamp = app / "from.txt"
+    source = f"{path} {path.stat().st_size} {path.stat().st_mtime_ns}"
+    if not stamp.exists() or stamp.read_text() != source:
+        shutil.rmtree(app, ignore_errors=True)
+        app.mkdir(parents=True)
+        path.chmod(path.stat().st_mode | 0o100)
+        subprocess.run([str(path), "--appimage-extract"], cwd=app, check=True,
+                       stdout=subprocess.DEVNULL)
+        stamp.write_text(source)
+    return app / "squashfs-root" / "usr" / "bin" / "eden-cli"
+
+
+def parse_variant(text):
+    """<name>:A=1,B=0 (or A=1,B=0, named after itself) to (name, environment)."""
+    name, colon, switches = text.partition(":")
+    if not colon:
+        switches = name
+    environment = {}
+    for switch in filter(None, switches.split(",")):
+        key, equals, value = switch.partition("=")
+        if not key.startswith(("EDEN_", "RADV_", "MESA_")):
+            key = "EDEN_NX2_" + key
+        environment[key] = value if equals else "1"
+    if not environment or name == BASELINE:
+        raise argparse.ArgumentTypeError(f"{text!r} is not <name>:<switch>=<value>,...")
+    return name, environment
+
+
+def own_environment(out, switches):
+    """This environment without its switches, with data folders of the bench's own: neither the
+    player's settings nor their caches and logs are touched."""
+    home = Path(out).resolve() / "home"
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("EDEN_")}
+    for key, folder in (("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"),
+                        ("XDG_CACHE_HOME", "cache")):
+        (home / folder).mkdir(parents=True, exist_ok=True)
+        environment[key] = str(home / folder)
+    environment.update(switches)
+    return environment
+
+
+def run_cli(command, environment, seconds):
+    """Runs it with exactly this environment. Returns whether it worked and its last lines."""
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace",
+                                env=environment, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return False, f"no end after {seconds} s"
+    return result.returncode == 0, "\n".join(result.stderr.splitlines()[-5:])
+
+
+def run_time(bench):
+    """One launch's frame time: the mean without the slowest and fastest twentieth."""
+    ms = sorted(bench["frame_ms"])
+    cut = len(ms) // 20
+    return statistics.fmean(ms[cut:len(ms) - cut])
+
+
+# 97.5% quantiles of Student's t for 1 to 30 degrees of freedom.
+T_975 = (12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23, 2.20, 2.18, 2.16, 2.14, 2.13,
+         2.12, 2.11, 2.10, 2.09, 2.09, 2.08, 2.07, 2.07, 2.06, 2.06, 2.06, 2.05, 2.05, 2.05, 2.04)
+
+
+def interval(differences):
+    """Mean and half width of the 95% interval of paired differences (inf with fewer than two)."""
+    mean = statistics.fmean(differences)
+    count = len(differences)
+    if count < 2:
+        return mean, math.inf
+    t = T_975[count - 2] if count - 2 < len(T_975) else 1.96
+    return mean, t * statistics.stdev(differences) / math.sqrt(count)
+
+
+def bench_report(rounds, names):
+    """The table of bench. `rounds` holds per round a dict of the bench results by variant name;
+    each variant is compared with the baseline of its own round."""
+    lines = []
+    baseline = [run_time(each[BASELINE]) for each in rounds if BASELINE in each]
+    if not baseline:
+        return "no baseline run worked"
+    lines.append(f"{BASELINE}: {statistics.fmean(baseline):.3f} ms a frame, {len(baseline)} runs, "
+                 f"from {min(baseline):.3f} to {max(baseline):.3f}")
+    for name in names:
+        pairs = [each for each in rounds if BASELINE in each and name in each]
+        if not pairs:
+            lines.append(f"{name}: no run worked")
+            continue
+        mean, half = interval([run_time(each[name]) - run_time(each[BASELINE]) for each in pairs])
+        verdict = "not clear"
+        if mean + half < 0:
+            verdict = "FASTER"
+        elif mean - half > 0:
+            verdict = "SLOWER"
+        lines.append(f"{name}: {mean:+.3f} ms a frame ({mean - half:+.3f} to {mean + half:+.3f}, "
+                     f"{len(pairs)} pairs): {verdict}")
+        threads = {thread for each in pairs for side in (name, BASELINE)
+                   for thread in each[side].get("threads", {})}
+        rows = []
+        for thread in threads:
+            def cpu(side, each, thread=thread):
+                return each[side].get("threads", {}).get(thread, {}).get("cpu_ms", 0.0)
+            change, spread = interval([cpu(name, each) - cpu(BASELINE, each) for each in pairs])
+            before = statistics.fmean(cpu(BASELINE, each) for each in pairs)
+            if thread in GPU_THREADS or (abs(change) > spread and abs(change) >= 0.05):
+                order = GPU_THREADS.index(thread) if thread in GPU_THREADS else len(GPU_THREADS)
+                rows.append((order, thread, before, change, spread))
+        for _, thread, before, change, spread in sorted(rows):
+            lines.append(f"    {thread}: {before:.2f} ms on a core, {change:+.3f} "
+                         f"(+/- {spread:.3f})")
+    return "\n".join(lines)
+
+
+def bench(args):
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    cli = find_cli(args.cli, out)
+    variants = [(BASELINE, {}), *args.variant]
+    rounds = []
+    end = time.monotonic() + args.minutes * 60 if args.minutes else math.inf
+    number = 0
+    failures = 0
+    # The first launch builds the pipelines for the caches and isn't counted.
+    for number in range(args.rounds + 1):
+        if rounds and time.monotonic() > end:
+            break
+        results = {}
+        turn = number % len(variants)
+        for name, switches in variants[turn:] + variants[:turn]:
+            if number == 0 and name != BASELINE:
+                continue
+            work = out / "runs" / f"{number:03}-{name}"
+            command = [str(cli), "--replay", str(args.trace), "--out", str(work), "--bench",
+                       "--pace", args.pace, "--warmup", str(args.warmup), *args.extra]
+            work.mkdir(parents=True, exist_ok=True)
+            worked, tail = run_cli(command, own_environment(out, switches), args.timeout)
+            result = {}
+            if worked:
+                result = json.loads((work / "frames.json").read_text()).get("bench", {})
+            if "mean_ms" not in result:
+                failures += 1
+                print(f"round {number} {name}: FAILED: {result.get('error', tail)}", flush=True)
+                continue
+            if result.get("timeouts"):
+                print(f"round {number} {name}: {result['timeouts']} waits of the guest were never "
+                      f"met, not counted", flush=True)
+                failures += 1
+                continue
+            print(f"{'caches' if number == 0 else f'round {number}'} {name}: "
+                  f"{run_time(result):.3f} ms a frame", flush=True)
+            results[name] = result
+        if number != 0:
+            rounds.append(results)
+        elif not results:
+            return 1
+    report = bench_report(rounds, [name for name, _ in args.variant])
+    print(report)
+    (out / "bench.txt").write_text(report + "\n")
+    (out / "bench.json").write_text(json.dumps(rounds))
+    return 1 if failures else 0
+
+
+def same(args):
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    cli = find_cli(args.cli, out)
+    base = None
+    differing = 0
+    for name, switches in [(BASELINE, {}), (BASELINE + "-again", {}), *args.variant]:
+        work = out / name
+        work.mkdir(parents=True, exist_ok=True)
+        command = [str(cli), "--replay", str(args.trace), "--out", str(work), "--pace", args.pace,
+                   *args.extra]
+        worked, tail = run_cli(command, own_environment(out, switches), args.timeout)
+        if not worked:
+            print(f"{name}: FAILED: {tail}")
+            return 1
+        result = json.loads((work / "frames.json").read_text())
+        if base is None:
+            base = result
+            continue
+        rows = compare_runs(out / BASELINE, base, work, result)
+        bad = [row for row in rows if not row["equal"]]
+        print(f"{name}: {len(rows)} frames, {len(bad)} differ" +
+              "".join(f"\n  frame {row['index']}: {row.get('difference')}" for row in bad[:10]))
+        if bad and name == BASELINE + "-again":
+            print("two runs without switches differ: this trace can't tell with this pace")
+            return 2
+        differing += bool(bad)
+    return 1 if differing else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -236,8 +447,28 @@ def main():
     corpus.add_argument("--out", help="work directory (default: a temporary one)")
     corpus.add_argument("--require", action="store_true",
                         help="fail when a corpus trace is missing instead of skipping it")
+    for name in ("bench", "same"):
+        switches = commands.add_parser(name)
+        switches.add_argument("--cli", required=True, help="eden-cli, or an AppImage that holds it")
+        switches.add_argument("trace")
+        switches.add_argument("--out", required=True)
+        switches.add_argument("--variant", action="append", default=[], type=parse_variant,
+                              help="<name>:<switch>=<value>,... (may be given again)")
+        switches.add_argument("--pace", default="guest" if name == "bench" else "ordered")
+        switches.add_argument("--timeout", type=float, default=900, help="seconds for a launch")
+        switches.add_argument("--extra", nargs=argparse.REMAINDER, default=[],
+                              help="everything behind it goes to eden-cli")
+        if name == "bench":
+            switches.add_argument("--rounds", type=int, default=10)
+            switches.add_argument("--minutes", type=float, default=0,
+                                  help="no new round after this long")
+            switches.add_argument("--warmup", type=int, default=60)
     args = parser.parse_args()
 
+    if args.command == "bench":
+        return bench(args)
+    if args.command == "same":
+        return same(args)
     if args.command == "replay":
         result = replay(args.cli, args.trace, args.out)
         for frame in result["frames"]:
