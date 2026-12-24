@@ -29,6 +29,7 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_cmdpage_diag.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_front_macros.h"
 #include "video_core/nx2_list_indirect.h"
@@ -2758,6 +2759,7 @@ void Maxwell3D::FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit
 
 void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split,
                               FrontState& fs, std::span<const u32> parameters) {
+    VideoCommon::DelayProbe::AtFrontMacro();
     const u32 method = fs.executing_macro;
     fs.executing_macro = 0;
     auto& engine = GetNativeMacroEngine();
@@ -3114,7 +3116,11 @@ struct Maxwell3D::FrontDirectCall : TuringMacroDirect::Context {
             if (fs.parameters.data() != call.parameters.data()) {
                 fs.parameters.assign(call.parameters.begin(), call.parameters.end());
             }
-            [[fallthrough]];
+            call.self->FrontDmaRead(*call.split, fs, call.macro_method, method, value);
+            // The words read were added to them, which may have moved them.
+            call.parameters = fs.parameters;
+            call.params = fs.parameters.data();
+            break;
         case FrontState::DmaRead:
             call.self->FrontDmaRead(*call.split, fs, call.macro_method, method, value);
             break;
@@ -3145,6 +3151,10 @@ namespace {
 void LogDirectMacro(std::span<const u32> code, u32 method, u32 start, size_t parameters,
                     const TuringMacroDirect::Program& program,
                     const TuringMacroDirect::Report& report) {
+    static u32 logged{};
+    if (++logged > 512) {
+        return; // Macros are uploaded over and over
+    }
     const auto effects = TuringMacroInterpreter::AnalyzeEffects(code, start);
     std::string words;
     for (const u32 pc : effects.instructions) {
@@ -3213,8 +3223,9 @@ struct Maxwell3D::DirectCheck {
             if (fs.fast_skip_mask[method] == 0 || now != value || shadow != value) {
                 expected.emplace_back(method, value);
             }
-            if (method == MAXWELL3D_REG_INDEX(shadow_ram_control)) {
-                comparable = false; // Writes after it go by another mode
+            if (method == MAXWELL3D_REG_INDEX(shadow_ram_control) ||
+                FrontState::IsDmaTrigger(method)) {
+                comparable = false; // Another mode from here on, or memory this run doesn't read
             }
             set(method, value);
             if (method >= FrontState::CbDataBase && method < FrontState::CbDataBase + 16) {
@@ -3326,6 +3337,12 @@ bool Maxwell3D::FrontRunDirect(VideoCommon::GpuSplit& split, FrontState& fs,
     if (program.entry == nullptr || parameters.size() < program.parameters ||
         (program.reads_dram && Nx2ListIndirect::HasFrontHolds())) [[unlikely]] {
         FrontMacros::Count(FrontMacros::g_other_calls);
+        if (static bool told{}; fs.direct->GaveUp() && !told) {
+            told = true;
+            LOG_WARNING(HW_GPU, "Macro direct: macros were uploaded between calls {} times, no "
+                                "more are compiled",
+                        TuringMacroDirect::MaxDiscards);
+        }
         return false;
     }
     if ((FrontMacros::Count(FrontMacros::g_direct_calls) & ((u64{1} << 26) - 1)) == 0)

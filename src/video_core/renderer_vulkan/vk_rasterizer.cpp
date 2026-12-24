@@ -69,6 +69,7 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_backx.h"
 #include "video_core/nx2_debug_control.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
@@ -191,6 +192,7 @@ struct RenderDraw {
 
     void operator()() {
         namespace Profile = VideoCommon::Nx2Profile;
+        VideoCommon::DelayProbe::At<VideoCommon::DelayProbe::Place::Render>();
         {
             const Profile::Scope scope{Profile::Zone::ConfigureDraw};
             pipeline->RecordPreparedBinding(binding);
@@ -797,6 +799,10 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                              return {seen.checks, seen.back_off, seen.back_running,
                                      seen.sibling_busy};
                          });
+    }
+    if (VideoCommon::DelayProbe::Switch<VideoCommon::DelayProbe::Place::Gpu>().On() ||
+        (ab_cycle && ab_cycle->Uses("EDEN_NX2_DELAY_GPU"))) {
+        scheduler.AddGpuDelay(memory_allocator_);
     }
     oot_performance_scale =
         Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
@@ -2550,6 +2556,7 @@ void RasterizerVulkan::ReportBackDrawCosts() {
 }
 
 void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
+    VideoCommon::DelayProbe::At<VideoCommon::DelayProbe::Place::Render>();
     namespace Profile = VideoCommon::Nx2Profile;
     Tegra::Engines::Maxwell3D& view = draw.engine->render_view_writes->View();
     VideoCommon::Nx2RenderView::Apply(view, draw.view);
@@ -2825,6 +2832,7 @@ bool RasterizerVulkan::RunDrawDebugHooks(bool is_indexed) {
 
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
+        VideoCommon::DelayProbe::At<VideoCommon::DelayProbe::Place::Back>();
         if (VideoCommon::GpuSplit::Unlends() && TryUnlendDraw(is_indexed, instance_count)) {
             return;
         }

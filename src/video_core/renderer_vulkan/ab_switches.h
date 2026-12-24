@@ -13,6 +13,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_front_macros.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
@@ -38,6 +39,13 @@ inline void HoldPins() {
                         : PinBackOnlySwitch().On() ? Common::PinHold::Back
                                                    : Common::PinHold::Plan);
 }
+
+/// Slows one part of a frame down (nx2_delay_probe.h). Any thread reads it, alone each time.
+/// Counted in microseconds.
+template <VideoCommon::DelayProbe::Place place>
+inline constexpr VideoCommon::AbCycle::Switch delay_switch{
+    VideoCommon::DelayProbe::SwitchNames[static_cast<size_t>(place)],
+    &VideoCommon::DelayProbe::Switch<place>, &VideoCommon::DelayProbe::AddedUs<place>};
 
 /// The switches EDEN_NX2_AB_CYCLE can flip in a running game. To add one, make it a LiveSwitch and
 /// add its line here. It may only be read by GPUBack and GPURender (FlipSwitches runs with both
@@ -97,6 +105,15 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_MACRO_DIRECT", &VideoCommon::FrontMacros::DirectSwitch,
         [] { return VideoCommon::FrontMacros::g_direct_calls.load(std::memory_order_relaxed); }},
+    // They only make it slower: for a plan that names them.
+    delay_switch<VideoCommon::DelayProbe::Place::Back>,
+    delay_switch<VideoCommon::DelayProbe::Place::Render>,
+    delay_switch<VideoCommon::DelayProbe::Place::Front>,
+    delay_switch<VideoCommon::DelayProbe::Place::Drains>,
+    delay_switch<VideoCommon::DelayProbe::Place::Lists>,
+    delay_switch<VideoCommon::DelayProbe::Place::Releases>,
+    delay_switch<VideoCommon::DelayProbe::Place::Reads>,
+    delay_switch<VideoCommon::DelayProbe::Place::Gpu>,
 };
 static_assert(ab_switches.size() <= 32);
 

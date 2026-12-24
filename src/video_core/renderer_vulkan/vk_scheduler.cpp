@@ -38,6 +38,7 @@
 #include "video_core/renderer_vulkan/color_compression.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
+#include "video_core/renderer_vulkan/vk_gpu_delay.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -333,14 +334,24 @@ void Scheduler::JoinActiveRecorders(std::source_location site) {
 }
 
 Scheduler::~Scheduler() {
-    if (trace_query_pool) {
+    if (trace_query_pool || gpu_delay) {
         WaitWorker();
         worker_thread.request_stop();
         worker_thread.join();
         if (trace_gpu_tick != 0) {
             master_semaphore->Wait(trace_gpu_tick);
         }
+        if (gpu_delay && gpu_delay->LastTick() != 0) {
+            master_semaphore->Wait(gpu_delay->LastTick());
+        }
     }
+}
+
+void Scheduler::AddGpuDelay(MemoryAllocator& allocator) {
+    WaitWorker(); // It looks for the delay at each submission.
+    gpu_delay = std::make_unique<GpuDelay>(device, allocator);
+    LOG_INFO(Render_Vulkan, "EDEN_NX2_DELAY_GPU counts only the time of its fills: its barriers and "
+                            "what it evicts from the GPU's caches cost more on top");
 }
 
 u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
@@ -1790,6 +1801,9 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         if (trace_work_pool) {
             trace_work = {};
             trace_pass = {};
+        }
+        if (gpu_delay) {
+            gpu_delay->Record(cmdbuf, signal_value, master_semaphore->KnownGpuTick());
         }
         cmdbuf.End();
         if (profile) {

@@ -35,6 +35,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_cmdpage_diag.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/texture_cache/util.h"
@@ -1315,6 +1316,9 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         }
         waited = (std::max)(VideoCore::AsyncReadback::Now() - wait_start, u64{1});
         VideoCore::AsyncReadback::CountHostWait(waited);
+        if (VideoCore::AsyncReadback::t_reading) {
+            DelayProbe::At<DelayProbe::Place::Reads>();
+        }
         lock.lock();
         if (resolved == 0 || resolved == ~u64{0}) {
             return waited;
@@ -1326,6 +1330,9 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         runtime.WaitForHostRead(tick);
         waited = (std::max)(VideoCore::AsyncReadback::Now() - wait_start, u64{1});
         VideoCore::AsyncReadback::CountHostWait(waited);
+        if (VideoCore::AsyncReadback::t_reading) {
+            DelayProbe::At<DelayProbe::Place::Reads>();
+        }
         lock.lock();
     }
     WriteReadDownloads(tick, VideoCore::AsyncReadback::t_reading

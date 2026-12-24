@@ -1920,6 +1920,7 @@ private:
 
     private:
         GpuSplit& split;
+        DrainSite site;
         Common::CriticalPath::WaitScope waiting;
     };
     Common::CriticalPath::PositionWatch front_watch;

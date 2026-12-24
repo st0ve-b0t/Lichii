@@ -39,6 +39,7 @@
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_back_idle_trace.h"
+#include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_profile.h"
@@ -1977,10 +1978,10 @@ void GpuSplit::RaisePlayed() {
     }
 }
 
-GpuSplit::FrontWaitTrace::FrontWaitTrace(GpuSplit& split_, DrainSite site, u64 target,
+GpuSplit::FrontWaitTrace::FrontWaitTrace(GpuSplit& split_, DrainSite site_, u64 target,
                                          bool on_engine)
-    : split{split_}, waiting{CriticalPath::Site::FrontDrain, target,
-                             static_cast<u16>(static_cast<u32>(site) + 1)} {
+    : split{split_}, site{site_}, waiting{CriticalPath::Site::FrontDrain, target,
+                                          static_cast<u16>(static_cast<u32>(site_) + 1)} {
     if (CriticalPath::Recording()) {
         split.front_watch.Begin(target, on_engine);
     }
@@ -1990,6 +1991,8 @@ GpuSplit::FrontWaitTrace::~FrontWaitTrace() {
     if (CriticalPath::Enabled()) {
         split.front_watch.End();
     }
+    waiting.Pause();
+    DelayProbe::AfterFrontWait(site);
 }
 
 void GpuSplit::StoreConsumed(u64 pos) {
