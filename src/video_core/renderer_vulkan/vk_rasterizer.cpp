@@ -51,6 +51,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/ocarina_camera.h"
+#include "video_core/renderer_vulkan/ab_switches.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/framebuffer_clear_layers.h"
@@ -762,6 +763,24 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         VideoCommon::GpuSplit::RenderThreadOn(), scheduler.BufferArenaEnabled(),
         Scheduler::DeviceSupportsRenderFollower(device));
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
+    if (const char* const plan = VideoCommon::AbCycle::Asked()) {
+        u32 base = 0;
+        for (size_t index = 0; index < ab_switches.size(); ++index) {
+            base |= ab_switches[index].get().On() ? 1U << index : 0U;
+        }
+        if (VideoCommon::Nx2Profile::Enabled()) {
+            LOG_WARNING(Render_Vulkan, "AB cycle | EDEN_NX2_GPU_PROFILE is on: it counts what the "
+                                       "switches would save while they are off, which makes them "
+                                       "look better than they are");
+        }
+        ab_cycle.emplace(VideoCommon::AbCycle::ParsePlan(
+                             std::string_view{plan} == "1" ? default_ab_plan : plan, ab_switches,
+                             ab_launch_only, base),
+                         ab_switches, VideoCommon::AbCycle::ReadOptions(),
+                         [](const std::string& line) {
+                             LOG_INFO(Render_Vulkan, "AB cycle | {}", line);
+                         });
+    }
     oot_performance_scale =
         Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
     any_draw_debug_active = std::getenv("EDEN_NX2_WINDOW_TRACE") != nullptr ||
@@ -934,6 +953,9 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().WatchRenderLocks({});
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(nullptr, nullptr);
+    if (ab_cycle) {
+        ab_cycle->Report("RESULTS at the end");
+    }
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
     scheduler.WaitWorker();
@@ -2489,7 +2511,7 @@ void RasterizerVulkan::ReportBackDrawCosts() {
             late->writes = late->hits = late->ranges_lost = 0;
         }
     }
-    counts = {.window_start = now};
+    counts = {.draws_before = counts.draws_before + counts.draws, .window_start = now};
 }
 
 void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
@@ -6797,11 +6819,40 @@ void RasterizerVulkan::TickFrame() {
         } else {
             gpu.RunOnBackThread([this] { TickFrameBackLight(); }, false);
         }
+        if (ab_cycle) {
+            gpu.RunOnBackThread(
+                [this, present_ns = VideoCommon::Nx2Profile::Now()] { TickAbCycle(present_ns); },
+                false);
+        }
         return;
     }
     RENDER_LEND(TickFrame())
     TickFrameRender();
     TickFrameBackFull();
+    if (ab_cycle) {
+        TickAbCycle(VideoCommon::Nx2Profile::Now());
+    }
+}
+
+void RasterizerVulkan::TickAbCycle(u64 present_ns) {
+    const auto& counts = VideoCommon::BackDrawCosts::g_counts;
+    const auto on = ab_cycle->Frame({
+        .present_ns = present_ns,
+        .draws = counts.draws_before + counts.draws,
+        .idle_ticks = VideoCommon::AbCycle::g_back_idle_ticks,
+        .ticks = VideoCommon::Nx2Profile::Ticks(),
+    });
+    if (!on) {
+        return;
+    }
+    // GPURender plays every packet built with the old settings first, then the back waits here.
+    VideoCommon::GpuSplit::Get().LendRender([this, on = *on] {
+        std::scoped_lock lock{buffer_cache.mutex};
+        FlipSwitches(ab_switches, on,
+                     {.uniforms = buffer_cache.DeferredKeep(), .vertex_input = recorded_input});
+        buffer_cache.SwitchesFlipped();
+        ab_cycle->Flipped();
+    });
 }
 
 bool RasterizerVulkan::AccelerateConditionalRendering() {

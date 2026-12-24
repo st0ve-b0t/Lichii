@@ -5,40 +5,43 @@
 
 #include <array>
 #include <cstddef>
-#include <cstdlib>
 
 #include "common/common_types.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/dirty_flags.h"
+#include "video_core/live_switch.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 
 namespace Vulkan {
 
-/// Whether an off-by-default draw switch is on (`name`=1).
-[[nodiscard]] inline bool DrawSwitchOn(const char* name) {
-    const char* const value = std::getenv(name);
-    return value != nullptr && value[0] == '1';
-}
-
 /// EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES=1: an unlent draw takes the image descriptors its pipeline
 /// resolved for the same handles in an earlier frame, not only in this one.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentImagesAcrossFramesSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES"};
+    return value;
+}
 [[nodiscard]] inline bool UnlentImagesAcrossFrames() {
-    static const bool on = DrawSwitchOn("EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES");
-    return on;
+    return UnlentImagesAcrossFramesSwitch().On();
 }
 
 /// EDEN_NX2_UNLENT_INPUT_DEDUP=1: an unlent draw that only moved its vertex buffers does not
 /// record the vertex input the command buffer already has.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentInputDedupSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_INPUT_DEDUP"};
+    return value;
+}
 [[nodiscard]] inline bool UnlentInputDedup() {
-    static const bool on = DrawSwitchOn("EDEN_NX2_UNLENT_INPUT_DEDUP");
-    return on;
+    return UnlentInputDedupSwitch().On();
 }
 
 /// EDEN_NX2_UNLENT_DYNAMIC_SKIP=1: an unlent draw with none of the flags UpdateDynamicStates reads
 /// leaves it at once.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentDynamicSkipSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_DYNAMIC_SKIP"};
+    return value;
+}
 [[nodiscard]] inline bool UnlentDynamicSkip() {
-    static const bool on = DrawSwitchOn("EDEN_NX2_UNLENT_DYNAMIC_SKIP");
-    return on;
+    return UnlentDynamicSkipSwitch().On();
 }
 
 /// The device features that decide which dirty flags UpdateDynamicStates reads.

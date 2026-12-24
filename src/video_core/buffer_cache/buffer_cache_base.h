@@ -330,6 +330,14 @@ public:
     /// Lightweight per-frame tick on GPUBack when GPURender composited unlent: updates per-frame
     /// tracking state without freeing buffers or touching the Vulkan scheduler.
     void TickFrameLight();
+
+    /// EDEN_NX2_AB_CYCLE, before and after it flips the switches (Vulkan::FlipSwitches).
+    [[nodiscard]] DeferredUniformKeep& DeferredKeep() noexcept {
+        return deferred_keep;
+    }
+    void SwitchesFlipped() noexcept {
+        track_deferred_keep = BackDrawCosts::BackUniformKeep() || Nx2Profile::Enabled();
+    }
     /// Whether TickFrame() must run parked on this frame (high memory, pending downloads/deaths).
     [[nodiscard]] bool NeedsFullFrameTick() const noexcept;
 
@@ -1655,7 +1663,7 @@ private:
     /// As uniform_keep, for the binds unlent draws leave to GPURender (EDEN_NX2_BACK_UNIFORM_KEEP).
     /// A rebind of a slot does not end it: Holds compares the range.
     DeferredUniformKeep deferred_keep;
-    const bool track_deferred_keep = BackDrawCosts::BackUniformKeep() || Nx2Profile::Enabled();
+    bool track_deferred_keep = BackDrawCosts::BackUniformKeep() || Nx2Profile::Enabled();
 
     struct EmptyUniformReuse {
         void Reset() noexcept {}
