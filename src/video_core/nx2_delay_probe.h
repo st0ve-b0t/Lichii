@@ -6,6 +6,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <thread>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 #include "common/common_types.h"
 #include "video_core/gpu_split.h"
@@ -26,7 +31,7 @@ enum class Place : u32 {
     Front,    ///< The split's front, at every 32nd 3D macro
     Drains,   ///< The front, after each wait for the back other than for command lists
     Lists,    ///< The front, after each wait for what the back writes into command lists
-    Releases, ///< The fencing thread, after each wait for the host GPU: semaphores it releases
+    Releases, ///< The fencing thread, before it releases what waited for the host GPU
     Reads,    ///< A guest thread, after each wait for a read-back
     Gpu,      ///< The host GPU, at the end of each submission (Vulkan::GpuDelay)
     Count,
@@ -36,8 +41,11 @@ inline constexpr size_t NumPlaces = static_cast<size_t>(Place::Count);
 
 /// Nanoseconds each time. Ocarina of Time's Kokiri Forest has 2,240 draws, 34,000 macros and 42
 /// submissions a frame: about 2 ms a frame for the back, GPURender, the front and the host GPU.
+/// Releases and reads get a long delay instead. Most of theirs lie beside the longest chain, so
+/// what counts is not the time added but the frame's growth in units of one delay: about how many
+/// such waits the chain holds one after the other. That has to stand out from the noise.
 inline constexpr std::array<u32, NumPlaces> DelayNs{
-    900, 900, 1'900, 200'000, 500'000, 200'000, 300'000, 48'000,
+    900, 900, 1'900, 200'000, 500'000, 1'000'000, 1'000'000, 48'000,
 };
 inline constexpr u32 MacrosPerDelay = 32;
 
@@ -65,13 +73,35 @@ template <Place place>
     return g_added_ns[static_cast<size_t>(place)].load(std::memory_order_relaxed) / 1000;
 }
 
-/// Keeps the thread busy, as its own work would.
-inline void Spin(Place place) noexcept {
+/// Whether a delay stands for a longer wait, not for more work: the thread then sleeps. The host
+/// GPU passing a fence later would keep the fencing thread from sleeping on its queue just as long,
+/// so that fences without work are queued behind it instead of running at once (FenceManager).
+[[nodiscard]] constexpr bool Sleeps(Place place) noexcept {
+    return place == Place::Releases || place == Place::Reads;
+}
+
+/// Leaves the core to its other thread for a moment.
+inline void Relax() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+    asm volatile("yield");
+#endif
+}
+
+inline void Delay(Place place) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     const auto end = start + std::chrono::nanoseconds{DelayNs[static_cast<size_t>(place)]};
     auto now = start;
+    if (Sleeps(place)) {
+        std::this_thread::sleep_until(end);
+        now = Clock::now();
+    }
     while (now < end) {
+        Relax();
         now = Clock::now();
     }
     Add(place, static_cast<u64>(
@@ -81,7 +111,7 @@ inline void Spin(Place place) noexcept {
 template <Place place>
 inline void At() {
     if (Switch<place>().On()) {
-        Spin(place);
+        Delay(place);
     }
 }
 
@@ -92,7 +122,7 @@ inline void AtFrontMacro() {
     }
     static thread_local u32 macros = 0;
     if (++macros % MacrosPerDelay == 0) {
-        Spin(Place::Front);
+        Delay(Place::Front);
     }
 }
 

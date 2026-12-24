@@ -350,6 +350,8 @@ Scheduler::~Scheduler() {
 void Scheduler::AddGpuDelay(MemoryAllocator& allocator) {
     WaitWorker(); // It looks for the delay at each submission.
     gpu_delay = std::make_unique<GpuDelay>(device, allocator);
+    LOG_INFO(Render_Vulkan, "EDEN_NX2_DELAY_GPU counts only the time of its fills: its barriers and "
+                            "what it evicts from the GPU's caches cost more on top");
 }
 
 u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,

@@ -580,14 +580,7 @@ private:
                 take_front();
             }
             if (!batch.front().fence->IsStubbed()) {
-                namespace Probe = VideoCommon::DelayProbe;
-                // A fence the host GPU passed long ago is late already.
-                const bool delay = Probe::Switch<Probe::Place::Releases>().On() &&
-                                   !IsFenceSignaled(batch.front().fence);
                 WaitFence(batch.front().fence);
-                if (delay) {
-                    Probe::Spin(Probe::Place::Releases);
-                }
             }
             const Common::CriticalPath::WorkScope releasing{
                 Common::CriticalPath::Site::FenceRelease};
@@ -597,6 +590,13 @@ private:
                        (fences.front()->IsStubbed() || IsFenceSignaled(fences.front()))) {
                     take_front();
                 }
+            }
+            if (VideoCommon::DelayProbe::Switch<VideoCommon::DelayProbe::Place::Releases>().On() &&
+                std::ranges::any_of(batch,
+                                    [](const Released& r) { return !r.fence->IsStubbed(); })) {
+                // Fences passed meanwhile wait for the next batch: each lands one to two delays
+                // late, never less.
+                VideoCommon::DelayProbe::Delay(VideoCommon::DelayProbe::Place::Releases);
             }
             if (!batch.empty()) {
                 VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);

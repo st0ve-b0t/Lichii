@@ -15,7 +15,9 @@ class Device;
 
 /// EDEN_NX2_DELAY_GPU (video_core/nx2_delay_probe.h): keeps the host GPU busy at the end of each
 /// submission by filling a buffer nothing reads. Timestamps around the fills tell how long they
-/// took, and with that how large the next ones have to be. The Vulkan worker's, once made.
+/// took, and with that how large the next ones have to be. Not in that time: the barrier before
+/// them, which lets nothing overlap the end of the submission, and what they evict from the GPU's
+/// caches. The Vulkan worker's, once made.
 class GpuDelay {
 public:
     static constexpr VkDeviceSize BufferBytes = VkDeviceSize{64} << 20;
