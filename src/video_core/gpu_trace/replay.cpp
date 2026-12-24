@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <limits>
-#include <thread>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +20,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "common/stb.h"
 #include "core/core.h"
@@ -28,9 +33,11 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_trace/read_ahead.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu_trace/replay.h"
 #include "video_core/gpu_trace/state.h"
+#include "video_core/gpu_trace/thread_times.h"
 #include "video_core/gpu_trace/trace_file.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
@@ -100,6 +107,73 @@ Tegra::FramebufferConfig ToConfig(const PresentLayer& layer) {
     return config;
 }
 
+constexpr std::array<std::pair<std::string_view, Pace>, 5> PaceNames{{
+    {"ordered", Pace::Ordered},
+    {"free", Pace::Free},
+    {"guest", Pace::Guest},
+    {"timed", Pace::Timed},
+    {"strict", Pace::Strict},
+}};
+
+/// Sets renderer settings by their names. Not which renderer or device: those are this machine's.
+void ApplySettings(const std::map<std::string, std::string>& wanted) {
+    for (const auto category :
+         {Settings::Category::Renderer, Settings::Category::RendererAdvanced,
+          Settings::Category::RendererHacks, Settings::Category::RendererExtensions}) {
+        for (auto* const setting : Settings::values.linkage.by_category[category]) {
+            const auto it = wanted.find(setting->GetLabel());
+            if (it == wanted.end() ||
+                setting->Id() == Settings::values.renderer_backend.Id() ||
+                setting->Id() == Settings::values.vulkan_device.Id()) {
+                continue;
+            }
+            setting->LoadString(it->second);
+        }
+    }
+}
+
+/// The presents the renderer composited, told by whichever thread did it.
+class Composited {
+public:
+    void Add() {
+        {
+            std::scoped_lock lock{mutex};
+            times.push_back(Clock::now());
+        }
+        cv.notify_all();
+    }
+
+    [[nodiscard]] bool WaitFor(size_t count, std::chrono::seconds limit) {
+        std::unique_lock lock{mutex};
+        return cv.wait_for(lock, limit, [&] { return times.size() >= count; });
+    }
+
+    [[nodiscard]] size_t Count() const {
+        std::scoped_lock lock{mutex};
+        return times.size();
+    }
+
+    [[nodiscard]] std::vector<Clock::time_point> Times() const {
+        std::scoped_lock lock{mutex};
+        return times;
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<Clock::time_point> times;
+};
+
+/// A picture the renderer is asked for, until it is written.
+struct Shot {
+    u32 index;
+    u32 width;
+    u32 height;
+    std::vector<u8> pixels;
+    std::promise<void> captured;
+    std::future<void> done = captured.get_future();
+};
+
 /// One replay: the trace's address spaces, channels and memory, brought up on a fresh System.
 class Replayer {
 public:
@@ -114,13 +188,25 @@ public:
 
 private:
     bool ReadSnapshot(std::string& error);
+    bool InitializeSystem(std::string& error);
+    bool ApplyStartMemory(const MemoryRecord& memory, std::string& error);
     bool BringUp(std::string& error);
     bool Stream(std::string& error);
     void Shutdown();
 
     bool ApplyBlob(const Record& record, std::string& error);
     const std::vector<u8>* FindBlob(const Hash& hash) const;
-    void WriteMemory(const MemoryRecord& record, const std::vector<u8>& bytes);
+    void WriteMemory(u64 physical, std::span<const u8> bytes);
+    bool Writes(Record&& record, std::string& error);
+    void GuestMark(const Record& record);
+    void GuestWait(const GuestWaitRecord& wait);
+    void GuestRead(const GuestReadRecord& read);
+    bool ReachSyncpoint(u32 id, u32 value);
+    void KeepTime(u64 recorded_ns);
+    void SetAnchor(u64 recorded_ns);
+    bool FinishShot(std::string& error);
+    void Measure();
+    nlohmann::json BenchSummary() const;
     void InvalidateDevice(u64 physical, u64 size);
     bool Submit(const Record& record, std::string& error);
     bool Present(const Record& record, std::string& error);
@@ -139,7 +225,11 @@ private:
     std::vector<SmmuMapRecord> smmu_maps;
     std::vector<ChannelRecord> channel_records;
     std::vector<Record> states;
-    std::vector<MemoryRecord> start_memory;
+    /// The last blob record of a snapshot, and where each blob is in guest memory: they are not kept
+    /// a second time.
+    Hash start_blob{};
+    std::vector<u8> start_bytes;
+    std::unordered_map<Hash, std::pair<u64, u64>, HashKey> start_copies;
     std::unordered_map<Hash, std::shared_ptr<const std::vector<u8>>, HashKey> blobs;
 
     std::unique_ptr<HeadlessWindow> window;
@@ -155,6 +245,37 @@ private:
     Clock::time_point last_frame;
     u32 presents = 0;
     bool stop = false;
+
+    std::shared_ptr<Composited> composited = std::make_shared<Composited>();
+    std::unique_ptr<Shot> shot;
+    std::vector<u64> submit_fences; ///< By submit, its fence in the GPU thread's queue
+    u64 anchor_recorded = 0;        ///< Timed: this recorded time was `anchor`
+    Clock::time_point anchor;
+    u64 mark_time = 0;
+
+    /// What the thread that stands in for the guest did since the warm-up, by kind.
+    enum Spent : size_t { InFlight, Waits, Reads, Progress, Sleeps, WritesAndSubmits, SpentCount };
+    static constexpr std::array<const char*, SpentCount> SpentNames{
+        "in_flight", "guest_waits", "guest_reads", "strict", "guest_time", "work"};
+    std::array<Clock::duration, SpentCount> spent{};
+    u32 timeouts = 0;
+    size_t measured_from = 0; ///< Composited presents when the measurement began, 0 before
+    size_t measured_to = 0;
+    std::map<std::string, ThreadTimes> threads_before;
+    std::map<std::string, ThreadTimes> threads_after;
+
+    class Timer {
+    public:
+        Timer(Replayer& replayer_, Spent kind_) : replayer{replayer_}, kind{kind_} {}
+        ~Timer() {
+            replayer.spent[kind] += Clock::now() - start;
+        }
+
+    private:
+        Replayer& replayer;
+        Spent kind;
+        Clock::time_point start = Clock::now();
+    };
 };
 
 bool Replayer::Run(std::string& error) {
@@ -169,6 +290,10 @@ bool Replayer::Run(std::string& error) {
     summary["trace"] = options.trace.filename().string();
     summary["program_id"] = fmt::format("{:016X}", program_id);
     summary["renderer"] = system.GPU().Renderer().GetDeviceVendor();
+    summary["pace"] = PaceName(options.pace);
+    if (options.bench) {
+        summary["bench"] = BenchSummary();
+    }
     summary["frames"] = frames;
     std::ofstream file{options.out / "frames.json"};
     file << summary.dump(2) << '\n';
@@ -206,6 +331,9 @@ bool Replayer::ReadSnapshot(std::string& error) {
                 return false;
             }
             program_id = std::stoull(config.value("program_id", std::string{"0"}), nullptr, 16);
+            if (!InitializeSystem(error)) {
+                return false;
+            }
             break;
         case RecordType::AddressSpace:
             if (!HasPayload(*record, sizeof(AddressSpaceRecord))) {
@@ -239,18 +367,29 @@ bool Replayer::ReadSnapshot(std::string& error) {
             states.push_back(std::move(*record));
             break;
         case RecordType::Blob:
-            if (!ApplyBlob(*record, error)) {
+            // Before format 3 the stream names the snapshot's blobs too.
+            if (reader.Version() < SplitBlobsVersion && !ApplyBlob(*record, error)) {
                 return false;
             }
+            if (!HasPayload(*record, sizeof(BlobRecord))) {
+                error = "short blob record";
+                return false;
+            }
+            start_blob = record->As<BlobRecord>().hash;
+            start_bytes = std::move(record->payload);
             break;
         case RecordType::Memory:
             if (!HasPayload(*record, sizeof(MemoryRecord))) {
                 error = "short memory record";
                 return false;
             }
-            start_memory.push_back(record->As<MemoryRecord>());
+            if (!ApplyStartMemory(record->As<MemoryRecord>(), error)) {
+                return false;
+            }
             break;
         case RecordType::SnapshotEnd:
+            start_bytes = {};
+            start_copies.clear();
             return true;
         default:
             error = fmt::format("record type {} before the snapshot's end",
@@ -262,18 +401,59 @@ bool Replayer::ReadSnapshot(std::string& error) {
     return false;
 }
 
-bool Replayer::BringUp(std::string& error) {
-    if (config.is_null()) {
-        error = "the trace has no config record";
+/// Copies a part of the start content to guest memory, from the blob before it or from where an
+/// equal one went.
+bool Replayer::ApplyStartMemory(const MemoryRecord& memory, std::string& error) {
+    if (!powered) {
+        error = "memory before the config record";
+        return false;
+    }
+    auto& backing = system.DeviceMemory().buffer;
+    if (memory.physical_address > backing.BackingSize() ||
+        memory.size > backing.BackingSize() - memory.physical_address) {
+        error = fmt::format("memory at {:#x} is outside guest memory", memory.physical_address);
+        return false;
+    }
+    u8* const base = backing.BackingBasePointer();
+    const std::span<const u8> blob =
+        start_bytes.empty() ? std::span<const u8>{}
+                            : std::span<const u8>{start_bytes}.subspan(sizeof(BlobRecord));
+    if (memory.hash == start_blob && memory.size == blob.size()) {
+        std::memcpy(base + memory.physical_address, blob.data(), blob.size());
+        start_copies.try_emplace(memory.hash, memory.physical_address, memory.size);
+        return true;
+    }
+    const auto it = start_copies.find(memory.hash);
+    if (it == start_copies.end() || it->second.second != memory.size) {
+        error = "a memory record names a missing blob";
+        return false;
+    }
+    std::memmove(base + memory.physical_address, base + it->second.first, memory.size);
+    return true;
+}
+
+bool Replayer::InitializeSystem(std::string& error) {
+    if (powered) {
+        error = "the trace has two config records";
         return false;
     }
     const bool switch2 = config.value("switch2", true);
-    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    if (options.pace != Pace::Ordered && config.contains("settings")) {
+        ApplySettings(config["settings"].get<std::map<std::string, std::string>>());
+        // Every run draws all of a frame, also before the pipelines are built.
+        Settings::values.use_asynchronous_shaders.SetValue(false);
+        Settings::values.vsync_mode.SetValue(Settings::VSyncMode::Immediate);
+    } else {
+        Settings::values.resolution_setup.SetValue(Settings::ResolutionSetup::Res1X);
+    }
+    ApplySettings({options.settings.begin(), options.settings.end()});
+    Settings::values.renderer_backend.SetValue(options.null_renderer
+                                                   ? Settings::RendererBackend::Null
+                                                   : Settings::RendererBackend::Vulkan);
     Settings::values.use_asynchronous_gpu_emulation.SetValue(true);
     Settings::values.use_multi_core.SetValue(false);
     Settings::values.memory_layout_mode.SetValue(
         static_cast<Settings::MemoryLayout>(config.value("memory_layout", 0)));
-    Settings::values.resolution_setup.SetValue(Settings::ResolutionSetup::Res1X);
     Settings::SetCurrentProgramID(program_id);
     Settings::SetCurrentProgramIsSwitch2(switch2);
 
@@ -293,21 +473,19 @@ bool Replayer::BringUp(std::string& error) {
     }
     powered = true;
 
-    auto& backing = system.DeviceMemory().buffer;
-    for (const MemoryRecord& memory : start_memory) {
-        const auto* bytes = FindBlob(memory.hash);
-        if (bytes == nullptr || bytes->size() != memory.size) {
-            error = "a memory record names a missing blob";
-            return false;
-        }
-        if (memory.physical_address + memory.size > backing.BackingSize()) {
-            error = fmt::format("memory at {:#x} is outside guest memory", memory.physical_address);
-            return false;
-        }
-        std::memcpy(backing.BackingBasePointer() + memory.physical_address, bytes->data(),
-                    bytes->size());
+    return true;
+}
+
+bool Replayer::BringUp(std::string& error) {
+    if (!powered) {
+        error = "the trace has no config record";
+        return false;
     }
-    start_memory.clear();
+    const bool in_guest_order = config.value("guest_order", false);
+    if (!in_guest_order && options.pace != Pace::Ordered && options.pace != Pace::Free) {
+        error = "this pace needs a trace recorded in guest order (EDEN_NX2_GPU_TRACE_GUEST_ORDER=1)";
+        return false;
+    }
 
     // The SMMU translates through a process page table: one whose addresses are physical offsets.
     process = std::make_unique<Kernel::KProcess>(system.Kernel());
@@ -399,9 +577,12 @@ void Replayer::MapSmmu(const SmmuMapRecord& map) {
     auto* const base = system.DeviceMemory().buffer.BackingBasePointer();
     for (u64 offset = 0; offset < map.size; offset += PageSize) {
         const u64 physical = map.physical_address + offset;
-        table.entries.GetAndFault(physical >> PageBits)
-            .Store(false, Common::PageType::Memory, 1, reinterpret_cast<uintptr_t>(base));
         auto& pages = device_pages[physical >> PageBits];
+        if (pages.empty()) {
+            // Not again for another device page: the caches may watch it by now.
+            table.entries.GetAndFault(physical >> PageBits)
+                .Store(false, Common::PageType::Memory, 1, reinterpret_cast<uintptr_t>(base));
+        }
         const u64 device_page = (map.device_address + offset) >> PageBits;
         if (std::ranges::find(pages, device_page) == pages.end()) {
             pages.push_back(device_page);
@@ -429,13 +610,151 @@ void Replayer::InvalidateDevice(u64 physical, u64 size) {
     }
 }
 
-void Replayer::WriteMemory(const MemoryRecord& record, const std::vector<u8>& bytes) {
-    u8* const pointer =
-        system.DeviceMemory().buffer.BackingBasePointer() + record.physical_address;
+/// On the GPU threads, in order: writes for the guest CPU.
+void Replayer::WriteMemory(u64 physical, std::span<const u8> bytes) {
+    u8* const pointer = system.DeviceMemory().buffer.BackingBasePointer() + physical;
     std::memcpy(pointer, bytes.data(), bytes.size());
-    // The replay writes for the guest CPU: a recording of the replay sees it as one.
+    // A recording of the replay sees it as a CPU write.
     NoteCpuWrite(pointer, bytes.size());
-    InvalidateDevice(record.physical_address, record.size);
+    InvalidateDevice(physical, bytes.size());
+}
+
+bool Replayer::Writes(Record&& record, std::string& error) {
+    size_t offset = sizeof(WritesRecord);
+    const auto header =
+        HasPayload(record, offset) ? record.As<WritesRecord>() : WritesRecord{~0u, ~0u};
+    const auto ranges = Array<WrittenRange>(record, offset, header.range_count);
+    const auto words = Array<u32>(record, offset, header.word_count);
+    const u64 limit = system.DeviceMemory().buffer.BackingSize();
+    u64 total = 0;
+    bool fits = ranges.size() == header.range_count && words.size() == header.word_count;
+    for (const WrittenRange& range : ranges) {
+        total += range.words;
+        fits &= (u64{range.word} + range.words) * sizeof(u32) <= limit;
+    }
+    if (!fits || total != words.size()) {
+        error = "a writes record is short or lies outside guest memory";
+        return false;
+    }
+    const auto for_each = [](std::span<const WrittenRange> each, const u32* source, auto&& write) {
+        for (const WrittenRange& range : each) {
+            write(u64{range.word} * sizeof(u32),
+                  std::span<const u8>{reinterpret_cast<const u8*>(source),
+                                      u64{range.words} * sizeof(u32)});
+            source += range.words;
+        }
+    };
+    if (options.pace != Pace::Ordered) {
+        // As a guest thread stores it, through the page table the caches mark their pages in.
+        const Timer timer{*this, WritesAndSubmits};
+        auto& memory = process->GetMemory();
+        for_each(ranges, words.data(), [&memory](u64 physical, std::span<const u8> bytes) {
+            memory.WriteBlock(physical, bytes.data(), bytes.size());
+        });
+        return true;
+    }
+    // Before later reads: the split's front may parse the next list from this memory.
+    system.GPU().RunInOrder(
+        [this, ranges, words, for_each, kept = std::make_shared<Record>(std::move(record))] {
+            for_each(ranges, words.data(), [this](u64 physical, std::span<const u8> bytes) {
+                WriteMemory(physical, bytes);
+            });
+        },
+        true);
+    return true;
+}
+
+/// Waits, some seconds at most, until a guest syncpoint has a value.
+bool Replayer::ReachSyncpoint(u32 id, u32 value) {
+    auto& syncpoints = system.Host1x().GetSyncpointManager();
+    if (id >= Tegra::Host1x::SyncpointManager::NUM_MAX_SYNCPOINTS ||
+        syncpoints.IsReadyGuest(id, value)) {
+        return true;
+    }
+    auto reached = std::make_shared<std::promise<void>>();
+    auto done = reached->get_future();
+    syncpoints.RegisterGuestAction(id, value, [reached] { reached->set_value(); });
+    if (done.wait_for(std::chrono::seconds{10}) == std::future_status::ready) {
+        return true;
+    }
+    if (timeouts++ == 0) {
+        LOG_ERROR(HW_GPU, "GPU trace: syncpoint {} is at {}, never at {} as when recorded", id,
+                  syncpoints.GetGuestSyncpointValue(id), value);
+    }
+    return false;
+}
+
+/// Timed: sleeps until as long after the last wait as the guest took.
+void Replayer::KeepTime(u64 recorded_ns) {
+    if (options.pace != Pace::Timed || recorded_ns <= anchor_recorded) {
+        return;
+    }
+    const Timer timer{*this, Sleeps};
+    const auto until = anchor + std::chrono::nanoseconds{recorded_ns - anchor_recorded};
+    constexpr auto Late = std::chrono::microseconds{100};
+    if (until - Clock::now() > Late) {
+        std::this_thread::sleep_until(until - Late);
+    }
+    while (Clock::now() < until) {
+        std::this_thread::yield();
+    }
+}
+
+void Replayer::SetAnchor(u64 recorded_ns) {
+    anchor_recorded = recorded_ns;
+    anchor = Clock::now();
+}
+
+void Replayer::GuestMark(const Record& record) {
+    if (!HasPayload(record, sizeof(GuestMarkRecord))) {
+        return;
+    }
+    const auto& mark = record.As<GuestMarkRecord>();
+    mark_time = mark.time_ns;
+    KeepTime(mark.time_ns);
+    if (options.pace != Pace::Strict) {
+        return;
+    }
+    const Timer timer{*this, Progress};
+    const u32 done = std::min(mark.submits_done, static_cast<u32>(submit_fences.size()));
+    if (done != 0) {
+        const auto& commands = Common::Nx2Activity::g_gpu.commands_done;
+        const auto limit = Clock::now() + std::chrono::seconds{10};
+        while (commands.load(std::memory_order_acquire) < submit_fences[done - 1]) {
+            if (Clock::now() > limit) {
+                ++timeouts;
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
+    size_t offset = sizeof(GuestMarkRecord);
+    for (const PresentFence& moved : Array<PresentFence>(record, offset, mark.syncpoint_count)) {
+        (void)ReachSyncpoint(static_cast<u32>(moved.id), moved.value);
+    }
+}
+
+void Replayer::GuestWait(const GuestWaitRecord& wait) {
+    if (options.pace == Pace::Free) {
+        return;
+    }
+    {
+        const Timer timer{*this, Waits};
+        (void)ReachSyncpoint(wait.syncpoint, wait.value);
+    }
+    SetAnchor(wait.time_ns);
+}
+
+void Replayer::GuestRead(const GuestReadRecord& read) {
+    if (options.pace == Pace::Free) {
+        return;
+    }
+    KeepTime(read.time_ns);
+    {
+        const Timer timer{*this, Reads};
+        (void)system.GPU().OnCPURead(read.device_address, read.size);
+    }
+    SetAnchor(read.time_ns);
 }
 
 bool Replayer::Submit(const Record& record, std::string& error) {
@@ -474,7 +793,11 @@ bool Replayer::Submit(const Record& record, std::string& error) {
         list.submitted_words.push_back(Tegra::CommandHeader{word});
     }
     list.deferred_entries.assign(deferred.begin(), deferred.end());
+    const Timer timer{*this, WritesAndSubmits};
     system.GPU().PushGPUEntries(it->second->bind_id, std::move(list));
+    // Another thread may have queued a command behind it: then this is a little late.
+    submit_fences.push_back(
+        Common::Nx2Activity::g_gpu.commands_queued.load(std::memory_order_acquire));
     return true;
 }
 
@@ -515,35 +838,78 @@ bool Replayer::Present(const Record& record, std::string& error) {
     }
 
     if (!options.record.empty() && presents == options.record_from) {
-        RecordOptions recording{options.record, options.record_presents != 0
-                                                    ? options.record_presents
-                                                    : std::numeric_limits<u32>::max()};
+        RecordOptions recording{.path = options.record,
+                                .presents = options.record_presents != 0
+                                                ? options.record_presents
+                                                : std::numeric_limits<u32>::max(),
+                                .max_bytes = 0,
+                                .guest_order = options.record_guest_order};
         if (!RequestRecording(recording, error)) {
             return false;
         }
     }
-    // A composite runs at the GPU thread's next tick, which can come before commands still
-    // queued: let those finish first, as they had when the present was recorded.
-    std::promise<void> drained;
-    system.GPU().RunInOrder([&drained] { drained.set_value(); });
-    drained.get_future().wait();
+    if (options.pace == Pace::Ordered) {
+        // A composite runs at the GPU thread's next tick, which can come before commands still
+        // queued: let those finish first, as they had when the present was recorded.
+        std::promise<void> drained;
+        system.GPU().RunInOrder([&drained] { drained.set_value(); });
+        drained.get_future().wait();
+    } else {
+        // The renderer takes one picture request at a time.
+        const u32 ahead = options.bench ? std::max(options.in_flight, 1u) : 1;
+        if (presents >= ahead) {
+            const Timer timer{*this, InFlight};
+            if (!composited->WaitFor(presents + 1 - ahead, std::chrono::seconds{120})) {
+                error = fmt::format("present {} was never composited", presents - ahead);
+                return false;
+            }
+        }
+        SetAnchor(mark_time);
+    }
+    if (!FinishShot(error)) {
+        return false;
+    }
+    if (options.bench) {
+        Measure();
+    } else {
+        shot = std::make_unique<Shot>();
+        shot->index = presents;
+        shot->width = width;
+        shot->height = height;
+        shot->pixels.resize(size_t{width} * height * 4);
+        system.GPU().Renderer().RequestScreenshot(
+            shot->pixels.data(), [pending = shot.get()](bool) { pending->captured.set_value(); },
+            Layout::DefaultFrameLayout(width, height));
+    }
+    system.GPU().RequestComposite(std::move(configs), std::move(nv_fences),
+                                  [counter = composited] { counter->Add(); });
+    if (options.pace == Pace::Ordered && !FinishShot(error)) {
+        return false;
+    }
+    ++presents;
+    if (options.max_frames != 0 && presents >= options.max_frames) {
+        stop = true;
+    }
+    return true;
+}
 
-    std::vector<u8> pixels(size_t{width} * height * 4);
-    std::promise<bool> captured;
-    auto done = captured.get_future();
-    system.GPU().Renderer().RequestScreenshot(
-        pixels.data(), [&captured](bool) { captured.set_value(true); },
-        Layout::DefaultFrameLayout(width, height));
-    system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
-    if (done.wait_for(std::chrono::seconds{120}) != std::future_status::ready) {
-        error = fmt::format("present {} was never composited", presents);
+/// Waits for the picture asked for and writes it.
+bool Replayer::FinishShot(std::string& error) {
+    if (!shot) {
+        return true;
+    }
+    if (shot->done.wait_for(std::chrono::seconds{120}) != std::future_status::ready) {
+        error = fmt::format("present {} was never composited", shot->index);
+        // The renderer may still write to it.
+        (void)shot.release();
         return false;
     }
     const auto now = Clock::now();
+    auto& pixels = shot->pixels;
     for (size_t i = 0; i < pixels.size(); i += 4) {
         std::swap(pixels[i], pixels[i + 2]);
     }
-    const std::string name = fmt::format("frame-{:04}.png", presents);
+    const std::string name = fmt::format("frame-{:04}.png", shot->index);
     const auto path = options.out / name;
     std::vector<u8> png;
     const auto append = [](void* context, void* data, int size) {
@@ -552,37 +918,98 @@ bool Replayer::Present(const Record& record, std::string& error) {
         out.insert(out.end(), bytes, bytes + size);
     };
     std::ofstream file{path, std::ios::binary};
-    if (stbi_write_png_to_func(append, &png, static_cast<int>(width), static_cast<int>(height), 4,
-                               pixels.data(), static_cast<int>(width * 4)) == 0 ||
+    if (stbi_write_png_to_func(append, &png, static_cast<int>(shot->width),
+                               static_cast<int>(shot->height), 4, pixels.data(),
+                               static_cast<int>(shot->width * 4)) == 0 ||
         !file.write(reinterpret_cast<const char*>(png.data()),
                     static_cast<std::streamsize>(png.size()))) {
         error = "can't write " + path.string();
         return false;
     }
     frames.push_back({
-        {"index", presents},
+        {"index", shot->index},
         {"file", name},
-        {"width", width},
-        {"height", height},
+        {"width", shot->width},
+        {"height", shot->height},
         {"hash", HashString(HashBytes(pixels))},
         {"ms", std::chrono::duration<double, std::milli>(now - last_frame).count()},
     });
     last_frame = now;
-    ++presents;
-    if (options.max_frames != 0 && presents >= options.max_frames) {
-        stop = true;
-    }
+    shot.reset();
     return true;
+}
+
+/// Before each present: starts the measurement once the warm-up's presents were composited.
+void Replayer::Measure() {
+    if (measured_from == 0 && composited->Count() > options.warmup) {
+        spent = {};
+        threads_before = ReadThreadTimes();
+        measured_from = composited->Count();
+    }
+}
+
+nlohmann::json Replayer::BenchSummary() const {
+    nlohmann::json result;
+    result["in_flight"] = options.in_flight;
+    result["warmup"] = options.warmup;
+    result["timeouts"] = timeouts;
+    const auto times = composited->Times();
+    if (measured_from == 0 || measured_to <= measured_from) {
+        result["error"] = "the trace has too few presents behind the warm-up";
+        return result;
+    }
+    std::vector<double> ms;
+    for (size_t i = measured_from; i < measured_to; ++i) {
+        ms.push_back(std::chrono::duration<double, std::milli>(times[i] - times[i - 1]).count());
+    }
+    result["frame_ms"] = ms;
+    const double count = static_cast<double>(ms.size());
+    result["presents"] = ms.size();
+    result["mean_ms"] = std::chrono::duration<double, std::milli>(times[measured_to - 1] -
+                                                                  times[measured_from - 1])
+                            .count() /
+                        count;
+    std::ranges::sort(ms);
+    result["p50_ms"] = ms[ms.size() / 2];
+    result["p95_ms"] = ms[std::min(ms.size() - 1, ms.size() * 95 / 100)];
+    for (size_t i = 0; i < SpentCount; ++i) {
+        result["guest_ms"][SpentNames[i]] =
+            std::chrono::duration<double, std::milli>(spent[i]).count() / count;
+    }
+    // By thread name, in ms a frame. The GPU threads poll while they wait, which counts as time on
+    // a core: EDEN_NX2_GPU_PROFILE and EDEN_NX2_CRITICAL_PATH tell the two apart in the log.
+    nlohmann::json threads = nlohmann::json::object();
+    for (const auto& [name, after] : threads_after) {
+        const auto it = threads_before.find(name);
+        const ThreadTimes before = it != threads_before.end() ? it->second : ThreadTimes{};
+        // Threads of the name may have ended meanwhile.
+        const auto per_frame = [count](u64 from, u64 to) {
+            return to > from ? static_cast<double>(to - from) / 1e6 / count : 0.0;
+        };
+        const double cpu = per_frame(before.cpu_ns, after.cpu_ns);
+        if (cpu >= 0.005) {
+            threads[name] = {{"cpu_ms", cpu},
+                             {"ready_ms", per_frame(before.ready_ns, after.ready_ns)}};
+        }
+    }
+    result["threads"] = threads;
+    return result;
 }
 
 bool Replayer::Stream(std::string& error) {
     auto& gpu = system.GPU();
+    std::optional<ReadAhead> read_ahead;
+    if (options.pace != Pace::Ordered) {
+        read_ahead.emplace(reader, options.read_ahead);
+        read_ahead->WaitUntilFull();
+    }
+    SetAnchor(0);
     while (!stop) {
         if (gpu.HasSyncRequestFailed()) {
             error = "GPU sync request failed while replaying";
             return false;
         }
-        auto record = reader.Next();
+        auto record = read_ahead ? read_ahead->Next() : reader.Next();
         if (!record) {
             error = reader.Error().empty() ? "the trace has no end record" : reader.Error();
             return false;
@@ -609,11 +1036,38 @@ bool Replayer::Stream(std::string& error) {
                 error = "a memory record names a missing blob or lies outside guest memory";
                 return false;
             }
+            if (options.pace != Pace::Ordered) {
+                process->GetMemory().WriteBlock(memory.physical_address, it->second->data(),
+                                                it->second->size());
+                break;
+            }
             // Before later reads: the split's front may parse the next list from this memory.
-            gpu.RunInOrder([this, memory, bytes = it->second] { WriteMemory(memory, *bytes); },
+            gpu.RunInOrder([this, memory, bytes = it->second] {
+                               WriteMemory(memory.physical_address, *bytes);
+                           },
                            true);
             break;
         }
+        case RecordType::Writes:
+            if (!Writes(std::move(*record), error)) {
+                return false;
+            }
+            break;
+        case RecordType::GuestMark:
+            if (options.pace != Pace::Ordered) {
+                GuestMark(*record);
+            }
+            break;
+        case RecordType::GuestWait:
+            if (options.pace != Pace::Ordered && HasPayload(*record, sizeof(GuestWaitRecord))) {
+                GuestWait(record->As<GuestWaitRecord>());
+            }
+            break;
+        case RecordType::GuestRead:
+            if (options.pace != Pace::Ordered && HasPayload(*record, sizeof(GuestReadRecord))) {
+                GuestRead(record->As<GuestReadRecord>());
+            }
+            break;
         case RecordType::GmmuMap: {
             if (!HasPayload(*record, sizeof(GmmuMapRecord))) {
                 error = "short GMMU map record";
@@ -676,6 +1130,17 @@ bool Replayer::Stream(std::string& error) {
             break;
         }
     }
+    if (!FinishShot(error)) {
+        return false;
+    }
+    if (options.bench) {
+        if (!composited->WaitFor(presents, std::chrono::seconds{120})) {
+            error = "the last present was never composited";
+            return false;
+        }
+        measured_to = composited->Count();
+        threads_after = ReadThreadTimes();
+    }
     if (!gpu.WaitForIdle()) {
         error = "GPU sync request failed while replaying";
         return false;
@@ -713,6 +1178,15 @@ void Replayer::Shutdown() {
     }
 }
 } // Anonymous namespace
+
+std::optional<Pace> ParsePace(std::string_view name) {
+    const auto it = std::ranges::find(PaceNames, name, &decltype(PaceNames)::value_type::first);
+    return it != PaceNames.end() ? std::optional{it->second} : std::nullopt;
+}
+
+std::string_view PaceName(Pace pace) {
+    return std::ranges::find(PaceNames, pace, &decltype(PaceNames)::value_type::second)->first;
+}
 
 bool Replay(Core::System& system, const ReplayOptions& options, std::string& error) {
     Replayer replayer{system, options};

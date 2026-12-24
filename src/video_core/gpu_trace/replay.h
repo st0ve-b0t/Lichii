@@ -4,7 +4,11 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 
@@ -13,6 +17,24 @@ class System;
 }
 
 namespace VideoCommon::GpuTrace {
+
+/// When the replay does what the guest did.
+enum class Pace {
+    /// One thing at a time: each write and present waits for the GPU threads. For frames.
+    Ordered,
+    /// As fast as it goes, at most ReplayOptions::in_flight presents ahead.
+    Free,
+    /// Free, and behind the waits and reads of GPU results the guest's threads made.
+    Guest,
+    /// Guest, and as long after each wait as the guest took then.
+    Timed,
+    /// Guest, and never earlier in the GPU's progress than it was recorded. No write can come too
+    /// early, but the GPU runs with less work ahead of it than in the game.
+    Strict,
+};
+
+[[nodiscard]] std::optional<Pace> ParsePace(std::string_view name);
+[[nodiscard]] std::string_view PaceName(Pace pace);
 
 struct ReplayOptions {
     std::filesystem::path trace;
@@ -25,6 +47,20 @@ struct ReplayOptions {
     std::filesystem::path record;
     u32 record_from = 0;
     u32 record_presents = 0;
+    bool record_guest_order = false;
+
+    Pace pace = Pace::Ordered;
+    /// Presents the guest may be ahead of the composited ones.
+    u32 in_flight = 2;
+    /// Times the frames after `warmup` and writes no pictures.
+    bool bench = false;
+    u32 warmup = 60;
+    /// No host GPU and no GPU split: only the front's work. GPU results are missing.
+    bool null_renderer = false;
+    /// Uncompressed bytes of the trace read ahead of the replay.
+    u64 read_ahead = u64{1} << 30;
+    /// Renderer settings by name, over the recorded ones (those only count when not Ordered).
+    std::vector<std::pair<std::string, std::string>> settings;
 };
 
 /// Replays a GPU trace without a window: restores the snapshot, feeds the recorded records

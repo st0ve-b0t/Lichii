@@ -96,7 +96,7 @@ std::vector<u32> Image(u32 seed) {
     return tiled;
 }
 
-void Present(Writer& writer, u64 offset, u64 time_ns) {
+void Present(Writer& writer, u64 offset, u64 time_ns, std::span<const PresentFence> fences = {}) {
     PresentLayer layer{};
     layer.address = DeviceBase + offset;
     layer.width = Width;
@@ -107,16 +107,19 @@ void Present(Writer& writer, u64 offset, u64 time_ns) {
     layer.crop_bottom = static_cast<s32>(Height);
     layer.layer_stack_mask = 1;
     layer.native_tiling = 1;
-    const PresentRecord header{time_ns, 1, 0};
-    const std::array<std::span<const u8>, 2> parts{
+    const PresentRecord header{time_ns, 1, static_cast<u32>(fences.size())};
+    const std::array<std::span<const u8>, 3> parts{
         std::span<const u8>{reinterpret_cast<const u8*>(&header), sizeof(header)},
-        std::span<const u8>{reinterpret_cast<const u8*>(&layer), sizeof(layer)}};
+        std::span<const u8>{reinterpret_cast<const u8*>(&layer), sizeof(layer)},
+        std::span<const u8>{reinterpret_cast<const u8*>(fences.data()), fences.size_bytes()}};
     writer.Write(RecordType::Present, parts);
 }
 
 /// The commands go to memory first (a CPU write), as a game writes them.
-void Submit(Writer& writer, u64 offset, const Commands& commands) {
-    writer.WriteMemory(PhysicalBase + offset, AsBytes(commands.words));
+void Submit(Writer& writer, u64 offset, const Commands& commands, bool write = true) {
+    if (write) {
+        writer.WriteMemory(PhysicalBase + offset, AsBytes(commands.words));
+    }
     Tegra::CommandListHeader entry{};
     entry.addr.Assign(GpuBase + offset);
     entry.size.Assign(commands.words.size());
@@ -128,10 +131,11 @@ void Submit(Writer& writer, u64 offset, const Commands& commands) {
 }
 
 /// The config, one address space mapping the whole sample memory and one channel.
-void WriteSampleSnapshot(Writer& writer) {
+void WriteSampleSnapshot(Writer& writer, bool guest_order = false) {
     const nlohmann::json config{
         {"program_id", "0400000000000001"}, {"switch2", true},  {"synthetic", true},
         {"memory_layout", 0},               {"width", Width},   {"height", Height},
+        {"guest_order", guest_order},
     };
     const std::string text = config.dump();
     writer.Write(RecordType::Config, AsBytes(text));
@@ -144,9 +148,9 @@ void WriteSampleSnapshot(Writer& writer) {
     writer.Write(RecordType::SnapshotEnd, std::span<const u8>{});
 }
 
-Commands BindTarget() {
+Commands BindTarget(u64 offset = TargetOffset) {
     Commands commands;
-    const u64 address = GpuBase + TargetOffset;
+    const u64 address = GpuBase + offset;
     commands.Method(MAXWELL3D_REG_INDEX(rt),
                     {static_cast<u32>(address >> 32), static_cast<u32>(address), Width, Height,
                      static_cast<u32>(Tegra::RenderTargetFormat::A8B8G8R8_UNORM),
@@ -372,6 +376,33 @@ Commands DrawFrame(u32 frame) {
     u32 seed = 0x9e3779b9u * (frame + 1);
     return DrawFrame(frame, 0, DrawsPerFrame, seed);
 }
+
+// The game sample: what a frame uses is not touched before the GPU is done with it.
+constexpr u32 GameBuffers = 3;
+constexpr u32 GameSyncpoint = 10;
+constexpr u64 GamePushOffset = 0x400000;
+constexpr u64 GamePushSize = 0x100000;
+constexpr u64 GameDataStep = 0x2000;
+constexpr u64 GameTargetStep = 0x40000;
+
+/// A guest mark and a Writes record of the ranges.
+void GuestWrites(Writer& writer, u64 time_ns,
+                 std::initializer_list<std::pair<u64, std::span<const u8>>> writes) {
+    writer.WritePod(RecordType::GuestMark, GuestMarkRecord{time_ns, 0, 0});
+    std::vector<WrittenRange> ranges;
+    std::vector<u8> bytes;
+    for (const auto& [offset, content] : writes) {
+        ranges.push_back({static_cast<u32>((PhysicalBase + offset) / sizeof(u32)),
+                          static_cast<u32>(content.size() / sizeof(u32))});
+        bytes.insert(bytes.end(), content.begin(), content.end());
+    }
+    const WritesRecord header{static_cast<u32>(ranges.size()),
+                              static_cast<u32>(bytes.size() / sizeof(u32))};
+    const std::array<std::span<const u8>, 3> parts{
+        std::span<const u8>{reinterpret_cast<const u8*>(&header), sizeof(header)}, AsBytes(ranges),
+        bytes};
+    writer.Write(RecordType::Writes, parts);
+}
 } // Anonymous namespace
 
 bool WriteSampleTrace(const std::filesystem::path& path) {
@@ -420,6 +451,66 @@ bool WriteDrawSampleTrace(const std::filesystem::path& path) {
     for (u32 frame = 0; frame < DrawFrames; ++frame) {
         Submit(writer, PushOffset + frame * FramePushSize, DrawFrame(frame));
         Present(writer, TargetOffset, Frame * (frame + 1));
+    }
+    return writer.Finish();
+}
+
+bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 draws) {
+    Writer writer{path};
+    if (!writer.IsOpen()) {
+        return false;
+    }
+    draws = std::clamp(draws, 8u, 10'000u);
+    WriteSampleSnapshot(writer, true);
+    constexpr u32 Parts = 8;
+    constexpr u64 Frame = 16'666'667;
+    GuestWrites(writer, 0,
+                {{VertexProgramOffset, Program(VertexProgram, false)},
+                 {PixelProgramOffset, Program(PixelProgram, true)}});
+    for (u32 frame = 0; frame < frames; ++frame) {
+        const u32 buffer = frame % GameBuffers;
+        const u64 target = TargetOffset + buffer * GameTargetStep;
+        const u64 data = buffer * GameDataStep;
+        const u64 start = Frame * frame;
+        // Frame N reaches N + 1. The guest builds a frame once the one two before it is done.
+        if (frame >= 2) {
+            writer.WritePod(RecordType::GuestWait, GuestWaitRecord{start, GameSyncpoint, frame - 1});
+        }
+        std::array<f32, Vertices.size()> vertices = Vertices;
+        for (f32& coordinate : vertices) {
+            coordinate *= 1.0f - 0.03f * static_cast<f32>(frame % 9);
+        }
+        GuestWrites(writer, start,
+                    {{VertexOffset + data, AsBytes(vertices)}, {IndexOffset + data, AsBytes(Indices)}});
+        u32 seed = 0x9e3779b9u * (frame + 1);
+        for (u32 part = 0; part < Parts; ++part) {
+            Commands commands;
+            if (part == 0) {
+                commands = frame == 0 ? DrawSetup() : Commands{};
+                const Commands bind = BindTarget(target);
+                commands.words.insert(commands.words.end(), bind.words.begin(), bind.words.end());
+                const u64 stream = GpuBase + VertexOffset + data;
+                commands.Method(MAXWELL3D_REG_INDEX(vertex_streams) + 1,
+                                {static_cast<u32>(stream >> 32), static_cast<u32>(stream)});
+                const u64 indices = GpuBase + IndexOffset + data;
+                const u64 indices_end = indices + sizeof(Indices);
+                commands.Method(MAXWELL3D_REG_INDEX(index_buffer),
+                                {static_cast<u32>(indices >> 32), static_cast<u32>(indices),
+                                 static_cast<u32>(indices_end >> 32), static_cast<u32>(indices_end)});
+            }
+            const Commands drawn = DrawFrame(1 + frame % 8,
+                                             draws * part / Parts, draws * (part + 1) / Parts, seed);
+            commands.words.insert(commands.words.end(), drawn.words.begin(), drawn.words.end());
+            if (part == Parts - 1) {
+                commands.Method(MAXWELL3D_REG_INDEX(sync_info), {GameSyncpoint});
+            }
+            const u64 push = GamePushOffset + buffer * GamePushSize + part * (GamePushSize / Parts);
+            GuestWrites(writer, start + part * 1'000'000, {{push, AsBytes(commands.words)}});
+            Submit(writer, push, commands, false);
+        }
+        writer.WritePod(RecordType::GuestMark, GuestMarkRecord{start + Parts * 1'000'000, 0, 0});
+        const std::array fences{PresentFence{static_cast<s32>(GameSyncpoint), frame + 1}};
+        Present(writer, target, start + Parts * 1'000'000, fences);
     }
     return writer.Finish();
 }
