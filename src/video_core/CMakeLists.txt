@@ -149,6 +149,8 @@ add_library(video_core STATIC
     nx2_ab_cycle.h
     nx2_back_idle_trace.cpp
     nx2_back_idle_trace.h
+    nx2_release_trace.cpp
+    nx2_release_trace.h
     nx2_list_macro_trace.cpp
     nx2_list_macro_trace.h
     nx2_mme_capture.cpp

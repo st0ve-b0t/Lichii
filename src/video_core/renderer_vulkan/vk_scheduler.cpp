@@ -34,6 +34,7 @@
 #include "video_core/gpu_pass_table.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_release_trace.h"
 #include "video_core/renderer_vulkan/color_compression.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
@@ -1696,6 +1697,7 @@ void Scheduler::SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_c
     }
     const VkResult result = master_semaphore->SubmitQueue(cmdbuf, upload_cmdbuf, signal_semaphore,
                                                           wait_semaphore, tick);
+    VideoCommon::ReleaseTrace::NoteSubmitted(tick);
     if (profile) {
         const u64 call_end = VideoCommon::Nx2Profile::Now();
         const u64 cpu_end = Common::CurrentThreadCpuTimeNs().value_or(0);
