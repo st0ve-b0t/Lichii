@@ -3877,10 +3877,13 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         // (Scheduler::OpenHoistSlot). A program that writes buffers or images stays in its
         // place: an earlier draw of the pass could read them.
         const bool hoists{HoistsMeshDispatches() && !writes_storage};
+        scheduler.KeepHoistSlots(MeshHoistSwitch().On());
         if (hoists && IsBuilt() && !mesh_reads_target &&
             scheduler.CanHoist(framebuffer)) {
             scheduler.Hoist(std::move(dispatch));
+            ++g_unlent_draw_costs.mesh_hoisted;
         } else {
+            ++g_unlent_draw_costs.mesh_in_place;
             scheduler.RequestOutsideRenderPassOperationContext();
             if (!IsBuilt()) {
                 scheduler.Record([this](vk::CommandBuffer) {
@@ -3931,6 +3934,10 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
 
 void GraphicsPipeline::RecordPreparedBinding(const PreparedBinding& binding) {
     RecordBinding(binding, binding.descriptors ? binding.descriptors->data() : nullptr);
+}
+
+bool GraphicsPipeline::HoistsMeshDispatches() const noexcept {
+    return mesh_emulation.has_value() && (device.IsMoltenVK() || MeshHoistSwitch().On());
 }
 
 void GraphicsPipeline::RecordMeshEmulationDraw() {

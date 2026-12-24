@@ -82,6 +82,10 @@ inline constexpr std::array ab_switches{
     // too. Does nothing unless Mesh shaders is Compute Fallback, which a launch sets.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_MESH_EMULATION", &UnlentMeshEmulationSwitch,
                                  [] { return g_unlent_draw_costs.mesh_emulations; }},
+    // GPURender (or the back, while GPURender runs nothing). Asked for each emulated mesh draw, whose
+    // dispatch and draw are recorded together. Slots left from before are never used.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_HOIST", &MeshHoistSwitch,
+                                 [] { return g_unlent_draw_costs.mesh_hoisted; }},
     // Guest threads and the back, under the buffer cache's mutex. Guest threads go on while the
     // switches flip: every read decides for itself, and either way is right at any time
     // (ReadBackWaits).
