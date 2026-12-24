@@ -711,7 +711,8 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     EmitContext ctx{profile, runtime_info, program, bindings, cooperative_hmma};
     ctx.tensor_scratch_word = tensor_scratch_word;
     if (tensor_scratch_word && !profile.support_cooperative_hmma_8x8x8) {
-        ctx.hmma_chained_results = FindChainedHmmaResults(program);
+        ctx.hmma_chained_results =
+            FindChainedHmmaResults(program, profile.has_broken_cooperative_hmma_chains);
         if (profile.support_cooperative_hmma_16x16x16) {
             ctx.hmma_pairs = FindHmmaPairs(program, ctx.hmma_chained_results);
             for (const auto& [first, second] : ctx.hmma_pairs) {

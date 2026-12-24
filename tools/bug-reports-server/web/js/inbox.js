@@ -3,7 +3,7 @@ import { get, query, zoned } from "./api.js";
 import { clean, h, icon } from "./dom.js";
 import { ago, bytes, count, day, plural } from "./format.js";
 import { bars, button, buttonLink, happened, iconButton, openDialog, select, tile, time } from "./parts.js";
-import { barLabel, buildDetail, buildName, buildNote, buildRange, gameName, HAPPENED_KIND, inText, sinceDay, statusOf, VENDORS } from "./words.js";
+import { barLabel, buildDetail, buildName, buildNote, buildRange, gameName, gameOptions, HAPPENED_KIND, inText, sinceDay, statusOf, VENDORS } from "./words.js";
 
 const STATES = [["open", "Open"], ["fixed", "Fixed"], ["ignored", "Ignored"]];
 const PAGE = 50;
@@ -146,7 +146,7 @@ export async function inbox(ctx) {
     h("nav", { class: "segments states", "aria-label": "Status" }, STATES.map(([key, label]) =>
       h("a", { href: to({ status: key }), "aria-current": key === status ? "page" : undefined, "data-key": `state-${key}` }, label, h("span", { class: "count" }, count(overview.counts[key]))))),
     h("div", { class: "filters" },
-      select("Game", [["", "All games"], ...games.filter((g) => g.program_id).map((g) => [g.program_id, gameName(g)])], game?.program_id ?? "", set("program_id"), { "data-key": "game" }),
+      select("Game", gameOptions(games), game?.program_id ?? "", set("program_id"), { "data-key": "game" }),
       select("Graphics card maker", [["", "All GPUs"], ...VENDORS.map((v) => [v, v])], values.gpu_vendor ?? "", set("gpu_vendor"), { "data-key": "gpu" }),
       select("Sort by", [["", "Fix next first"], ["last_seen", "Last seen first"], ["reports", "Most reports first"]], values.sort ?? "", set("sort"), { "data-key": "sort", lead: icon("sort-ascending", 15, "soft lead") })));
   const none = h("p", { class: "empty soft" }, filtered ? "No problem matches. " : `No ${status || "open"} problems. `,

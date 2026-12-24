@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -565,6 +567,80 @@ func TestExpiry(t *testing.T) {
 	}
 }
 
+func TestDeletedReportsLeaveTheDatabaseFiles(t *testing.T) {
+	const secret = "a text that only this player wrote"
+	upload := func(s *testServer) *sender {
+		c := s.sender(bundle(entry{"logs/eden_log.txt", "[   1.0] HW.GPU <Error> a.cpp:1:F: " + secret + "\n"}))
+		c.body["description"] = secret
+		c.create().want(201, "")
+		return c
+	}
+	finish := func(c *sender) {
+		for n := range c.parts() {
+			c.put(n).want(204, "")
+		}
+		c.complete().want(200, "")
+		c.readAll()
+	}
+	for name, remove := range map[string]func(*testServer){
+		"player": func(s *testServer) {
+			c := upload(s)
+			finish(c)
+			c.call("DELETE", "/v1/reports/"+c.id, nil).want(204, "")
+		},
+		"dashboard": func(s *testServer) {
+			c := upload(s)
+			finish(c)
+			s.api("POST", "/reports/"+c.id+"/notes", `{"text":"`+secret+`"}`).want(201, "")
+			s.api("DELETE", "/reports/"+c.id, "").want(204, "")
+		},
+		"cancelled upload": func(s *testServer) {
+			c := upload(s)
+			c.call("DELETE", "/v1/reports/"+c.id, nil).want(204, "")
+		},
+		"expiry": func(s *testServer) {
+			finish(upload(s))
+			s.advance(91 * 24 * time.Hour)
+			if err := s.sweep(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := startServer(t, testConfig(t.TempDir()))
+			s.submit(bundle(), nil)
+			reader, err := s.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Rollback()
+			var count int
+			if err := reader.QueryRow("SELECT count(*) FROM reports").Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			remove(s)
+			started := time.Now()
+			if empty, err := s.emptyLog(t.Context()); empty || err != nil || time.Since(started) > 5*time.Second {
+				t.Fatalf("a busy reader: %v %v after %v", empty, err, time.Since(started))
+			}
+			ctx, stop := context.WithCancel(t.Context())
+			ended := make(chan struct{})
+			go func() { defer close(ended); s.clearDeleted(ctx, 10*time.Millisecond) }()
+			defer func() { stop(); <-ended }()
+			s.sender(bundle()).sendAll()
+			if searchFiles(t, s.dir, secret) == "" {
+				t.Fatal("the log was emptied under a reader, so this test proves nothing")
+			}
+			_ = reader.Rollback()
+			for deadline := time.Now().Add(10 * time.Second); searchFiles(t, s.dir, secret) != ""; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the deleted text is still in %s", searchFiles(t, s.dir, secret))
+				}
+			}
+		})
+	}
+}
+
 func TestAddressesStayOutOfFilesAndLogs(t *testing.T) {
 	out := captureLog(t)
 	dir := t.TempDir()
@@ -580,6 +656,9 @@ func TestAddressesStayOutOfFilesAndLogs(t *testing.T) {
 			extra.address = c.address
 			extra.create()
 		}
+		automatic := s.automatic(nil)
+		automatic.address = c.address
+		automatic.report().want(201, "")
 	}
 	s.readAll()
 	broken := guard("", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic(r.Header.Get("CF-Connecting-IP")) }))
@@ -628,8 +707,7 @@ func (d *discardResponse) Header() http.Header {
 func (*discardResponse) Write(p []byte) (int, error) { return len(p), nil }
 func (*discardResponse) WriteHeader(int)             {}
 
-func TestAutomaticReportsAreNotAcceptedYet(t *testing.T) {
+func TestUploadPortHasNoDashboard(t *testing.T) {
 	s := startServer(t, testConfig(t.TempDir()))
-	s.sender(nil).call("POST", "/v1/auto-reports", strings.NewReader("{}")).want(404, "not_found")
 	s.sender(nil).call("GET", "/api/v1/reports", nil).want(404, "not_found")
 }

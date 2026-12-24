@@ -15,6 +15,7 @@
 
 #include <dbghelp.h>
 
+#include "common/crash_record.h"
 #include "common/logging.h"
 #include "common/windows/crash_handler.h"
 
@@ -109,6 +110,14 @@ void Report(EXCEPTION_POINTERS* pointers, const char* fail_fast) {
         LOG_CRASH("Host crash: {} on thread {} \"{}\"; stack:{}", fail_fast, GetCurrentThreadId(),
                   thread_name, stack);
     }
+
+    char code[16];
+    std::snprintf(code, sizeof(code), "0x%08lx", pointers->ExceptionRecord->ExceptionCode);
+    const USHORT from = first < count ? first : 0;
+    CrashRecord::Write({.kind = CrashRecord::Kind::Crash,
+                        .code = fail_fast ? fail_fast : code,
+                        .thread = thread_name,
+                        .frames = {frames + from, static_cast<std::size_t>(count - from)}});
 
     if (!write_dump) {
         return;

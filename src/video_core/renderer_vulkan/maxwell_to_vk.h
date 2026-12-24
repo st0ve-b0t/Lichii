@@ -46,6 +46,16 @@ struct FormatInfo {
 [[nodiscard]] FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with_srgb,
                                        PixelFormat pixel_format);
 
+struct TexelBufferFormatInfo {
+    VkFormat format;
+    VkFormatFeatureFlags features; ///< What the binding needs the format to support
+};
+
+/// The host format of a texel buffer. A storage descriptor (is_image) needs one with storage
+/// support, also when the shader only reads it.
+[[nodiscard]] TexelBufferFormatInfo TexelBufferFormat(const Device& device,
+                                                      PixelFormat pixel_format, bool is_image);
+
 VkShaderStageFlagBits ShaderStage(Shader::Stage stage);
 
 VkPrimitiveTopology PrimitiveTopology(const Device& device, Maxwell::PrimitiveTopology topology);

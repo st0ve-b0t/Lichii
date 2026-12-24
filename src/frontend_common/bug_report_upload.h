@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +15,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/common_types.h"
+#include "frontend_common/automatic_report.h"
 
 /// Sends bug-report ZIPs to the Lichii report server (docs/nx2/bug-bundle.md, "Sending").
 namespace BugReports {
@@ -25,6 +27,13 @@ std::string BuiltInServer();
 /// The address without a trailing slash, or empty when reports may not be sent there: only https,
 /// or plain http to 127.0.0.1 for tests.
 std::string CheckedServer(std::string_view url);
+
+/// What the server is told about this build: stable, nightly or dev, its system and its processor.
+std::string_view Channel();
+std::string_view HostOs();
+std::string_view HostArch();
+/// build-731, nightly-<the commit's first 10 digits>, or empty for a build that isn't published.
+std::string PublishedBuildTag();
 
 struct ServerStatus {
     /// False when the server gave no usable answer; the other values are then defaults.
@@ -67,6 +76,7 @@ struct Update {
         FileGone,
     };
 
+    /// The ZIP, or what AddAutomatic returned
     std::filesystem::path zip;
     State state{};
     Problem problem{};
@@ -82,10 +92,17 @@ struct SentReport {
     /// The game's title, empty for a report without a game
     std::string game;
     std::chrono::system_clock::time_point sent;
+    /// All that an automatic report holds, or null for a report the player made
+    nlohmann::json automatic;
 };
 
 /// The reports sent from this PC, newest first.
 std::vector<SentReport> SentReports(const std::filesystem::path& directory);
+
+/// Asks the server to delete a sent report, and forgets it once it has. Blocks for at most a few
+/// seconds. False when the server gave no usable answer.
+bool DeleteSentReport(const std::string& server, const std::filesystem::path& directory,
+                      const std::string& id);
 
 /// Where the queue keeps one small file per report.
 std::filesystem::path DefaultQueueDirectory();
@@ -97,6 +114,8 @@ public:
     struct Options {
         std::string server;
         std::filesystem::path directory;
+        /// False drops the automatic reports that are still to be sent.
+        bool automatic{};
         /// The first wait after a failure; it doubles up to 150 times this.
         std::chrono::milliseconds first_retry{2000};
     };
@@ -111,6 +130,13 @@ public:
 
     /// Queues a ZIP with its Summary. Reads the whole file once. Throws std::runtime_error.
     void Add(const std::filesystem::path& zip, nlohmann::json summary);
+    /// Whether the same failure was reported that day.
+    bool WasReported(const AutomaticReport& report) const;
+    /// Queues an automatic report. Returns what stands for its ZIP in Update, Cancel and Retry.
+    /// Throws std::runtime_error.
+    std::filesystem::path AddAutomatic(AutomaticReport report);
+    /// Cancels every automatic report that is not sent.
+    void CancelAutomatic();
     /// Starts a failed report again as a new one.
     void Retry(const std::filesystem::path& zip);
     /// Stops sending and asks the server to delete what it has. The ZIP stays on this PC.

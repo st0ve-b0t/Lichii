@@ -729,8 +729,7 @@ private:
     [[nodiscard]] Base WordAt(const GpuSplit& split, const Memory& memory, GPUVAddr address,
                               u64 device, bool fenced) const {
         // The back reads the syncpoint shim from the syncpoints.
-        if (memory.InSyncpointShim(address, sizeof(u32)) ||
-            Tegra::Nx2MirrorShadow::Get().Diverts(device)) {
+        if (memory.InSyncpointShim(address, sizeof(u32))) {
             return {0, QmdBase::Diverted};
         }
         const u64 target = memory.OtherWritesTarget(split, address);

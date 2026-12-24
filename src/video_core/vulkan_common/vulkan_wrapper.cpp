@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/crash_record.h"
 #include "common/logging.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
@@ -350,6 +351,24 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
            X(vkGetPhysicalDeviceProperties) && X(vkGetPhysicalDeviceQueueFamilyProperties) &&
            X(vkGetPhysicalDeviceSparseImageFormatProperties);
 #undef X
+}
+
+namespace {
+bool IsMemoryError(VkResult result) {
+    return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+} // Anonymous namespace
+
+Exception::Exception(VkResult result_) : result{result_} {
+    if (IsMemoryError(result)) {
+        Common::CrashRecord::SetOutOfMemory(true);
+    }
+}
+
+Exception::~Exception() {
+    if (IsMemoryError(result)) {
+        Common::CrashRecord::SetOutOfMemory(false);
+    }
 }
 
 const char* Exception::what() const noexcept {

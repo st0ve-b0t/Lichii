@@ -3810,6 +3810,9 @@ public:
         if (m_event != nullptr) {
             m_context.CloseEvent(m_event);
         }
+        if (m_late_fences) {
+            CompleteHandedFences();
+        }
         if (m_syncpoint != NoSyncpoint) {
             NvdrvSyncpoints().FreeSyncpoint(m_syncpoint);
         }
@@ -3883,7 +3886,13 @@ private:
         if (Nx2VideoTraceEnabled()) {
             LOG_INFO(Service, "nx2:vdec trace start syncpoint={}", m_syncpoint);
         }
-        m_ready->SetRunning(system.Kernel(), true);
+        {
+            std::scoped_lock lk{m_mutex};
+            if (std::exchange(m_late_fences, false)) {
+                CompleteHandedFences();
+            }
+            m_ready->SetRunning(system.Kernel(), true);
+        }
         m_ready->Signal(system.Kernel());
         TipcReplyWords(ctx, {});
     }
@@ -3988,7 +3997,11 @@ private:
         u32 value;
         {
             std::scoped_lock lk{m_mutex};
-            m_free.push_back(image);
+            const bool stopped = release_fence && !m_ready->IsRunning();
+            const bool repeated = stopped && std::ranges::find(m_free, image) != m_free.end();
+            if (!repeated) {
+                m_free.push_back(image);
+            }
             m_registered.insert(image);
             if (release_fence) {
                 m_release_fences[image] = *release_fence;
@@ -4015,7 +4028,11 @@ private:
                 // Kirby Air Riders keeps releasing images after Stop, and its GPU work waits on
                 // their fences before it calls Finalize: no frame will fill them, so complete
                 // them now as Stop does for the images already out (else the GPU deadlocks).
-                if (release_fence && !m_ready->IsRunning()) {
+                // It gives the same images back again as soon as their fences complete, until it
+                // calls Finalize seconds later: DecodeLoop completes those a little later.
+                if (repeated) {
+                    m_late_fences = true;
+                } else if (stopped) {
                     CompleteHandedFences();
                 }
             }
@@ -4311,7 +4328,8 @@ private:
         std::unique_lock lk{m_mutex};
         while (true) {
             m_cv.wait(lk, [&] {
-                return m_quit || m_flush || (!m_decoded.empty() && !m_free.empty()) ||
+                return m_quit || m_flush || m_late_fences ||
+                       (!m_decoded.empty() && !m_free.empty()) ||
                        (!m_inputs.Empty() && m_decoded.size() < MaxDecodedAhead);
             });
             if (m_quit) {
@@ -4327,6 +4345,14 @@ private:
                     lk.unlock();
                     decoder->Reset();
                     lk.lock();
+                }
+                continue;
+            }
+            if (m_late_fences) {
+                m_cv.wait_for(lk, std::chrono::milliseconds{4},
+                              [&] { return m_quit || !m_late_fences; });
+                if (std::exchange(m_late_fences, false)) {
+                    CompleteHandedFences();
                 }
                 continue;
             }
@@ -4474,8 +4500,13 @@ private:
             }
             if (input.end) {
                 // The client stops at the frame marked end of stream; give it one even when the
-                // last input held no picture.
-                if (m_decoded.empty()) {
+                // last input held no picture. Kirby Air Riders never shows the marked frame, and
+                // when it comes ahead of its time the movie never finishes, so it always gets an
+                // empty one after the last picture.
+                if (system.GetApplicationProcessProgramID() == Settings::KirbyAirRidersProgramId) {
+                    m_decoded.push_back(
+                        {std::nullopt, m_last_decoded_pts.value_or(input.pts), true});
+                } else if (m_decoded.empty()) {
                     m_decoded.push_back({std::nullopt, input.pts, true});
                 } else {
                     m_decoded.back().end = true;
@@ -4713,6 +4744,7 @@ private:
     std::deque<u32> m_free;            ///< Output images, in the order the client acquires them
     std::map<u32, Fence> m_release_fences;
     std::set<u32> m_completed_free;    ///< Free images whose fences CompleteHandedFences passed
+    bool m_late_fences{};              ///< DecodeLoop completes the fences handed out, after a wait
     bool m_writing{};                  ///< DecodeLoop is writing an image it took from m_free
     bool m_writing_completed{};        ///< CompleteHandedFences passed that image's fence
     std::deque<Output> m_outputs;      ///< Finished, for 213

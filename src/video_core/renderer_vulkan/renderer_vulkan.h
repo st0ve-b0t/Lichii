@@ -82,10 +82,6 @@ public:
         return Vulkan::DescribeMemory(device);
     }
 
-    void RequestGpuBusySample() override {
-        scheduler.RequestGpuBusySample();
-    }
-
     [[nodiscard]] std::optional<double> GetGpuBusyMs() const override {
         return scheduler.GpuBusyMs();
     }

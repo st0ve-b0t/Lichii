@@ -96,6 +96,16 @@ void QtConfig::SaveLastSeenRelease(u32 build) {
     WriteToIni();
 }
 
+void QtConfig::SaveAutomaticReports(bool on) {
+    UISettings::values.automatic_reports = on;
+    UISettings::values.automatic_reports_asked = true;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.automatic_reports);
+    WriteSettingGeneric(&UISettings::values.automatic_reports_asked);
+    EndGroup();
+    WriteToIni();
+}
+
 void QtConfig::SaveShowFullscreenHint(bool show) {
     UISettings::values.show_fullscreen_hint = show;
     BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));

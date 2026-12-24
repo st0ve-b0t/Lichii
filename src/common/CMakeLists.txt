@@ -39,6 +39,8 @@ add_library(
     critical_path_analysis.cpp
     critical_path_analysis.h
     critical_path_ring.h
+    crash_record.cpp
+    crash_record.h
     demangle.cpp
     demangle.h
     device_power_state.cpp

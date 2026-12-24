@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 
 #include "video_core/renderer_vulkan/vk_command_pool.h"
@@ -12,7 +14,7 @@ constexpr size_t COMMAND_BUFFER_POOL_SIZE = 4;
 
 struct CommandPool::Pool {
     vk::CommandPool handle;
-    vk::CommandBuffers cmdbufs;
+    std::array<VkCommandBuffer, COMMAND_BUFFER_POOL_SIZE> cmdbufs;
 };
 
 CommandPool::CommandPool(MasterSemaphore& master_semaphore_, const Device& device_)
@@ -31,14 +33,21 @@ void CommandPool::Allocate(size_t begin, size_t end) {
             VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
         .queueFamilyIndex = device.GetGraphicsFamily(),
     });
-    pool.cmdbufs = pool.handle.Allocate(COMMAND_BUFFER_POOL_SIZE);
+    const vk::CommandBuffers cmdbufs = pool.handle.Allocate(COMMAND_BUFFER_POOL_SIZE);
+    std::copy_n(cmdbufs.data(), COMMAND_BUFFER_POOL_SIZE, pool.cmdbufs.begin());
 }
 
 VkCommandBuffer CommandPool::Commit() {
     const size_t index = CommitResource();
     const auto pool_index = index / COMMAND_BUFFER_POOL_SIZE;
     const auto sub_index = index % COMMAND_BUFFER_POOL_SIZE;
-    return pools[pool_index].cmdbufs[sub_index];
+    Pool& pool = pools[pool_index];
+    VkCommandBuffer& cmdbuf = pool.cmdbufs[sub_index];
+    if (device.HasStaleTaskDrawsInReusedCommandBuffers()) {
+        pool.handle.Free(cmdbuf);
+        cmdbuf = pool.handle.Allocate(1)[0];
+    }
+    return cmdbuf;
 }
 
 } // namespace Vulkan

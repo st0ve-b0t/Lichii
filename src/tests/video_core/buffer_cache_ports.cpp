@@ -484,6 +484,18 @@ struct BufferCacheTestAccess {
         channel.uniform_buffers[0][0] = {.device_addr = address, .size = size, .buffer_id = id};
         cache.BindHostGraphicsUniformBuffer(0, 0, 0, true);
     }
+    /// A draw's stage binds slot 0 of a bank as large as its shader reads.
+    static void StageUniform(Cache& cache, BufferCacheChannelInfo& channel, size_t stage,
+                             BufferId id, DAddr address) {
+        UseChannel(cache, channel);
+        channel.uniform_buffers[stage][0] = {
+            .device_addr = address, .size = 0x10000, .buffer_id = id};
+        cache.BindHostGraphicsUniformBuffer(stage, 0, 0, true);
+    }
+    /// A draw binds uniform slot `index` as Configure does, leaving its binding untouched.
+    static void BindUniform(Cache& cache, u32 index) {
+        cache.BindHostGraphicsUniformBuffer(0, index, 0, true);
+    }
     /// Engines (DMACopy) run on `channel`.
     template <class C>
     static void UseChannel(C& cache, BufferCacheChannelInfo& channel) {
@@ -1276,6 +1288,49 @@ TEST_CASE("Command page readers remain ordered during batch completion", "[buffe
     REQUIRE(f.runtime.downloads == 1);
 }
 
+TEST_CASE("A constant past a smaller stage's part of a bank reaches the stage that reads it",
+          "[buffer_ports]") {
+    constexpr DAddr Bank = 0x20000;
+    constexpr u32 VertexSize = 0x1800;
+    constexpr u32 FragmentSize = 0x1810;
+    constexpr u32 LargerSize = 0x1900;
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    VideoCommon::UniformBufferSizes sizes{};
+    channel.uniform_buffer_sizes = &sizes;
+    const auto id = Access::Add(*f.cache, Bank, 0x10000);
+    const auto draw = [&](u32 vertex_size, u32 fragment_size) {
+        sizes[0][0] = vertex_size;
+        sizes[4][0] = fragment_size;
+        Access::StageUniform(*f.cache, channel, 0, id, Bank);
+        Access::StageUniform(*f.cache, channel, 4, id, Bank);
+    };
+    const auto write_constant = [&](u32 offset, u32 value) {
+        std::memcpy(f.bytes + (Bank - 0x10000) + offset, &value, sizeof(value));
+        f.cache->WriteMemory(Bank + offset, sizeof(value), true, true);
+    };
+    const auto host_constant = [&](u32 offset) {
+        u32 value{};
+        std::memcpy(&value, Access::Get(*f.cache, id).bytes.data() + offset, sizeof(value));
+        return value;
+    };
+
+    write_constant(VertexSize, 1);
+    draw(LargerSize, LargerSize);
+    REQUIRE(host_constant(VertexSize) == 1);
+
+    write_constant(VertexSize, 2);
+    draw(VertexSize, FragmentSize);
+    REQUIRE(host_constant(VertexSize) == 2);
+
+    write_constant(VertexSize - 4, 3);
+    draw(VertexSize, FragmentSize);
+    REQUIRE(host_constant(VertexSize - 4) == 3);
+}
+
 TEST_CASE("Native uniform banks upload directly without overwriting GPU-owned bytes",
           "[buffer_ports]") {
     Fixture f;
@@ -1333,6 +1388,34 @@ TEST_CASE("Native uniform uploads stop at holes and keep unaligned bank boundari
     REQUIRE(data[0x10122] == 0x6b);
     REQUIRE(data[0x10fff] == 0x6b);
     REQUIRE(data[0x11000] == 0);
+}
+
+TEST_CASE("An enabled uniform slot the guest never binds resolves to the null buffer",
+          "[buffer_ports]") {
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    VideoCommon::UniformBufferSizes sizes{};
+    sizes[0][3] = 0x100;
+    channel.uniform_buffer_sizes = &sizes;
+    Access::UseChannel(*f.cache, channel);
+    // The shader reads constant buffer 3; the guest never binds it.
+    std::array<u32, VideoCommon::NUM_STAGES> masks{};
+    masks[0] = 1U << 3;
+    f.cache->SetUniformBuffersState(masks, &sizes);
+    f.cache->UpdateGraphicsBuffers(false);
+    REQUIRE(channel.uniform_buffers[0][3].buffer_id == VideoCommon::NULL_BUFFER_ID);
+    // Before the slot was resolved its default id indexed the buffer slots past their end.
+    Access::BindUniform(*f.cache, 3);
+    // A slot no earlier draw enabled keeps its unresolved bit until a pipeline adds it.
+    sizes[0][5] = 0x80;
+    masks[0] |= 1U << 5;
+    f.cache->SetUniformBuffersState(masks, &sizes);
+    f.cache->UpdateGraphicsBuffers(false);
+    REQUIRE(channel.uniform_buffers[0][5].buffer_id == VideoCommon::NULL_BUFFER_ID);
+    Access::BindUniform(*f.cache, 5);
 }
 
 TEST_CASE("Downloads keep CPU writes collected and not yet applied", "[buffer_ports]") {

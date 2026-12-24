@@ -5756,7 +5756,10 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
         device_addr + size <= cu_memo.device_addr + cu_memo.size &&
         memory_tracker.CleanSince(cu_memo.ext_cpu_serial, cu_memo.tracked_write_serial,
                                   device_addr, size)) [[likely]] {
-        cu_memo.tracked_write_serial = tracked_serial;
+        // A smaller range says nothing about writes to the rest of the memo's range.
+        if (cu_memo.device_addr == device_addr && cu_memo.size == size) {
+            cu_memo.tracked_write_serial = tracked_serial;
+        }
         return true;
     }
     if (Nx2Perf::Verify()) {

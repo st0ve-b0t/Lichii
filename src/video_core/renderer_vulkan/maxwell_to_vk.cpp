@@ -115,6 +115,13 @@ constexpr bool IsZetaFormat(PixelFormat pixel_format) {
     return pixel_format >= PixelFormat::MaxColorFormat && pixel_format < PixelFormat::MaxDepthStencilFormat;
 }
 
+static VkFormatFeatureFlags TexelBufferFeatures(const Device& device, bool storage) {
+    // Without maintenance5 a view has every usage of its buffer, storage included.
+    const bool needs_storage = storage || !device.IsKhrMaintenance5Supported();
+    return VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT |
+           (needs_storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : 0);
+}
+
 FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with_srgb, PixelFormat pixel_format) {
     u32 const usage_attachable = 1 << 0;
     u32 const usage_storage = 1 << 1;
@@ -298,8 +305,7 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
     VkFormatFeatureFlags usage{};
     switch (format_type) {
     case FormatType::Buffer:
-        usage =
-            VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+        usage = TexelBufferFeatures(device, storage);
         break;
     case FormatType::Linear:
     case FormatType::Optimal:
@@ -315,6 +321,13 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
         break;
     }
     return {device.GetSupportedFormat(tuple.format, usage, format_type), attachable, storage};
+}
+
+TexelBufferFormatInfo TexelBufferFormat(const Device& device, PixelFormat pixel_format,
+                                        bool is_image) {
+    const auto info = SurfaceFormat(device, FormatType::Buffer, false, pixel_format);
+    const VkFormatFeatureFlags features = TexelBufferFeatures(device, is_image || info.storage);
+    return {device.GetSupportedFormat(info.format, features, FormatType::Buffer), features};
 }
 
 VkShaderStageFlagBits ShaderStage(Shader::Stage stage) {

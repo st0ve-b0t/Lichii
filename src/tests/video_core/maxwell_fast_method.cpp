@@ -2851,6 +2851,95 @@ TEST_CASE("Split front passes an acquire on a QMD release the back ran before it
     CHECK(f.memory.Read<u32>(other) == 3);
 }
 
+TEST_CASE("Acquires on a queue semaphore word with direct releases ignore the second page's counter",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using Descriptor = Tegra::NativeQmdScheduler::Descriptor;
+    using MethodCall = Tegra::Engines::Puller::MethodCall;
+    constexpr u32 Enable = 1U << 23;
+    constexpr u32 OneWord = 1U << 30;
+    constexpr u32 Maximum = 1U << 19;
+    constexpr u32 AcquireGequal = 4;
+    constexpr u32 OneWordRelease = 2 | (1U << 24);
+    constexpr GPUVAddr region = MappedPages::gpu_address;
+    constexpr GPUVAddr word = region + 0x10;
+    constexpr GPUVAddr second_page_word = word + 0x1000;
+    constexpr GPUVAddr qmd_address = region + 0x800;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    f.system.Initialize();
+    Tegra::Nx2ClearGpuWrittenPages();
+    MappedPages pages{f};
+    FencedReports fences{f.memory};
+    const auto compute_owner = std::make_unique<Tegra::Engines::KeplerCompute>(f.memory);
+    Tegra::Engines::KeplerCompute& compute = *compute_owner;
+    Tegra::MacroEngine macros{true};
+    std::array<u32, 128> positions{};
+    compute.SetNativeMacroMode(&macros, positions);
+    compute.BindRasterizer(&fences);
+    Tegra::Control::ChannelState channel_state{0};
+    Tegra::DmaPusher dma_pusher{f.system, f.memory, channel_state};
+    dma_pusher.BindRasterizer(&fences);
+    const auto accuracy = Settings::values.current_gpu_accuracy;
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    Tegra::Nx2ClearSemaphoreRegions();
+    Tegra::Nx2AddSemaphoreRegion(region);
+    auto& split = VideoCommon::GpuSplit::Get();
+    Access::Start(split, f.system);
+    Access::SetFrontMacros(split);
+    SCOPE_EXIT {
+        split.Stop();
+        Tegra::Nx2ClearSemaphoreRegions();
+        Tegra::g_nx2_ampere = ampere;
+        Settings::values.current_gpu_accuracy = accuracy;
+    };
+    const auto semaphore = [&](GPUVAddr address, u32 value, u32 trigger) {
+        const std::array<std::pair<u32, u32>, 4> methods{{
+            {0x4, static_cast<u32>(address >> 32)},
+            {0x5, static_cast<u32>(address)},
+            {0x6, value},
+            {0x7, trigger},
+        }};
+        for (const auto& [method, argument] : methods) {
+            dma_pusher.puller.CallMethod(dma_pusher, MethodCall{method, argument});
+        }
+    };
+    // A compute job whose completion raises the word to `payload`, as NVN2 queues do.
+    const auto complete = [&](u32 payload) {
+        Descriptor qmd{};
+        qmd[18] = 0x30;
+        qmd[24] = static_cast<u32>(word);
+        qmd[25] = Enable | OneWord | Maximum;
+        qmd[26] = payload;
+        std::memcpy(pages.backing + (qmd_address - region), qmd.data(), sizeof(qmd));
+        const auto send = [&](u32 method, u32 argument) {
+            compute.FrontCallMethod(f.system, split, method, argument, true, nullptr);
+        };
+        send(0xc6, static_cast<u32>((qmd_address >> 8) >> 32));
+        send(0xc7, static_cast<u32>(qmd_address >> 8));
+        for (u32 i = 0; i < 64; ++i) {
+            send(0xc8 + i, qmd[i]);
+        }
+        split.Drain(VideoCommon::DrainSite::Other);
+    };
+
+    complete(5);
+    REQUIRE(f.memory.Read<u32>(word) == 5);
+    // The queue's progress counter, far ahead of the word's own.
+    semaphore(second_page_word, 0x1000, OneWordRelease);
+    split.Drain(VideoCommon::DrainSite::Other);
+    fences.RunFence();
+    CHECK(f.memory.Read<u32>(second_page_word) == 0x1000);
+    CHECK(f.memory.Read<u32>(word) == 5);
+
+    semaphore(word, 6, AcquireGequal);
+    CHECK(dma_pusher.puller.HasPendingAcquire());
+    CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    complete(6);
+    CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
+}
+
 // What a channel sends after an acquire that passed on a fenced release still to land.
 TEST_CASE("Work after an early acquire stays ordered after the release it passed on",
           "[video_core][gpu_split_dependencies]") {
@@ -3366,12 +3455,12 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
 
-    // GPU acquires read a diverted word from the mirror shadow without draining when no write is queued.
+    // A queue semaphore word with direct releases is read without draining when no write is queued.
     Tegra::Nx2AddSemaphoreRegion(word & ~GPUVAddr{0xfff});
-    Tegra::Nx2MirrorShadow::Get().NoteDirectRelease(word_device, word);
+    Tegra::Nx2DirectReleaseWords::Get().Note(word);
     CHECK(acquire(Equal, 11));
     drains(0);
-    Tegra::Nx2MirrorShadow::Get().Clear();
+    Tegra::Nx2DirectReleaseWords::Get().Clear();
     Tegra::Nx2RemoveSemaphoreRegion(word & ~GPUVAddr{0xfff});
 
     // SettledWordAt reports Elsewhere on the syncpoint shim while an increment is in flight.

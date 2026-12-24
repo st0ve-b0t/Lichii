@@ -55,6 +55,8 @@ add_library(core STATIC
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp
     debugger/nx2_debug_tools.h
+    debugger/nx2_freeze_watch.cpp
+    debugger/nx2_freeze_watch.h
     debugger/nx2_report_parts.cpp
     debugger/nx2_report_parts.h
     debugger/nx2_report_text.cpp
@@ -168,10 +170,6 @@ add_library(core STATIC
     file_sys/sdmc_factory.h
     file_sys/submission_package.cpp
     file_sys/submission_package.h
-    file_sys/system_archive/data/font_chinese_simplified.cpp
-    file_sys/system_archive/data/font_chinese_simplified.h
-    file_sys/system_archive/data/font_chinese_traditional.cpp
-    file_sys/system_archive/data/font_chinese_traditional.h
     file_sys/system_archive/data/font_extended_chinese_simplified.cpp
     file_sys/system_archive/data/font_extended_chinese_simplified.h
     file_sys/system_archive/data/font_korean.cpp
@@ -180,6 +178,7 @@ add_library(core STATIC
     file_sys/system_archive/data/font_nintendo_extended.h
     file_sys/system_archive/data/font_standard.cpp
     file_sys/system_archive/data/font_standard.h
+    file_sys/system_archive/data/noto_sans_cjk.h
     file_sys/system_archive/mii_model.cpp
     file_sys/system_archive/mii_model.h
     file_sys/system_archive/ng_word.cpp
@@ -1366,6 +1365,40 @@ if (TARGET OpenSSL::SSL)
     target_link_libraries(core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 else()
     target_sources(core PRIVATE hle/service/ssl/ssl_backend_none.cpp)
+endif()
+
+set(NOTO_SANS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/file_sys/system_archive/data")
+if (ANDROID)
+    foreach (script JP SC TC KR)
+        string(TOLOWER "noto_sans_${script}" font)
+        set(font_source "${CMAKE_CURRENT_BINARY_DIR}/${font}.cpp")
+        add_custom_command(OUTPUT "${font_source}"
+            COMMAND ${CMAKE_COMMAND} -DSCRIPT=${script} "-DFONT=${NOTO_SANS_DIR}/${font}.ttf"
+                "-DOUT=${font_source}" -P "${NOTO_SANS_DIR}/EmbedNotoSans.cmake"
+            DEPENDS "${NOTO_SANS_DIR}/${font}.ttf" "${NOTO_SANS_DIR}/EmbedNotoSans.cmake"
+            VERBATIM)
+        target_sources(core PRIVATE "${font_source}")
+    endforeach()
+else()
+    # The programs in a package share one copy of these files, with the text of their license.
+    target_sources(core PRIVATE file_sys/system_archive/data/noto_sans_cjk.cpp)
+    set(NOTO_SANS_FILES
+        "${NOTO_SANS_DIR}/noto_sans_jp.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_kr.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_sc.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_tc.ttf"
+        "${PROJECT_SOURCE_DIR}/dist/licenses/noto-sans-cjk/OFL.txt")
+    set_property(GLOBAL PROPERTY LICHII_NOTO_SANS_FILES ${NOTO_SANS_FILES})
+    get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    set(font_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}$<$<BOOL:${multi_config}>:/$<CONFIG>>/fonts")
+    add_custom_target(noto-sans-files
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${font_dir}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${NOTO_SANS_FILES} "${font_dir}"
+        VERBATIM)
+    add_dependencies(core noto-sans-files)
+    if (UNIX AND NOT APPLE)
+        install(FILES ${NOTO_SANS_FILES} DESTINATION share/lichii/fonts)
+    endif()
 endif()
 
 if (ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)

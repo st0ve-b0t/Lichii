@@ -22,8 +22,9 @@ FORMAT = "lichii-bug-bundle"
 MAX_ENTRIES = 20000
 MAX_UNPACKED = 2 * 2**30
 SHADER_LISTS = ("frame/shaders/shaders.jsonl", "shaders/shaders.jsonl")
-FILES = ("activity.json", "threads-host.txt", "threads-guest.txt", "events.txt", "memory.json", "settings.txt",
-         "system.json", "mods.json", "frame_times.json", "frame_history.json", "README.md")
+FILES = ("activity.json", "threads-host.txt", "threads-guest.txt", "events.txt", "memory.json",
+         "refused_shaders.json", "settings.txt", "system.json", "mods.json", "mod_files.json", "frame_times.json",
+         "frame_history.json", "README.md")
 
 
 class BundleError(Exception):
@@ -160,6 +161,15 @@ def summary_rows(manifest, frame_times):
     rows.append(("frame times", f"{number(times.get('fps'))} fps · p99 {number(times.get('p99_ms'))} ms · "
                                 f"{esc(times.get('stutters'))} stutters · {esc(times.get('frames'))} frames in "
                                 f"{esc(times.get('seconds'))} s · longest {longest if isinstance(longest, str) else number(longest)} ms"))
+    load = times.get("gpu_load_percent")
+    if load is not None:
+        rows.append(("graphics load", esc(load) if isinstance(load, str) else f"{number(load)} %"))
+    wait = frame_times.get("display_wait") if isinstance(frame_times, dict) else None
+    if wait is not None:
+        mean = wait.get("mean") if isinstance(wait, dict) else None
+        rows.append(("display wait, ms per frame", " · ".join(f"{label} {esc(mean.get(key))}" for label, key in (
+            ("free frame", "free_frame_ms"), ("acquire", "acquire_ms"), ("present", "present_ms")))
+            if isinstance(mean, dict) else esc(wait)))
     return rows
 
 

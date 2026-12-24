@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <thread>
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -98,6 +99,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 return;
             }
 
+            Common::Nx2Activity::NoteGuestCode(m_core_index, true);
             if (thread->GetStepState() == StepState::StepPending) {
                 hr = interface->StepThread(thread);
 
@@ -107,6 +109,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
             } else {
                 hr = interface->RunThread(thread);
             }
+            Common::Nx2Activity::NoteGuestCode(m_core_index, false);
 
             ExitContext();
         }

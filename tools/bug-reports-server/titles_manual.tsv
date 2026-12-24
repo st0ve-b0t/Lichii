@@ -1,0 +1,46 @@
+# Names that no source in update_titles.py has, or has wrong. They win over every source.
+# One application per line: its ID, a tab, its name. Run update_titles.py after a change.
+
+# The console's own programs. IDs starting with 04 fall back to the 01 one, so only their differences are here.
+0100000000001000	HOME Menu
+0100000000001001	Parental controls PIN
+0100000000001002	amiibo settings
+0100000000001003	Controller settings
+0100000000001004	Data erase
+0100000000001005	Error screen
+0100000000001006	Internet connection
+0100000000001007	User selection
+0100000000001008	Keyboard
+0100000000001009	Mii editor
+010000000000100A	Web browser
+010000000000100B	Nintendo eShop
+010000000000100C	System overlay
+010000000000100D	Album
+010000000000100E	System settings
+010000000000100F	Offline web pages
+0100000000001010	Sharing and sign-in
+0100000000001011	Wi-Fi sign-in
+0100000000001012	First-time setup
+0100000000001013	User page
+0100000000001015	Maintenance mode
+0400000000001041	Keyboard
+0400000000001042	System web pages
+0400000000001043	Web browser
+0400000000001045	News
+
+# Demos and tests, which the shops don't list.
+040004F027560000	Orbitals: Global Friend's Pass
+04005B902517C000	Kirby Air Riders: Global Test Ride
+04007C6028AA8000	Yoshi and the Mysterious Book Demo
+0400A4802437E000	Drag x Drive: Global Jam
+0400D1D02399A000	The Duskbloods: Network Test
+
+# Without its colon in nxnative, the only source that has it.
+04007EF01F8AE000	Fire Emblem: Fortune's Weave
+
+# titledb only has its free second-player version, which has the same ID.
+0400CA40208C8000	Split Fiction
+
+# Only sold under a Japanese name.
+01003C700009C000	Splatoon 2
+04003DC020784000	Shine Post: Be Your Idol!

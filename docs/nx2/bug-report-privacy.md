@@ -1,18 +1,37 @@
 # Privacy of bug reports
 
-This is about the reports you make with **Ctrl+F12** or **Help → Report a Bug**.
+Lichii has two kinds of reports: the ones you make with **Ctrl+F12** or **Help → Report a Bug**, and small automatic ones that are off until you turn them on.
+
+## Automatic reports
+
+Lichii asks once whether it may send these. You can change your answer in **Settings → Diagnostics → Send automatic reports**. With a yes, Lichii sends a small report when a game crashes, the graphics driver fails or a game doesn't start. A card gives you 8 seconds to stop it.
+
+It holds:
+
+- what went wrong, and where in the code of Lichii, the system or the graphics driver
+- the game's ID and version, and the Lichii build
+- the Lichii settings that affect games, if you changed them
+- your processor, memory size, graphics card, driver and system
+- the date, without the time. The server also keeps when the report arrived
+
+It never holds your name, your PC's user name, file paths, screenshots, logs, save files or accounts, and it has no ID of you or your PC.
+
+You can read and delete each one that was sent in **Settings → Diagnostics → Bug reports**. Lichii keeps the last 50 reports there.
+
+The rest of this page is about the reports you make yourself, except where it says all reports.
 
 ## You decide what is sent
 
-Lichii sends a report only after you press **Send**. When the panel opens, it asks the server how large a report may be, and that request holds only Lichii's version. You can save the ZIP on your PC instead. Some builds can only save.
+Lichii sends a report you make only after you press **Send**. When the panel opens, it asks the server how large a report may be, and that request holds only Lichii's version. You can save the ZIP on your PC instead. Some builds can only save.
 
 ## What is in a report
 
 - the text you type
-- if a game is running: a screenshot, and the game's images and shaders from that moment
+- if a game is running: a screenshot, the game's images and shaders from that moment, and which shaders Lichii could not run and why
 - Lichii's logs, also from the last time you used it, with the names of folders, game files and mods
+- the names and sizes of the files in the mods you turned on. People choose these names, so they can say anything. The files themselves are not included
 - your settings, and your PC's hardware and system
-- what Lichii was doing, and its recent crashes
+- what Lichii was doing, how busy your graphics card was, how long frames waited for your screen, and recent crashes
 
 ## A report is not anonymous
 
@@ -24,17 +43,19 @@ To find and fix problems in Lichii.
 
 ## Who can see it
 
+This is the same for all reports.
+
 - Zortos runs the private report server. Only Lichii's maintainers can sign in to it.
 - Reports go through Cloudflare, which sees your IP address. The report server doesn't store your address.
 - A maintainer can send a summary of a problem to Capy, an AI coding service. It has the game, the Lichii build, the graphics card and driver, the system, the crash line and its call stack, each report's ID and time, and the first 300 characters you typed. It doesn't have the ZIP, the screenshot, your settings or the rest of the log. If the summary isn't enough, a maintainer can also give an AI tool parts of the report.
 
 ## How long we keep it
 
-A report is deleted 90 days after it arrives. If the server runs out of space, the oldest ZIPs are deleted sooner. Your text and a short summary then stay until the 90 days are over. A summary that was already sent to Capy is not deleted with the report.
+Every report is deleted 90 days after it arrives. If the server runs out of space, the oldest ZIPs are deleted sooner. Your text and a short summary then stay until the 90 days are over. A summary that was already sent to Capy is not deleted with the report.
 
 ## How to delete a report
 
-While a report is being sent, **Cancel** stops it and asks the server to delete what arrived. After that, Lichii can't delete it. Contact us with the report ID, which looks like LR-XXXX-XXXX. The latest ones are in **Settings → Diagnostics → Sent bug reports**.
+While a report is being sent, **Cancel** stops it and asks the server to delete what arrived. After that, Lichii can only delete automatic reports. For the others, contact us with the report ID, which looks like LR-XXXX-XXXX. The latest ones are in **Settings → Diagnostics → Bug reports**.
 
 ## Your rights
 

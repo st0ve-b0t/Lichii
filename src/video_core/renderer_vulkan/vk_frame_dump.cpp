@@ -359,6 +359,9 @@ FrameDump::FrameDump(const Device& device_, MemoryAllocator& memory_allocator_,
 
 FrameDump::~FrameDump() {
     StopWriter();
+    if (schedule.Capturing()) {
+        schedule.Abort();
+    }
 }
 
 void FrameDump::StopWriter() {
@@ -393,6 +396,7 @@ void FrameDump::Arm(VideoCore::Nx2Debug::CaptureRequest request) {
     images = 0;
     pass_framebuffer = nullptr;
     dispatch_sampled.clear();
+    seen_presents.clear();
     seen_buffers.clear();
     written_buffers.clear();
     shader_pipelines.clear();
@@ -400,6 +404,8 @@ void FrameDump::Arm(VideoCore::Nx2Debug::CaptureRequest request) {
     pass_index = 0;
     draws = 0;
     dispatches = 0;
+    work.store(0, std::memory_order_relaxed);
+    gave_up.store(false, std::memory_order_relaxed);
     if (start == std::chrono::steady_clock::time_point{}) {
         start = std::chrono::steady_clock::now();
     }
@@ -543,6 +549,7 @@ bool FrameDump::RecordSampled(const Sampled& texture, u32 index, std::string nam
                               std::string tags) {
     tags += SamplerJson(texture.sampler);
     const Image& image = *texture.view->BackingImage();
+    tags += fmt::format(R"(,"gpu_written":{})", image.gpu_written);
     if (texture.tic_raw) {
         const auto& raw = *texture.tic_raw;
         tags += fmt::format(
@@ -692,6 +699,7 @@ void FrameDump::NoteLaunch(u64 shader_hash, const std::array<u32, 3>& grid,
 
 void FrameDump::NoteDraw(std::span<const u64> shader_hashes) {
     ++draws;
+    work.fetch_add(1, std::memory_order_relaxed);
     for (const u64 hash : shader_hashes) {
         if (hash != 0 && pass_hashes.size() < 32 &&
             std::ranges::find(pass_hashes, hash) == pass_hashes.end()) {
@@ -729,6 +737,7 @@ bool FrameDump::EndPass() {
 
 void FrameDump::CaptureDispatch(u64 shader_hash, std::span<ImageView* const> written) {
     const u32 dispatch = dispatches++;
+    work.fetch_add(1, std::memory_order_relaxed);
     if (Focused()) {
         return;
     }
@@ -747,6 +756,11 @@ void FrameDump::CaptureDispatch(u64 shader_hash, std::span<ImageView* const> wri
 
 void FrameDump::CapturePresent(ImageView& view) {
     if (const auto target = MakeTarget(view, 0)) {
+        const std::pair seen{target->gpu_addr, draws + dispatches};
+        if (std::ranges::find(seen_presents, seen) != seen_presents.end()) {
+            return;
+        }
+        seen_presents.push_back(seen);
         Record(*target, fmt::format("{:04}_present", sequence++),
                fmt::format(R"("kind":"present","after_draws":{})", draws));
     }
@@ -900,32 +914,62 @@ void FrameDump::Enqueue(Job job) {
     queue_ready.notify_one();
 }
 
+void FrameDump::WriteSummary(const Job& job) {
+    manifest << fmt::format(R"({{"kind":"summary","images":{},{},"bytes":{},"truncated":{}}})",
+                            images, job.tags, written_bytes, job.truncated)
+             << '\n';
+    manifest.close();
+    shader_manifest.close();
+    LOG_INFO(Render_Vulkan, "Frame dump done: {} images, {}, {} MiB in {}{}", images, job.tags,
+             written_bytes >> 20, Common::FS::PathToUTF8String(directory),
+             job.truncated ? fmt::format(" (stopped at the {} MiB cap)", size_cap >> 20) : "");
+    if (const u64 id = schedule.CaptureId(); id != 0) {
+        VideoCore::Nx2Debug::FinishCapture(id, {});
+    }
+}
+
 void FrameDump::WriterLoop() {
+    std::optional<Job> fallback;
+    std::optional<FrameDumpPatience> patience;
     for (;;) {
         Job job;
         {
             std::unique_lock lock{queue_mutex};
-            queue_ready.wait(lock, [this] { return !queue.empty() || stop_writer; });
+            const auto ready = [this] { return !queue.empty() || stop_writer; };
+            if (fallback && queue.empty() &&
+                (stop_writer || patience->RanOut(FrameDumpPatience::Clock::now(),
+                                                 work.load(std::memory_order_relaxed)))) {
+                gave_up.store(true, std::memory_order_relaxed);
+                lock.unlock();
+                WriteSummary(*fallback);
+                fallback.reset();
+                continue;
+            }
+            if (!fallback) {
+                queue_ready.wait(lock, ready);
+            } else if (!queue_ready.wait_for(lock, std::chrono::milliseconds{250}, ready)) {
+                continue;
+            }
             if (queue.empty()) {
                 return;
             }
             job = std::move(queue.front());
             queue.pop_front();
         }
-        if (job.summary) {
-            manifest << fmt::format(
-                            R"({{"kind":"summary","images":{},{},"bytes":{},"truncated":{}}})",
-                            images, job.tags, written_bytes, job.truncated)
-                     << '\n';
-            manifest.close();
-            shader_manifest.close();
-            LOG_INFO(Render_Vulkan, "Frame dump done: {} images, {}, {} MiB in {}{}", images,
-                     job.tags, written_bytes >> 20, Common::FS::PathToUTF8String(directory),
-                     job.truncated ? fmt::format(" (stopped at the {} MiB cap)", size_cap >> 20)
-                                   : "");
-            if (const u64 id = schedule.CaptureId(); id != 0) {
-                VideoCore::Nx2Debug::FinishCapture(id, {});
+        if (gave_up.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        if (job.fallback) {
+            if (!patience) {
+                patience.emplace(FrameDumpPatience::Clock::now(),
+                                 work.load(std::memory_order_relaxed));
             }
+            fallback = std::move(job);
+            continue;
+        }
+        if (job.summary) {
+            WriteSummary(job);
+            fallback.reset();
             continue;
         }
         if (!job.file.empty()) {
@@ -1165,9 +1209,14 @@ void FrameDump::WriteFile(const std::string& name, std::span<const u8> data) {
 void FrameDump::TickFrame() {
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    switch (schedule.Tick(elapsed)) {
+    if (gave_up.load(std::memory_order_relaxed)) {
+        schedule.EndAtNextTick();
+    }
+    const FrameDumpSchedule::Step step = schedule.Tick(elapsed, draws + dispatches);
+    switch (step) {
     case FrameDumpSchedule::Step::None:
         return;
+    case FrameDumpSchedule::Step::Extend:
     case FrameDumpSchedule::Step::Finish:
         EndPass();
         Drain();
@@ -1179,7 +1228,9 @@ void FrameDump::TickFrame() {
                                                        shader_programs.size())
                                          : std::string{}),
                  .summary = true,
+                 .fallback = step == FrameDumpSchedule::Step::Extend,
                  .truncated = truncated});
+        picture_hold.End();
         return;
     case FrameDumpSchedule::Step::Start:
         break;
@@ -1203,6 +1254,7 @@ void FrameDump::TickFrame() {
         }
         shader_manifest.open(directory / "shaders" / "shaders.jsonl", std::ios::trunc);
     }
+    picture_hold.Begin();
     const u64 frame = schedule.Frame();
     manifest << fmt::format(R"({{"kind":"frame","frame":{},"seconds":{:.3f}{}}})", frame,
                             elapsed, Focused() ? fmt::format(",\"first_graphics_pass\":{}", first_pass)
@@ -1241,12 +1293,19 @@ bool FrameDumpSchedule::Arm(bool sampled_, bool buffers_, u64 id, bool shaders_)
     return true;
 }
 
-FrameDumpSchedule::Step FrameDumpSchedule::Tick(double elapsed_seconds) {
+FrameDumpSchedule::Step FrameDumpSchedule::Tick(double elapsed_seconds, u32 captured_work) {
     if (!enabled || done) {
         return Step::None;
     }
     ++frame;
     if (capturing) {
+        if (captured_work != counted_work) {
+            counted_work = captured_work;
+            ++capture_ticks;
+        }
+        if (capture_ticks < MaxCaptureTicks && captured_work < MinCaptureWork) {
+            return Step::Extend;
+        }
         SetCapturing(false);
         done = true;
         return Step::Finish;
@@ -1257,6 +1316,8 @@ FrameDumpSchedule::Step FrameDumpSchedule::Tick(double elapsed_seconds) {
          !std::filesystem::exists(trigger_file, error))) {
         return Step::None;
     }
+    capture_ticks = 0;
+    counted_work = 0;
     SetCapturing(true);
     return Step::Start;
 }

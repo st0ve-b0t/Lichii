@@ -242,7 +242,7 @@ inline void MaybeLog() {
         }
         LOG_INFO(HW_GPU,
                  "list indirect check {:.1f}s: compared {}; unchecked {} | dispatches the old "
-                 "path skips (empty grid) {}, widths over 31 bits {}",
+                 "path skips (empty grid) {}, widths over the dispatched bits {}",
                  seconds, checks, take(counters.unchecked), take(counters.empty_grids),
                  take(counters.wide_grids));
     }

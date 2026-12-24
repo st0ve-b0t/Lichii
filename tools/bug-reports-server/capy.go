@@ -66,6 +66,7 @@ type briefStart struct {
 type briefFailure struct {
 	Report string   `json:"from_report"`
 	Build  string   `json:"build"`
+	ID     string   `json:"build_id,omitempty"`
 	OS     string   `json:"os"`
 	Log    string   `json:"log"`
 	Line   string   `json:"line"`
@@ -139,7 +140,7 @@ func writeBrief(p problemDetail, reports []reportItem) string {
 		facts.Started = &briefStart{short(s.Build.Tag, 100), short(s.Previous.Tag, 100), s.OlderReports, s.CompareURL}
 	}
 	if f := p.Failure; f != nil {
-		facts.Failure = &briefFailure{Report: f.ReportID, Build: short(f.Build, 100), OS: short(f.OS, 20), Log: f.Session,
+		facts.Failure = &briefFailure{Report: f.ReportID, Build: short(f.Build, 100), ID: short(f.BuildID, 40), OS: short(f.OS, 20), Log: f.Session,
 			Line: short(f.Line, 700), Thread: short(f.Thread, 60), Stack: []string{}}
 		for _, frame := range f.Frames[:min(len(f.Frames), briefFrames)] {
 			facts.Failure.Stack = append(facts.Failure.Stack, short(frame.Module+"+"+frame.Offset, 80))

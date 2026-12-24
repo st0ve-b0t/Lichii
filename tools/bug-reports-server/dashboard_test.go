@@ -490,6 +490,58 @@ func TestFixedProblemsReopen(t *testing.T) {
 	}
 }
 
+func TestTestBuildsAreNotReleases(t *testing.T) {
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	s := startServer(t, testConfig(t.TempDir()))
+	dev := func(tag string) func(map[string]any) {
+		return all(set("build.tag", tag), set("build.commit", commit), set("build.channel", "dev"))
+	}
+	log := func(name string) []byte {
+		return bundle(entry{currentLog, namedLog + name + " | " + commit + "\n" + boot(program) + critical(deviceLost)})
+	}
+	id := s.submit(failing(deviceLost), inBuild("build-731"))
+	path := fmt.Sprintf("/problems/%v", s.get("/reports/"+id, "problem_id"))
+	s.api("PATCH", path, `{"status":"fixed","fixed_in":"build-740"}`).want(200, "")
+	s.submit(log("Test build 771 | build-771"), dev("build-771"))
+	s.submit(earlier(namedLog+"Test build 772 | build-772 | "+commit+"\n"), inBuild("build-773"))
+	if got := s.get(path, "status"); got != "fixed" {
+		t.Fatalf("a test build made a problem fixed in build-740 %v", got)
+	}
+	build := func(tag string) map[string]any {
+		for _, b := range s.get("/builds", "builds").([]any) {
+			if b := b.(map[string]any); b["tag"] == tag {
+				return b
+			}
+		}
+		t.Fatalf("no build %s", tag)
+		return nil
+	}
+	if got := build("build-771"); got["channel"] != "dev" || got["name"] != "Test build 771" {
+		t.Fatalf("test build: %v", got)
+	}
+	if got := build("build-772"); got["channel"] != "dev" {
+		t.Fatalf("test build known only from a log: %v", got)
+	}
+	// A test of a nightly has the tag of the published nightly of its commit.
+	const tag, nightlyName = "nightly-0123456789", "Nightly · 24 Dec 2026 · 01:00 UTC"
+	s.api("PATCH", path, `{"status":"fixed","fixed_in":"nightly-0000000001"}`).want(200, "")
+	s.submit(bundle(entry{currentLog, namedLog + nightlyName + " | nightly | " + commit + "\n" + boot(program)}), inBuild(tag))
+	test := s.submit(log("Test build 774 | nightly"), dev(tag))
+	s.submit(earlier(namedLog+"Test build 774 | nightly | "+commit+"\n"), inBuild(tag))
+	if got := s.get(path, "status"); got != "fixed" {
+		t.Fatalf("a test of a nightly made a fixed problem %v", got)
+	}
+	if got := s.get("/reports/"+test, "build", "tag"); got != "dev-0123456789" {
+		t.Fatalf("test of a nightly: %v", got)
+	}
+	if got := build(tag); got["channel"] != "nightly" || got["name"] != nightlyName {
+		t.Fatalf("nightly: %v", got)
+	}
+	if got := build("dev-0123456789"); got["channel"] != "dev" {
+		t.Fatalf("test of a nightly: %v", got)
+	}
+}
+
 const namedLog = "[   0.100000] Frontend <Info> a/b.cpp:246:Log: Release: "
 
 // earlier is a bundle whose previous session, from the named release, ended in a lost device.
