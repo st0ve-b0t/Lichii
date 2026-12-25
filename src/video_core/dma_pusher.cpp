@@ -45,6 +45,7 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_cmdpage_diag.h"
+#include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_list_indirect_stats.h"
 #include "video_core/nx2_list_macro_trace.h"
@@ -290,6 +291,28 @@ void WaitForCopyJob(CommandList& list) {
     if (list.copy_job != 0) {
         SnapshotCopier::Get().WaitFor(list.copy_job);
         list.copy_job = 0;
+    }
+}
+
+// EDEN_NX2_PLACE_GLOBAL_VERIFY: a list was about to be read without waiting for a dispatch that
+// PlaceGlobalWritesSwitch placed. `written`: its pages turned out to be GPU-written after it.
+void VerifyGlobalPlacing(GPUVAddr address, bool written) {
+    static u64 lists = 0;
+    static u64 wrong = 0;
+    ++lists;
+    if (written && ++wrong <= 16) {
+        LOG_ERROR(HW_GPU, "Placed global writes: command list {:#x} is on pages one of them wrote",
+                  address);
+    }
+    static auto since = std::chrono::steady_clock::now();
+    if (const auto now = std::chrono::steady_clock::now(); now - since >= std::chrono::seconds{10}) {
+        since = now;
+        LOG_INFO(HW_GPU,
+                 "Placed global writes so far: {} dispatches, {} command lists checked, {} wrong "
+                 "(must be 0)",
+                 VideoCommon::Nx2ComputeWrites::g_global_writes_placed.load(
+                     std::memory_order_relaxed),
+                 lists, wrong);
     }
 }
 
@@ -674,6 +697,11 @@ bool DmaPusher::Step() {
                                                        size_t{header.size} * sizeof(u32));
                     if (gpu_written) {
                         split.NoteListWritten();
+                    } else if (VideoCommon::Nx2ComputeWrites::VerifiesPlacing() &&
+                               split.WaitForSyncedGlobalWriters()) {
+                        gpu_written = IsGpuWrittenCommands(dma_state.dma_get,
+                                                           size_t{header.size} * sizeof(u32));
+                        VerifyGlobalPlacing(dma_state.dma_get, gpu_written);
                     }
                 }
             }

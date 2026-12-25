@@ -314,6 +314,15 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         }
         VideoCommon::Count(stats.drain_operation);
         VideoCommon::Count(stats.unsettled[static_cast<size_t>(why)]);
+        if (VideoCommon::g_acquire_counting && !VideoCommon::AcquiresByStream() &&
+            why == VideoCommon::AcquireUnsettled::Fenced) {
+            // What EDEN_NX2_ACQUIRE_STREAM would do here.
+            const auto last =
+                split.StreamWordAt(dma_pusher.memory_manager, acquire.address, *device);
+            VideoCommon::Count(!last || last->at_least          ? stats.preview_undecided
+                               : acquire.Matches(last->payload) ? stats.preview_passes
+                                                                : stats.preview_short);
+        }
         return AcquireCheck::Drain;
     }
     const auto queued = split.QueuedSemaphoreWriteAt(*device);

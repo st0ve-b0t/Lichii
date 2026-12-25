@@ -257,6 +257,7 @@ add_executable(tests
     video_core/split_fence_wait.cpp
     video_core/nx2_written_pages.cpp
     video_core/command_snapshot_suspensions.cpp
+    video_core/nx2_compute_writes.cpp
     video_core/nx2_list_reads.cpp
     video_core/nx2_list_slot_reads.cpp
     video_core/render_follower_sessions.cpp

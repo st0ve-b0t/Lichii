@@ -14,6 +14,7 @@
 #include "video_core/host_vsync.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
+#include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_front_macros.h"
@@ -110,6 +111,14 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_MACRO_DIRECT", &VideoCommon::FrontMacros::DirectSwitch,
         [] { return VideoCommon::FrontMacros::g_direct_calls.load(std::memory_order_relaxed); }},
+    // The front, for each dispatch it sends by itself: either way its writes are noted before any
+    // command list after it is read.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_PLACE_GLOBAL_WRITES", &VideoCommon::Nx2ComputeWrites::PlaceGlobalWritesSwitch,
+        [] {
+            return VideoCommon::Nx2ComputeWrites::g_global_writes_placed.load(
+                std::memory_order_relaxed);
+        }},
     // The present thread and the guest's vsync timer, which go on while the switches flip: each
     // start decides for itself. Only with FPS Unlock and VSync Fifo.
     VideoCommon::AbCycle::Switch{
