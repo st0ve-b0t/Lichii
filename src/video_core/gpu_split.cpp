@@ -533,8 +533,6 @@ void GpuSplit::Stop() {
     last_writer_position = 0;
     last_sync_position = 0;
     synced_writer_position = 0;
-    last_global_writer = 0;
-    synced_global_writer = 0;
     list_trace.reset();
     last_writer = {};
     synced_writer = {};
@@ -1613,10 +1611,6 @@ bool GpuSplit::WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVA
 
 bool GpuSplit::WaitForSyncedWriters() {
     return WaitFor(std::min(synced_writer_position, write_position), DrainSite::ListWriters);
-}
-
-bool GpuSplit::WaitForSyncedGlobalWriters() {
-    return WaitFor(std::min(synced_global_writer, write_position), DrainSite::ListWriters);
 }
 
 bool GpuSplit::WaitUntilOnEngine(u64 position, DrainSite site) {

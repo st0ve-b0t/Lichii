@@ -1459,12 +1459,6 @@ public:
             last_writer = {why, code};
         }
     }
-    /// A dispatch was just sent that is placed only because of PlaceGlobalWritesSwitch.
-    void NoteGlobalWriter() {
-        last_global_writer = write_position;
-    }
-    /// EDEN_NX2_PLACE_GLOBAL_VERIFY: waits for the last of those before the last NoteSync.
-    bool WaitForSyncedGlobalWriters();
     /// Placed compute SSBO or copy destination range: avoids stalling unrelated command lists.
     void NotePlacedWriter(DAddr device_begin, u64 size, ListWriter why = ListWriter::Placed,
                           u64 code = 0);
@@ -1491,7 +1485,6 @@ public:
     void NoteSync(u64 queued_release = 0) {
         last_sync_position = write_position;
         synced_writer_position = last_writer_position;
-        synced_global_writer = last_global_writer;
         if (list_trace) [[unlikely]] {
             synced_writer = last_writer;
         }
@@ -2098,8 +2091,6 @@ private:
     u64 last_writer_position{};
     u64 last_sync_position{};
     u64 synced_writer_position{};
-    u64 last_global_writer{};   ///< NoteGlobalWriter
-    u64 synced_global_writer{}; ///< ...before the last NoteSync
     u64 queued_sync_release{}; ///< NoteSync: the queued release that met the last acquire
     u64 last_entry_start{}; ///< Where the last entry sent starts
     static constexpr u8 KindFenced = 1;

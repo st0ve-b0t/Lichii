@@ -2737,19 +2737,8 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
     if (!VideoCommon::Nx2ComputeWrites::Lookup(memory_manager.GetID(), code_addr, schema)) {
         return unplaced(ListWriter::ShaderCold);
     }
-    using VideoCommon::Nx2ComputeWrites::Unplaced;
-    const bool global =
-        schema.global_placeable && VideoCommon::Nx2ComputeWrites::PlaceGlobalWritesSwitch().On();
-    if (!schema.placeable && !global) {
-        return unplaced(schema.why == Unplaced::ImageBuffer    ? ListWriter::ShaderImage
-                        : schema.why == Unplaced::NullPointers ? ListWriter::ShaderNulls
-                        : schema.why == Unplaced::Buffers      ? ListWriter::ShaderBuffers
-                                                               : ListWriter::ShaderGlobal);
-    }
-    if (global) {
-        VideoCommon::Nx2ComputeWrites::g_global_writes_placed.fetch_add(
-            1, std::memory_order_relaxed);
-        split.NoteGlobalWriter();
+    if (!schema.placeable) {
+        return unplaced(ListWriter::ShaderUnplaced);
     }
     const u32 cbuf_mask = qmd[20] & 0xff;
     const FrontQmdMemory qmd_mem{memory_manager};
@@ -2825,12 +2814,6 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         u64 bind_size = bare;
         if (next_is_size && packed_size > bare) {
             bind_size = (std::min<u64>)(packed_size, (u64{1} << 30) - (u64{64} << 10));
-        }
-        if (global) {
-            // All of it, in every piece of device memory behind it: the back binds those too.
-            split.NotePlacedWriter(memory_manager, aligned_gpu, bind_size, ListWriter::Placed,
-                                   code_addr);
-            continue;
         }
         bind_size = memory_manager.MaxContinuousRange(aligned_gpu, bind_size);
         u64 mark = bind_size;

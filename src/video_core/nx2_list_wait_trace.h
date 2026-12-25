@@ -27,10 +27,7 @@ enum class ListWriter : u32 {
     QmdUnmapped,    ///< An inline QMD at an unmapped address
     QmdUnvalued,    ///< A QMD signal the front's view did not value as it was sent
     ShaderCold,     ///< A dispatch whose shader the back has not published yet (Nx2ComputeWrites)
-    ShaderGlobal,   ///< ...whose shader stores through global pointers
-    ShaderImage,    ///< ...writes a texture buffer
-    ShaderNulls,    ///< ...had too many null pointers when it was translated
-    ShaderBuffers,  ///< ...writes too many storage buffers, or one the front can't decode
+    ShaderUnplaced, ///< ...whose shader writes through more than plain storage buffers
     NullPointer,    ///< ...with a pointer set or unreadable that was null when it was translated
     Descriptor,     ///< ...with a storage buffer descriptor the front can't read
     Evicted,        ///< A placed range dropped to make room for newer ones
@@ -42,8 +39,7 @@ enum class ListWriter : u32 {
 
 inline constexpr std::array<const char*, static_cast<size_t>(ListWriter::Count)> list_writer_names{
     "method",          "unmapped QMD",  "unvalued QMD", "cold shader",
-    "global-store shader", "texture buffer shader", "null pointer shader", "many-buffer shader",
-    "null pointer",    "descriptor",    "evicted range",
+    "unplaced shader", "null pointer",  "descriptor",   "evicted range",
     "placed buffer",   "placed upload", "placed copy",
 };
 
