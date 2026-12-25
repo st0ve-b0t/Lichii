@@ -130,5 +130,17 @@ void main() {
                            smoothstep(0.04, 0.12, ColorDistance(forward_color, backward_color)));
     }
 
+    // OpticalFlow::NearerFrame and Generated: where the search did not trust its motion
+    // (MotionVectors.b: a vector rejected by the reverse search, or one that barely beats standing
+    // still), show the nearer real frame rather than what the warp brought from elsewhere: the
+    // choice the disagreement rule above already makes, since a blend of the two frames shows both
+    // versions (a doubled edge, a blocky dissolve on a cut).
+    const vec4 nearer_frame = blend_factor < 0.5 ? previous_here : current_here;
+    // The confidence of the motion cell this pixel is in, not filtered: a trusted cell must not
+    // bleed into a rejected one (or the frame's border into its outer cells).
+    const ivec2 cells = textureSize(MotionVectors, 0);
+    const float trust =
+        texelFetch(MotionVectors, clamp(ivec2(uv * vec2(cells)), ivec2(0), cells - 1), 0).b;
+    interpolated = mix(nearer_frame, interpolated, trust);
     imageStore(OutGeneratedFrame, pixel_coord, interpolated);
 }
