@@ -1823,10 +1823,10 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
         Profile::Scope scope{Profile::Zone::SyncDescriptors};
         texture_cache.SynchronizeDescriptors(false);
     }
-    u64 uniform_resolve_tick{};
+    u64 resolve_tick{};
     const auto resolve_deferred_uniforms = [&] {
+        resolve_tick = scheduler.CurrentTick();
         if (!half.stream_uniforms.empty()) {
-            uniform_resolve_tick = scheduler.CurrentTick();
             buffer_cache.runtime.ResolveDeferredUniforms(
                 half.channel_id, half.stream_uniforms, half.entries, uses_descriptor_buffer,
                 buffer_cache.DeviceMemory(), buffer_cache.runtime.RenderInlineSpan(), true);
@@ -2291,9 +2291,9 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
-    if (!half.stream_uniforms.empty() && scheduler.CurrentTick() != uniform_resolve_tick)
-        [[unlikely]] {
-        buffer_cache.runtime.ExtendRenderUniformsTick(uniform_resolve_tick);
+    if (scheduler.CurrentTick() != resolve_tick) [[unlikely]] {
+        buffer_cache.runtime.ExtendRenderUniformsTick(resolve_tick);
+        buffer_cache.runtime.Arena().BindDrawBuffersAgain(half.commands, half.ensure_vertex_mask);
     }
     if (IsBuilt() && (!pipeline || build->Failed())) {
         return false;

@@ -395,6 +395,16 @@ void BufferArena::MoveStamps(u64 tick) {
     }
 }
 
+void BufferArena::BindDrawBuffersAgain(const VideoCommon::CommandArena& commands,
+                                       u32 ensure_vertex_mask) {
+    commands.ForEach([this](u16 kind, const u8* record) {
+        if (static_cast<Op>(kind) == Op::BindIndex) {
+            Exec(VideoCommon::CommandArena::Body<BindIndexBody>(record), {});
+        }
+    });
+    RebindVerticesIfNewCommandBuffer(ensure_vertex_mask);
+}
+
 void BufferArena::RebindVerticesIfNewCommandBuffer(u32 enabled_mask) {
     const u64 epoch = scheduler.RecordingEpoch();
     if (epoch != last_vertex_epoch) {

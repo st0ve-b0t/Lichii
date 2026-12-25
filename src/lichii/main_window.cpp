@@ -243,6 +243,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "common/nextendo.h"
 #include "common/nextendo_switch2.h"
 #include "common/nx2_activity.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/npln_patch_catalog.h"
 #include "common/scm_rev.h"
 #include "common/scope_exit.h"
@@ -2435,7 +2436,7 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
     if (!emulation_running) {
         return;
     }
-    if (UISettings::values.pause_when_in_background) {
+    if (UISettings::values.pause_when_in_background && !Common::Autopilot::On()) {
         if (QtCommon::emu_thread->IsRunning() &&
             (state & (Qt::ApplicationHidden | Qt::ApplicationInactive))) {
             auto_paused = true;

@@ -134,6 +134,9 @@ public:
     /// The stamp is mapped here, or with an owner (DrawStamp) once the draw is recorded.
     void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
                        u32 ensure_vertex_mask = 0);
+    /// GPURender: a submission followed PlayCollected in a draw: binds the draw's index and vertex
+    /// buffers in the new command buffer.
+    void BindDrawBuffersAgain(const VideoCommon::CommandArena& commands, u32 ensure_vertex_mask);
     /// GPURender: maps the stamp of the draw or dispatch it plays once that is recorded, instead of
     /// where its buffer commands are. In between, updating the render targets can submit (or wait
     /// for the host GPU, to read an image back): the draw then goes in a later tick than those

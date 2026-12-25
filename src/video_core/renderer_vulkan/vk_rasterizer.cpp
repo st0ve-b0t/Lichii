@@ -36,6 +36,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
 #include "common/logging.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -6891,7 +6892,7 @@ void RasterizerVulkan::TickFrame() {
         } else {
             gpu.RunOnBackThread([this] { TickFrameBackLight(); }, false);
         }
-        if (ab_cycle || timed_test) {
+        if (ab_cycle || timed_test || Common::Autopilot::On()) {
             gpu.RunOnBackThread(
                 [this, present_ns = VideoCommon::Nx2Profile::Now()] { TickAbCycle(present_ns); },
                 false);
@@ -6901,13 +6902,21 @@ void RasterizerVulkan::TickFrame() {
     RENDER_LEND(TickFrame())
     TickFrameRender();
     TickFrameBackFull();
-    if (ab_cycle || timed_test) {
+    if (ab_cycle || timed_test || Common::Autopilot::On()) {
         TickAbCycle(VideoCommon::Nx2Profile::Now());
     }
 }
 
 void RasterizerVulkan::TickAbCycle(u64 present_ns) {
     const auto& counts = VideoCommon::BackDrawCosts::g_counts;
+    if (Common::Autopilot::On()) {
+        Common::Autopilot::g_draws.store(counts.draws_before + counts.draws,
+                                         std::memory_order_relaxed);
+        // On the way to the spot there is nothing to measure.
+        if (!Common::Autopilot::g_arrived.load(std::memory_order_acquire)) {
+            return;
+        }
+    }
     if (timed_test) {
         timed_test->Frame(present_ns, counts.draws_before + counts.draws);
     }

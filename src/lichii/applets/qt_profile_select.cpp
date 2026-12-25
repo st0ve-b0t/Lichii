@@ -19,6 +19,8 @@
 #include <QTreeView>
 #include <QVBoxLayout>
 #include "common/fs/path_util.h"
+#include "common/nx2_autopilot_state.h"
+#include "common/settings.h"
 #include "common/string_util.h"
 #include "core/constants.h"
 #include "core/core.h"
@@ -311,6 +313,13 @@ int QtProfileSelectionDialog::exec() {
     // Skip profile selection when there's only one.
     if (profile_manager.GetUserCount() == 1) {
         user_index = 0;
+        return QDialog::Accepted;
+    }
+    // Nobody is there to answer. The recording ran with the same user.
+    if (Common::Autopilot::On()) {
+        const auto count = static_cast<s32>(profile_manager.GetUserCount());
+        user_index = std::clamp(Settings::values.current_user.GetValue(), 0,
+                                (std::max)(count - 1, 0));
         return QDialog::Accepted;
     }
     if (Spotlight::IsBigPictureActive()) {
