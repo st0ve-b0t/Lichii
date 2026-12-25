@@ -86,6 +86,13 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0100ECD018EBE000 | Paper Mario: The Thousand-Year Door (Switch 1) |
 | 0100C3601518C000 | Sid Meier's Civilization VII (Switch 1) |
 | 0100DCA0064A6000 | Luigi's Mansion 3 (Switch 1) |
+| 04009B802881A000 | Mewgenics |
+| 0100B3F000BE2000 | Pokkén Tournament DX (Switch 1) |
+| 0100B76027538000 | Unicorn Academy: Island of Magic (Switch 1) |
+| 0400F5802371E000 | ELDEN RING Tarnished Edition |
+| 0400CA902660C000 | Devil May Cry 5 |
+| 0400A58024718000 | Resident Evil Requiem |
+| 04008C6024BB4000 | The Elder Scrolls V: Skyrim Anniversary Edition |
 | 0100000000001000 | HOME Menu |
 | 0100000000001009 | Mii editor applet |
 

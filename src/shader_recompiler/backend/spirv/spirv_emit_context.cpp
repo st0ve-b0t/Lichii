@@ -2744,12 +2744,16 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
                 DefineOutput(*this, type, invocations, spv::BuiltIn::ClipDistance, initializer);
         }
     }
-    if (info.stores[IR::Attribute::Layer] &&
+    if ((info.stores[IR::Attribute::Layer] || runtime_info.viewport_relative_layer) &&
         (profile.support_viewport_index_layer_non_geometry || stage == Stage::Geometry)) {
         if (stage == Stage::Fragment) {
             throw NotImplementedException("Storing Layer in fragment stage");
         }
         layer = DefineOutput(*this, U32[1], invocations, spv::BuiltIn::Layer);
+        if (runtime_info.viewport_relative_layer) {
+            Decorate(layer, spv::Decoration::ViewportRelativeNV);
+            clear_viewport_relative_layer = !info.stores[IR::Attribute::Layer];
+        }
     }
     if (info.stores[IR::Attribute::ViewportIndex] &&
         (profile.support_viewport_index_layer_non_geometry || stage == Stage::Geometry)) {

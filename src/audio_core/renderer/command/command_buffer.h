@@ -150,6 +150,26 @@ public:
                                      u32 biquad_index, bool use_float_processing);
 
     /**
+     * Generate a command fading from a voice's old biquad filter to its current one, adding it to
+     * the command list.
+     *
+     * @param node_id      - Node id of the voice this command is generated for.
+     * @param voice_info   - The voice info this command takes the new biquad parameters from.
+     * @param voice_state  - Used by the AudioRenderer to track previous samples.
+     * @param old_biquad   - The filter to fade out.
+     * @param curve        - How to fade.
+     * @param buffer_count - Number of active mix buffers,
+     *                       command will generate at this index + channel.
+     * @param channel      - Channel index for this filter to work on.
+     * @param biquad_index - Which biquad filter to use for this command (0-1).
+     */
+    void GenerateBiquadFilterCrossFadeCommand(s32 node_id, const VoiceInfo& voice_info,
+                                              const VoiceState& voice_state,
+                                              const VoiceInfo::BiquadFilterParameter2& old_biquad,
+                                              BiquadFadeCurve curve, s16 buffer_count, s8 channel,
+                                              u32 biquad_index);
+
+    /**
      * Generate a biquad filter effect command, adding it to the command list.
      *
      * @param node_id              - Node id of the voice this command is generated for.

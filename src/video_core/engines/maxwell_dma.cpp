@@ -448,7 +448,7 @@ bool MaxwellDMA::NativeTilingAt(GPUVAddr address, size_t size) {
     // An image the texture cache reads in the Maxwell GOB order (TotK's movie textures, which
     // the game fills with pitch-to-block copies each frame) is written in that order too, and so
     // is memory no image covers yet in a title whose hinted textures all take that order.
-    return memory_manager.UsesNativeTiling() &&
+    return memory_manager.UsesNativeGobOrder() &&
            !rasterizer->AccessAccelerateDMA().UsesMaxwellGobLayout(address, size);
 }
 

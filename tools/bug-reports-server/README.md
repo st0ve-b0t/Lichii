@@ -7,7 +7,7 @@ It has two ports that never share routes:
 
 | Port | For | Login |
 |---|---|---|
-| 8770 | Uploads from the app: [UPLOAD-API.md](UPLOAD-API.md) | None. A report can only be sent, checked or deleted with its own key |
+| 8770 | Uploads from the app: [UPLOAD-API.md](UPLOAD-API.md) | None. A report can only be sent, checked, answered with "Still happens" or deleted with its own key |
 | 8780 | The private dashboard: [API.md](API.md) | Cloudflare Access. Without it, every request is refused |
 
 The dashboard pages are plain HTML, CSS and JavaScript in `web/`, built into the program. They load nothing from other sites.
@@ -39,6 +39,7 @@ Put these in `.env.server`, one `NAME=value` per line, without quotes.
 | `BUGREPORTS_PAUSED` | 0 | `1` refuses new reports and keeps the dashboard running |
 | `BUGREPORTS_CAPY_WEBHOOK_URL` | | Turns on "Send to Capy". See [Send problems to Capy](#send-problems-to-capy) |
 | `BUGREPORTS_CAPY_PER_DAY` | 5 | Problems sent to Capy in a day, up to 100. The day starts at midnight UTC |
+| `BUGREPORTS_GITHUB_API` | `https://api.github.com/repos/zortos293/lichii` | Where the server looks up releases. `0` turns that off |
 | `BUGREPORTS_MESSAGE` | | A short text the app can show, for example why sending is paused |
 
 After a change, run `sudo docker compose up -d`. A wrong value stops the server from starting, and
@@ -122,6 +123,20 @@ confirm. Every thread costs money.
 If the address leaks, rotate it in Capy. The old one stops at once. Remove the setting to go back to copying.
 
 The brief has what players typed, up to 300 characters from each of the 20 newest reports. [API.md](API.md) lists the rest.
+
+## Which release has a fix
+
+Lichii tells players which build should have the fix for their report. The server works that out itself:
+
+- Every 15 minutes it reads the public releases of `zortos293/lichii` on GitHub, with at most 10 requests and no login. It sends
+  nothing about reports.
+- The fix is the merge commit of the pull request that is linked to the problem. The first nightly and the first stable
+  release with that commit have the fix. **Next nightly** then becomes that nightly on the dashboard.
+- Without a linked pull request, it takes the newest commit on `nx2` from when the problem was marked fixed. So link the pull
+  request, and link the new one if a problem came back and has another fix.
+- While a linked pull request is open, players read that the fix isn't out yet.
+
+When GitHub can't be reached, players keep reading what was known, and the log has a line about it.
 
 ## Back up and restore
 

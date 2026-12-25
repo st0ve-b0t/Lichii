@@ -52,7 +52,13 @@ public:
     }
 
     void OnGpuReady() {
+        guest_cores_started = true;
         gpu_barrier->Sync();
+    }
+
+    /// Whether OnGpuReady let the guest cores run since the last Shutdown.
+    [[nodiscard]] bool GuestCoresStarted() const {
+        return guest_cores_started;
     }
 
     bool Initialize(Kernel::KProcess* process = nullptr);
@@ -96,6 +102,7 @@ private:
     static constexpr std::size_t max_cycle_runs = 5;
 
     std::optional<Common::Barrier> gpu_barrier{};
+    bool guest_cores_started{};
     struct CoreData {
         std::shared_ptr<Common::Fiber> host_context;
         std::jthread host_thread;

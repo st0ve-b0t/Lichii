@@ -43,6 +43,11 @@ public:
     virtual u32 Estimate(const MultiTapBiquadFilterCommand& command) const = 0;
     virtual u32 Estimate(const CaptureCommand& command) const = 0;
     virtual u32 Estimate(const CompressorCommand& command) const = 0;
+
+    /// Runs two filters. The console's own figure for this command is not known.
+    u32 Estimate(const BiquadFilterCrossFadeCommand&) const {
+        return Estimate(BiquadFilterCommand{}) * 2;
+    }
 };
 
 class CommandProcessingTimeEstimatorVersion1 final : public ICommandProcessingTimeEstimator {

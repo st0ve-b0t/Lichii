@@ -15,6 +15,7 @@
 #include "video_core/macro.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
+#include "video_core/textures/texture.h"
 
 namespace Tegra::Control {
 namespace {
@@ -76,6 +77,9 @@ void ChannelState::Init(Core::System& system, u64 program_id_) {
         // Switch 2 command streams use Ampere classes with Turing+ (MME64) macros, and its
         // block-linear surfaces the console's GOB swizzle.
         memory_manager->EnableNativeTiling();
+        if (Texture::UsesMaxwellGobOrder(program_id)) {
+            memory_manager->UseMaxwellGobOrder();
+        }
         const auto macros = Nx2MacroContext();
         payload->maxwell_3d.SetNativeMacroContext(macros);
         payload->maxwell_3d.SetNativeTuringMacroMode(true);

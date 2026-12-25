@@ -34,6 +34,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/shader_environment.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace VideoCore {
@@ -485,6 +486,7 @@ public:
         None,
         WritesImages,
         Mesh,
+        RectTextures,
         NotConfigured,
         Count,
     };
@@ -541,6 +543,34 @@ public:
     void SetEngine(Tegra::Engines::Maxwell3D* maxwell3d_, Tegra::MemoryManager* gpu_memory_) {
         maxwell3d = maxwell3d_;
         gpu_memory = gpu_memory_;
+    }
+
+    /// Whether a stage samples a texture at pixel coordinates (Shader::Info::rect_textures).
+    [[nodiscard]] bool SamplesRectTextures() const noexcept {
+        return samples_rect_textures;
+    }
+
+    [[nodiscard]] VideoCommon::RectTextureHeaders ReadRectTextureHeaders(
+        const Tegra::Engines::Maxwell3D& engine, Tegra::MemoryManager& memory) const;
+
+    /// The same key translated while some of those textures had normalized coordinates. The key
+    /// can't tell the translations apart, as the texture headers aren't in it.
+    struct CoordinateVariant {
+        u32 rect;                                   ///< See RectTextureHeaders
+        std::unique_ptr<GraphicsPipeline> pipeline; ///< Null when it doesn't translate
+    };
+
+    [[nodiscard]] std::span<const CoordinateVariant> CoordinateVariants() const noexcept {
+        return coordinate_variants;
+    }
+
+    GraphicsPipeline* AddCoordinateVariant(u32 rect, std::unique_ptr<GraphicsPipeline> variant) {
+        // Its draws look the pipeline up again: a delta draw would keep this choice.
+        if (variant) {
+            variant->delta_blocker = DeltaBlocker::RectTextures;
+        }
+        coordinate_variants.push_back({rect, std::move(variant)});
+        return coordinate_variants.back().pipeline.get();
     }
 
 private:
@@ -714,6 +744,10 @@ private:
     bool texture_memo_eligible{};
     VideoCommon::SampledTextureMemo texture_memo;
     bool writes_images{};
+    bool keeps_pixel_state{};
+
+    bool samples_rect_textures{};
+    std::vector<CoordinateVariant> coordinate_variants;
 
     DeltaBlocker delta_blocker{};
     bool delta_views_valid{};

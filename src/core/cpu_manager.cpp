@@ -65,6 +65,7 @@ bool CpuManager::Initialize([[maybe_unused]] Kernel::KProcess* process) {
 }
 
 void CpuManager::Shutdown() {
+    guest_cores_started = false;
     for (std::size_t core = 0; core < num_cores; core++) {
         if (core_data[core].host_thread.joinable()) {
             core_data[core].host_thread.request_stop();

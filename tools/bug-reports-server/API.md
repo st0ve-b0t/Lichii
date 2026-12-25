@@ -55,7 +55,7 @@ Errors look like `{"error": {"code": "not_found", "message": "not found"}}`.
 ### `GET /problems`
 
 Parameters: `status` (`open`, `new`, `investigating`, `fixed`, `ignored`), `program_id`, `gpu_vendor`, `q` (problem title,
-reason, note, issue, game, description or report ID), `sort` (`fix_next`, `last_seen`, `reports`), `limit`, `offset`, `tz`.
+reason, note, answer, issue, game, description or report ID), `sort` (`fix_next`, `last_seen`, `reports`), `limit`, `offset`, `tz`.
 
 Answer: `{"problems": [...], "total": 7, "next_offset": null}`. Each problem has:
 
@@ -69,7 +69,9 @@ Answer: `{"problems": [...], "total": 7, "next_offset": null}`. Each problem has
 | `fixed_in` | Build tag, or empty |
 | `reopened_in` | Tag of the build that brought a fixed problem back, or empty |
 | `issue` | GitHub URL, or empty |
-| `note` | Free text from a person, for example how far the fix is |
+| `note` | Free text from a person, for example how far the fix is. Only for maintainers: the upload API never reads it |
+| `players` | What Lichii gets for a report in this problem: the `outcome` in [UPLOAD-API.md](UPLOAD-API.md#4-get-v1reportsid), with the answer for players |
+| `answer_at` | When the answer for players was last changed, or `null` without one |
 | `game` | `{"program_id", "title"}` of the game with the most reports, or `null` |
 | `reports`, `reports_today`, `reports_7_days` | Counts |
 | `days` | 14 counts, oldest first. The last one is today |
@@ -143,12 +145,16 @@ The problem's reports are `GET /reports?problem={id}`.
 
 ### `PATCH /problems/{id}`
 
-Any of `title`, `note` (up to 2,000 characters), `issue`, `status`, `fixed_in`. Answers with the problem.
+Any of `title`, `note` (up to 2,000 characters), `answer` (up to 280), `issue`, `status`, `fixed_in`. Answers with the problem.
 
 - `{"status": "fixed", "fixed_in": "build-740"}` marks it fixed in a build. The tag may be one that isn't out yet. A new
   report from that build, or from a release known to be newer, sets the status back to `new` and fills `reopened_in`.
   Unpublished builds (channel `dev`) don't count as newer.
-- `fixed` without `fixed_in` never reopens. `ignored` never reopens.
+- `fixed_in` can also be `next-nightly`. It becomes the tag of the first nightly with the fix once that is out. See
+  [Which release has a fix](README.md#which-release-has-a-fix).
+- A player who has the fix can also reopen the problem, with "Still happens" in Lichii. That fills `reopened_in` too.
+- `answer` is plain text that every player with a report in this problem can read. `""` takes it back.
+- `fixed` without `fixed_in` never reopens by a new report. `ignored` never reopens.
 - `issue` is a GitHub issue or pull request URL. `""` removes it.
 
 ### `GET /problems/{id}/brief`

@@ -57,6 +57,10 @@ void Fail(std::string_view how) {
     } else if (how == "device") {
         Common::CrashRecord::WriteHere(Common::CrashRecord::Kind::DeviceLost);
         std::_Exit(1);
+    } else if (how == "queries") {
+        Common::CrashRecord::WriteHere(Common::CrashRecord::Kind::DeviceLost,
+                                       std::source_location::current(), "queries_missing");
+        std::_Exit(1);
     }
 }
 

@@ -26,6 +26,9 @@ public:
      */
     void ReleaseKey(int key_code);
 
+    /// Returns true if a controller input is bound to the key
+    bool IsKeyBound(int key_code) const;
+
     /**
      * Sets the status of the keyboard key to pressed
      * @param key_index index of the key to press

@@ -571,6 +571,52 @@ TEST_CASE("Ampere LDG.E.STRONG.GPU with a uniform base loads coherently", "[vide
     CHECK(((load >> 48) & 7) == 4);
 }
 
+TEST_CASE("Ampere generic loads read their global address", "[video_core][ampere]") {
+    const auto lower = [](const Instruction& load) { return LowerToMaxwell(std::array{load, EXIT}); };
+
+    // LD.E.STRONG.SM R3, [UR6+0x10]: the uniform pair is the whole address.
+    const Instruction uniform_load{{0xff037980, 0x00001006, 0x0c10a900, 0}};
+    const auto uniform = lower(uniform_load);
+    INFO(uniform.error);
+    REQUIRE(static_cast<bool>(uniform));
+    CHECK(uniform.instructions.front() == 0xeed420000107de03ULL);
+
+    // LD.E.STRONG.SM R4, [R2.64+UR6+0x10]: R250:R251 = UR6:UR7 + R2:R3.
+    auto indexed = uniform_load;
+    indexed.words[0] = 0x02047980;
+    const auto sum = lower(indexed);
+    INFO(sum.error);
+    REQUIRE(static_cast<bool>(sum));
+    REQUIRE(sum.instructions.size() == 4);
+    CHECK(sum.instructions[0] == 0x5c1080000027defaULL);
+    CHECK(sum.instructions[1] == 0x5c1008000037dffbULL);
+    CHECK(sum.instructions[2] == 0xeed420000107fa04ULL);
+
+    // LD.E.64 R4, [R2+0x8].
+    const auto pair = lower(Instruction{{0x02047980, 0x00000800, 0x0010ab00, 0}});
+    INFO(pair.error);
+    REQUIRE(static_cast<bool>(pair));
+    CHECK(pair.instructions.front() == 0xeed5200000870204ULL);
+
+    // An odd uniform pair, a 32-bit address and an unknown modifier.
+    for (const Instruction& invalid : {Instruction{{0xff037980, 0x00001007, 0x0c10a900, 0}},
+                                       Instruction{{0xff037980, 0x00001006, 0x0c10a800, 0}},
+                                       Instruction{{0xff037980, 0x00001006, 0x0c12a900, 0}},
+                                       Instruction{{0x03047980, 0x00000800, 0x0010a900, 0}}}) {
+        CHECK_FALSE(lower(invalid));
+    }
+
+    // Beside a local store, a shared store or an LDGSTS copy to shared memory, the address may point into that memory instead.
+    for (const Instruction& store : {Instruction{{0x02007387, 0x00000001, 0x00100800, 0}},
+                                     Instruction{{0x02007388, 0x00000001, 0x00000800, 0}},
+                                     Instruction{{0x02067fae, 0x00000000, 0x0f901c08, 0}}}) {
+        REQUIRE(static_cast<bool>(LowerToMaxwell(std::array{store, EXIT})));
+        const auto refused = LowerToMaxwell(std::array{store, uniform_load, EXIT});
+        CHECK_FALSE(refused);
+        CHECK(refused.error == "native generic load beside local or shared memory");
+    }
+}
+
 TEST_CASE("Ampere SHF.R.U64 immediate shifts keep their amount", "[video_core][ampere]") {
     // SHF.R.U64 R14, R14, n, R17 (Ocarina vertex shader 1a55fa57a335b963). The Maxwell
     // translator reads the immediate from bits 20-38, so no max-shift bits may be set there.

@@ -70,6 +70,13 @@ void SetFixedPipelinePointSize(EmitContext& ctx) {
     }
 }
 
+/// The viewport is added to the layer the shader writes, which is 0 when it writes none.
+void SetViewportRelativeLayer(EmitContext& ctx) {
+    if (ctx.clear_viewport_relative_layer) {
+        ctx.OpStore(ctx.layer, ctx.u32_zero_value);
+    }
+}
+
 Id DefaultVarying(EmitContext& ctx, u32 num_components, u32 element, Id zero, Id one,
                   Id default_vector) {
     switch (num_components) {
@@ -178,6 +185,7 @@ void EmitPrologue(EmitContext& ctx) {
     if (ctx.stage == Stage::VertexB || ctx.stage == Stage::Geometry) {
         SetFixedPipelinePointSize(ctx);
     }
+    SetViewportRelativeLayer(ctx);
     if (ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) {
         EmitMeshPrologue(ctx);
     }
@@ -218,6 +226,7 @@ void EmitEmitVertex(EmitContext& ctx, const IR::Value& stream) {
     }
     // Restore fixed pipeline point size after emitting the vertex
     SetFixedPipelinePointSize(ctx);
+    SetViewportRelativeLayer(ctx);
     RestoreNoPerspectiveOutputs(ctx, scaled);
 }
 

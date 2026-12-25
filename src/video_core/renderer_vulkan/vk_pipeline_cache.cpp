@@ -268,6 +268,11 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
     const bool has_geometry{key.unique_hashes[4] != 0 && !programs[4].is_geometry_passthrough};
     const bool gl_ndc{key.state.ndc_minus_one_to_one != 0};
     const float point_size{std::bit_cast<float>(key.state.point_size)};
+    if (stage != Shader::Stage::Fragment && key.state.viewport_relative_layer != 0) {
+        info.viewport_relative_layer = device.IsNvViewportArray2Supported() &&
+                                       (program.info.stores[Shader::IR::Attribute::ViewportIndex] ||
+                                        program.info.stores[Shader::IR::Attribute::ViewportMask]);
+    }
     switch (stage) {
     case Shader::Stage::VertexB:
         if (!has_geometry) {
@@ -1257,6 +1262,55 @@ void PipelineCache::SaveUsedPipelines() {
 }
 
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
+    GraphicsPipeline* const pipeline{LookupGraphicsPipeline(key_unchanged)};
+    if (pipeline != nullptr && pipeline->SamplesRectTextures()) {
+        last_lookup_kept = false;
+        return PipelineForRectTextures(pipeline);
+    }
+    return pipeline;
+}
+
+GraphicsPipeline* PipelineCache::PipelineForRectTextures(GraphicsPipeline* pipeline) {
+    constexpr size_t MaxVariants = 8;
+    const auto headers{pipeline->ReadRectTextureHeaders(*maxwell3d, *gpu_memory)};
+    if (headers.Fit(headers.AllRect())) {
+        return pipeline;
+    }
+    // A variant can sample more textures at pixel coordinates than the first translation did.
+    const auto fits{[&](const GraphicsPipeline::CoordinateVariant& candidate) {
+        if (!headers.Fit(candidate.rect)) {
+            return false;
+        }
+        if (!candidate.pipeline || !candidate.pipeline->SamplesRectTextures()) {
+            return true;
+        }
+        const auto own{candidate.pipeline->ReadRectTextureHeaders(*maxwell3d, *gpu_memory)};
+        return own.Fit(own.AllRect());
+    }};
+    const auto variants{pipeline->CoordinateVariants()};
+    const auto it{std::ranges::find_if(variants, fits)};
+    GraphicsPipeline* variant{};
+    if (it != variants.end()) {
+        variant = it->pipeline.get();
+    } else if (variants.size() < MaxVariants) {
+        LOG_INFO(Render_Vulkan,
+                 "Translating graphics pipeline {:016x} again: a texture it samples at pixel "
+                 "coordinates has normalized ones now",
+                 graphics_key.Hash());
+        variant = pipeline->AddCoordinateVariant(
+            headers.rect, CreateGraphicsPipeline(&pipeline->MappedPointers(), false));
+        if (variant != nullptr) {
+            variant->SetDepthFeedback(CurrentDepthFeedback());
+        }
+    }
+    if (variant == nullptr) {
+        return pipeline;
+    }
+    variant->MarkUsed(frame_count);
+    return variant->IsBuilt() ? variant : BuiltPipeline(variant);
+}
+
+GraphicsPipeline* PipelineCache::LookupGraphicsPipeline(bool key_unchanged) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentGraphicsPipeline");
 
     if (VideoCommon::GpuSplit::TracksGraphicsLookups()) {

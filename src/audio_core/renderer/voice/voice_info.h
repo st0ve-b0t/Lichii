@@ -20,6 +20,18 @@ class VoiceContext;
 struct VoiceState;
 
 /**
+ * How the output of a voice's old biquad filter turns into that of its new one, over one frame.
+ */
+enum class BiquadFadeCurve : u8 {
+    /// Switch to the new filter at once
+    None,
+    /// The weights change linearly
+    Linear,
+    /// The weights are square roots, which keeps the power constant
+    SquareRoot,
+};
+
+/**
  * Represents one voice. Voices are essentially noises, and they can be further mixed and have
  * effects applied to them, but voices are the basis of all sounds.
  */
@@ -35,7 +47,9 @@ public:
     struct Flags {
         u8 IsVoicePlayedSampleCountResetAtLoopPointSupported : 1;
         u8 IsVoicePitchAndSrcSkippedSupported : 1;
+        u8 IsBiquadFilterCrossFadeEnabled : 1;
     };
+    static_assert(sizeof(Flags) == 0x1, "VoiceInfo::Flags has the wrong size!");
 
     /**
      * A wavebuffer contains information on the data source buffers.
@@ -210,7 +224,7 @@ public:
         /* 0x174 */ Flags flags;
         /* 0x175 */ u8 reserved3;
         /* 0x176 */ SrcQuality src_quality;
-        /* 0x177 */ u8 reserved4;
+        /* 0x177 */ BiquadFadeCurve biquad_fade_curve;
         /* 0x178 */ u32 external_context;
         /* 0x17C */ u32 external_context_size;
         /* 0x180 */ u32 reserved5;

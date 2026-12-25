@@ -71,6 +71,18 @@ namespace VideoCommon {
 
 enum class DepthFeedback : u8 { None, Capture, Reuse };
 
+/// Whether a draw that samples one of its own colour targets in this format reads a copy taken
+/// before the draw: reading the target while it is written is undefined. Xenoblade Chronicles 2
+/// discards pixels by such a read when it blends its clouds, and blocks of them went missing. It
+/// has about three of these draws a frame; a copy for each could be slow in other games.
+[[nodiscard]] inline bool CopiesColorFeedback(VideoCore::Surface::PixelFormat format,
+                                              u64 program_id) {
+    constexpr u64 Xenoblade2Switch2 = 0x0400E95004038001ULL;
+    return format == VideoCore::Surface::PixelFormat::A2B10G10R10_UNORM ||
+           (program_id == Xenoblade2Switch2 && VideoCore::Surface::GetFormatType(format) ==
+                                                   VideoCore::Surface::SurfaceType::ColorTexture);
+}
+
 /// What TextureCacheRuntime::DefineRecycledContents did with a pooled image whose first use
 /// defines none of it.
 enum class RecycledFill : u8 {
@@ -87,6 +99,9 @@ using namespace Common::Literals;
 struct ImageViewInOut {
     u32 index{};
     bool blacklist{};
+    /// The image takes the resolution scale of the render targets bound now, which the caller
+    /// updates before (Shader::ImageDescriptor::is_pixel_state).
+    bool follow_targets{};
     ImageViewId id{};
 };
 
@@ -552,8 +567,9 @@ public:
         return render_targets;
     }
 
-    [[nodiscard]] bool HasA2B10G10R10ColorRT() const noexcept {
-        return has_a2b10g10r10_color_rt;
+    /// Whether a colour target is in a format of CopiesColorFeedback.
+    [[nodiscard]] bool HasCopiedColorRT() const noexcept {
+        return has_copied_color_rt;
     }
 
     [[nodiscard]] Runtime& GetRuntime() noexcept {
@@ -763,6 +779,11 @@ private:
     void RefreshContents(Image& image, ImageId image_id);
     void NoteHostOutOfMemory(std::string_view operation, const ImageBase& image);
 
+    using DownloadMap = decltype(std::declval<Runtime&>().DownloadStagingBuffer(size_t{}, true));
+    /// A deferred staging buffer to download an image into. Nothing when there is no memory for
+    /// one, nor for the next 60 frames.
+    std::optional<DownloadMap> TryDownloadStagingBuffer(size_t size);
+
     /// Upload data from guest to an image
     template <typename StagingBuffer>
     void UploadImageContents(Image& image, StagingBuffer& staging_buffer);
@@ -971,7 +992,7 @@ private:
     RenderTargets render_targets;
     u64 render_targets_serial = 0;
     u32 rt_active_mask = 0;
-    bool has_a2b10g10r10_color_rt = false;
+    bool has_copied_color_rt = false;
     std::array<ImageId, 8> rt_image_id{};
     ImageId rt_depth_image_id{};
     bool has_failed_render_target = false;
@@ -1088,7 +1109,7 @@ private:
         u64 size;
         ImageInfo info;
         boost::container::small_vector<BufferImageCopy, 16> copies;
-        decltype(std::declval<Runtime&>().DownloadStagingBuffer(size_t{}, true)) map;
+        DownloadMap map;
         bool cancelled;
         KeepRanges keep{};
         /// The modification tick of the data each kept range holds instead (newer images', or
@@ -1288,6 +1309,7 @@ private:
     Common::ScratchBuffer<u8> swizzle_data_buffer;
     Common::ScratchBuffer<u8> unswizzle_data_buffer;
     u64 host_oom_retry_frame{};
+    u64 download_oom_retry_frame{};
     u64 host_oom_failures{};
     std::chrono::steady_clock::time_point host_oom_log_time{};
     /// What the last CPU upload spent touching, reading and untiling guest memory, for

@@ -909,6 +909,10 @@ GraphicsPipeline::GraphicsPipeline(
     writes_images = std::ranges::any_of(stage_infos, [&](const Shader::Info& info) {
         return any_written(info.image_descriptors) || any_written(info.image_buffer_descriptors);
     });
+    keeps_pixel_state = std::ranges::any_of(stage_infos, [](const Shader::Info& info) {
+        return std::ranges::any_of(info.image_descriptors,
+                                   &Shader::ImageDescriptor::is_pixel_state);
+    });
     const auto block = [&](DeltaBlocker blocker) {
         if (delta_blocker == DeltaBlocker::None) {
             delta_blocker = blocker;
@@ -919,6 +923,11 @@ GraphicsPipeline::GraphicsPipeline(
     }
     if (IsMeshPipeline()) {
         block(DeltaBlocker::Mesh);
+    }
+    samples_rect_textures = std::ranges::any_of(
+        stage_infos, [](const Shader::Info& info) { return !info.rect_textures.empty(); });
+    if (samples_rect_textures) {
+        block(DeltaBlocker::RectTextures);
     }
     for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
         const Shader::Info& info = stage_infos[stage];
@@ -2141,7 +2150,8 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                 for (u32 index = 0; index < desc.count; ++index, ++handle) {
                     views.push_back({
                         .index = TexturePair(*handle, via_header_index).first,
-                        .blacklist = desc.is_written,
+                        .blacklist = desc.is_written && !desc.is_pixel_state,
+                        .follow_targets = desc.is_pixel_state,
                         .id = {},
                     });
                 }
@@ -2149,6 +2159,9 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
         }
         ASSERT(views.size() == num_image_elements);
         ASSERT(samplers.size() == num_textures);
+        if (keeps_pixel_state) {
+            texture_cache.UpdateRenderTargets(false, 1, bounding_scissors);
+        }
         {
             Profile::Scope scope{Profile::Zone::FillImageViews};
             texture_cache.FillImageViews(std::span(views.data(), views.size()), false,
@@ -2628,12 +2641,14 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             entry.valid = true;
             return true;
         }};
-        const auto add_image{[&](const auto& desc, bool blacklist) LAMBDA_FORCEINLINE {
+        const auto add_image{[&](const auto& desc, bool blacklist,
+                                 bool follow_targets = false) LAMBDA_FORCEINLINE {
             for (u32 index = 0; index < desc.count; ++index) {
                 const auto handle{read_handle(desc, index)};
                 views.push_back({
                     .index = handle.first,
                     .blacklist = blacklist,
+                    .follow_targets = follow_targets,
                     .id = {}
                 });
             }
@@ -2711,7 +2726,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         }
         if constexpr (Spec::has_images) {
             for (const auto& desc : info.image_descriptors) {
-                add_image(desc, desc.is_written);
+                add_image(desc, desc.is_written && !desc.is_pixel_state, desc.is_pixel_state);
             }
         }
 
@@ -2833,6 +2848,9 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             }
         }
     };
+    if (keeps_pixel_state) {
+        texture_cache.UpdateRenderTargets(false, 1, bounding_scissors);
+    }
     if (resolve_in_full) {
         Profile::Scope scope{Profile::Zone::FillImageViews};
         if (memo_hit && verify_memo) {
@@ -3429,6 +3447,15 @@ void GraphicsPipeline::KeepImageDescriptors(size_t stage, size_t first_entry) {
                               entries + end_entry);
 }
 
+VideoCommon::RectTextureHeaders GraphicsPipeline::ReadRectTextureHeaders(
+    const Tegra::Engines::Maxwell3D& engine, Tegra::MemoryManager& memory) const {
+    VideoCommon::RectTextureHeaders headers;
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        VideoCommon::ReadRectTextureHeaders(headers, stage_infos[stage], engine, memory, stage);
+    }
+    return headers;
+}
+
 bool GraphicsPipeline::CheckDepthFeedbackLoop(
     std::span<const VideoCommon::ImageViewInOut> views,
     const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry, bool views_retired,
@@ -3547,15 +3574,16 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
     std::span<const VideoCommon::ImageViewInOut> views,
     const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry, bool views_retired,
     std::span<const std::vector<VideoCommon::ImageViewInOut>* const> fragment_arrays) {
-    if (!stages[4] || mesh_emulation || writes_images || !texture_cache.HasA2B10G10R10ColorRT()) {
+    if (!stages[4] || mesh_emulation || writes_images || !texture_cache.HasCopiedColorRT()) {
         return true;
     }
-    constexpr auto format = VideoCore::Surface::PixelFormat::A2B10G10R10_UNORM;
+    const u64 program_id = Settings::GetCurrentProgramID();
     boost::container::small_vector<const ImageView*, 8> attachments;
     for (const auto id : texture_cache.GetRenderTargets().color_buffer_ids) {
         if (id) {
             const auto& attachment = texture_cache.GetImageView(id);
-            if (attachment.format == format && attachment.Samples() == VK_SAMPLE_COUNT_1_BIT) {
+            if (VideoCommon::CopiesColorFeedback(attachment.format, program_id) &&
+                attachment.Samples() == VK_SAMPLE_COUNT_1_BIT) {
                 attachments.push_back(&attachment);
             }
         }
@@ -3564,7 +3592,8 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
         return true;
     }
     const auto matches = [](const ImageView& sampled, const ImageView& attachment) {
-        return sampled.format == format && sampled.ImageHandle() == attachment.ImageHandle() &&
+        return sampled.format == attachment.format &&
+               sampled.ImageHandle() == attachment.ImageHandle() &&
                sampled.range == attachment.range;
     };
     const auto samples_attachment = [&](const auto& view) {
@@ -3619,7 +3648,9 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
             }
             const ImageView* const sampled = views_retired ? texture_cache.TryGetImageView(id)
                                                            : &texture_cache.GetImageView(id);
-            if (!sampled || sampled->format != format) {
+            if (!sampled || std::ranges::none_of(attachments, [&](const ImageView* attachment) {
+                    return matches(*sampled, *attachment);
+                })) {
                 continue;
             }
             // A reused slot or fallback descriptor can refer to a different Vulkan view.

@@ -741,12 +741,21 @@ struct System::Impl {
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
-        if (service_manager) {
+        const bool guest_cores_started = cpu_manager.GuestCoresStarted();
+        if (service_manager && !guest_cores_started) {
             // Services on host threads that still wait for one on the guest cores give up (after
             // a close during the boot shader load, the guest cores never started).
             service_manager->Close();
         }
         kernel.CloseServices();
+        if (guest_cores_started) {
+            // Services that are still starting wait for others on the host threads, so those give
+            // up only afterwards.
+            kernel.WaitForGuestServices();
+            if (service_manager) {
+                service_manager->Close();
+            }
+        }
         applet_manager.DropPendingProcess();
         kernel.ShutdownCores();
         // Each step done tells the frontend the teardown still moves (see

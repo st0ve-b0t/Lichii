@@ -81,6 +81,18 @@ TEST_CASE("A crash record becomes a report", "[frontend_common][automatic_report
     CHECK(std::regex_match(body["day"].get<std::string>(), std::regex{R"(\d{4}-\d\d-\d\d)"}));
 }
 
+TEST_CASE("A report tells a lost device from query results that never came",
+          "[frontend_common][automatic_report]") {
+    for (const char* const code : {"", "queries_missing"}) {
+        const auto report = BugReports::ReadCrashRecord(
+            Record(Facts(), fmt::format("kind device_lost\ncode {}\nwhere vk_query_cache.cpp\n"
+                                        "thread \nframe lichii 0x10\nend\n",
+                                        code)));
+        REQUIRE(report);
+        CHECK(report->body["failure"]["code"] == code);
+    }
+}
+
 TEST_CASE("A record that is cut short or broken is safe to read",
           "[frontend_common][automatic_report]") {
     const std::string whole =

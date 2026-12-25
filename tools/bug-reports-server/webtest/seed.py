@@ -280,7 +280,8 @@ def main():
     issue = "https://github.com/zortos293/lichii/issues/"
     edit("joining", title="Crash while joining textures")
     edit("launching", title="Never gets past Launching", status="investigating", issue=issue + "9003",
-         note="Reproduced on a test machine. Now checking why the first frame never finishes.")
+         note="Reproduced on a test machine. Now checking why the first frame never finishes.",
+         answer="For now, start the game with the update turned off.")
     edit("fence", title="GPU thread waits on a fence forever", issue=issue + "9001")
     edit("lost", title="Vulkan device lost while presenting")
     edit("memory", title="Out of video memory after a match", issue=issue + "9004")

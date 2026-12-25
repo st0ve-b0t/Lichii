@@ -80,10 +80,24 @@ server and the upload API are in `tools/bug-reports-server/`.
 - The zip is deleted only after the server confirms the whole file. When it can't be sent, it stays in
   `<log dir>/bug-reports/`.
 - **Cancel** stops the upload and asks the server to delete what it has.
-- The server gives the report its ID, `LR-XXXX-XXXX`. It is safe to post. The last ones are in
-  **Settings → Diagnostics**.
+- The server gives the report its ID, `LR-XXXX-XXXX`. It is safe to post. The last 50 are in
+  **Settings → Diagnostics → Bug reports**, where the player can also delete them.
 - Besides the zip, the server gets the description, the build, the OS, the game's title, ID and
   version, the GPU and driver, `state`, and the zip's size and SHA-256.
+
+## What happened to a report
+
+Lichii shows the player what happened to each sent report: received, in progress, should be fixed and in which build, not
+fixed yet, closed, or an answer from the maintainers. `src/frontend_common/bug_report_outcome.h` turns the server's
+answer into what the player reads, and `OutcomeWatch` in `bug_report_upload.h` asks for it.
+
+- It asks about each report at most once a day, from 20 s after the start, and when the player opens the list. Each
+  question has its own connection, in random order and about 40 s apart, so the questions don't show that the reports
+  come from one PC. The page above tells the player so.
+- **Still happens** opens the problem again on the server. Without a connection it is kept and sent later.
+- After an update, a card says once per build which reported problems should be fixed now. In Big Picture it is a window.
+  It never shows over a game. The update window names the reports that the update should fix.
+- A server that doesn't tell what happened leaves every report at "Sent".
 
 ## Files
 

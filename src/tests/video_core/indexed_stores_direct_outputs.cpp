@@ -153,10 +153,10 @@ struct Translation {
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool{32};
 
     /// Translates without host passthrough support, so a passthrough program is lowered.
-    Shader::IR::Program Translate(HandWrittenEnvironment& env) {
+    Shader::IR::Program Translate(HandWrittenEnvironment& env,
+                                  const Shader::HostTranslateInfo& host_info = {}) {
         Shader::Maxwell::Flow::CFG cfg{env, flow_pool, env.CfgOffset()};
-        return Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg,
-                                                 Shader::HostTranslateInfo{});
+        return Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host_info);
     }
 };
 
@@ -167,11 +167,16 @@ struct Case {
     std::vector<u64> program;
 };
 
-std::vector<u32> EmitSpirv(Shader::IR::Program& program, const char* name,
-                           const Shader::RuntimeInfo& runtime_info = {}) {
+Shader::Profile DefaultProfile() {
     Shader::Profile profile{};
     profile.supported_spirv = 0x00010600;
     profile.max_user_clip_distances = 8;
+    return profile;
+}
+
+std::vector<u32> EmitSpirv(Shader::IR::Program& program, const char* name,
+                           const Shader::RuntimeInfo& runtime_info = {},
+                           const Shader::Profile& profile = DefaultProfile()) {
     Shader::Backend::Bindings bindings;
     std::vector<u32> code{
         Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings)};
@@ -451,4 +456,70 @@ TEST_CASE("A merged dual vertex program takes its outputs from Vertex B's map",
     CHECK(merged.info.stores[Attribute::Generic0X]);
     CHECK(merged.info.stores[Attribute::PositionX]);
     CHECK_FALSE(merged.info.stores[Attribute::Generic3X]);
+}
+
+TEST_CASE("The viewport is added to the layer when the pipeline asks for it",
+          "[shader][viewport_relative_layer]") {
+    constexpr u32 ViewportMaskAddress = 0x3a0;
+    constexpr u32 OpCapability = 17;
+    constexpr u32 OpStore = 62;
+    constexpr u32 BuiltInViewportMask = 5253;
+    constexpr u32 DecorationViewportRelative = 5252;
+    constexpr u32 CapabilityShaderViewportMask = 5255;
+    struct LayerCase {
+        const char* name;
+        std::vector<u64> program;
+        bool relative;
+        bool writes_layer;
+    };
+    // A shadow program sends a primitive to several viewports and writes no layer itself.
+    const std::vector<LayerCase> cases{
+        {"viewport_mask", {StoreAttribute(ViewportMaskAddress), Exit}, false, false},
+        {"viewport_mask_relative", {StoreAttribute(ViewportMaskAddress), Exit}, true, false},
+        {"viewport_mask_relative_layer",
+         {StoreAttribute(ViewportMaskAddress), StoreAttribute(LayerAddress), Exit},
+         true,
+         true},
+    };
+    for (const LayerCase& test : cases) {
+        CAPTURE(test.name);
+        HandWrittenEnvironment env{Stage::Geometry, true, test.program};
+        Shader::HostTranslateInfo host_info{};
+        host_info.support_geometry_shader_passthrough = true;
+        host_info.support_viewport_mask = true;
+        Translation translation;
+        Shader::IR::Program program{translation.Translate(env, host_info)};
+        REQUIRE(program.info.stores[Attribute::ViewportMask]);
+
+        Shader::Profile profile{DefaultProfile()};
+        profile.support_geometry_shader_passthrough = true;
+        profile.support_viewport_mask = true;
+        Shader::RuntimeInfo runtime_info{};
+        runtime_info.viewport_relative_layer = test.relative;
+        const std::vector<u32> code{EmitSpirv(program, test.name, runtime_info, profile)};
+        REQUIRE_FALSE(code.empty());
+        CHECK(HasOutputBuiltIn(code, BuiltInViewportMask));
+        CHECK(HasOutputBuiltIn(code, BuiltInLayer) == test.relative);
+
+        std::vector<u32> layers;
+        u32 layer_stores{};
+        bool mask_capability{};
+        for (std::size_t word = 5; word < code.size(); word += code[word] >> 16) {
+            const u32 opcode{code[word] & 0xffff};
+            if (opcode == OpDecorate && code[word + 2] == DecorationViewportRelative) {
+                layers.push_back(code[word + 1]);
+            } else if (opcode == OpStore && Contains(layers, code[word + 1])) {
+                ++layer_stores;
+            } else if (opcode == OpCapability) {
+                mask_capability |= code[word + 1] == CapabilityShaderViewportMask;
+            }
+        }
+        CHECK(mask_capability);
+        REQUIRE(layers.size() == (test.relative ? 1U : 0U));
+        if (test.relative) {
+            CHECK(Contains(Decorated(code, DecorationBuiltIn, BuiltInLayer), layers[0]));
+            // The program's own store, or a zero written for it.
+            CHECK(layer_stores == 1);
+        }
+    }
 }

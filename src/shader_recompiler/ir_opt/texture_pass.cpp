@@ -2272,6 +2272,13 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             inst->SetArg(0, IR::Value{});
         }
         if (is_rect_sample) {
+            if (count == 1) {
+                const TextureDescriptor& desc{program.info.texture_descriptors[index]};
+                if (std::ranges::find(program.info.rect_textures, desc) ==
+                    program.info.rect_textures.end()) {
+                    program.info.rect_textures.push_back(desc);
+                }
+            }
             PatchImageSampleImplicitLod(*texture_inst.block, *texture_inst.inst);
         }
 
@@ -2413,6 +2420,8 @@ JoinedDescriptors JoinTextureInfo(Info& base, Info& source, std::span<const u32>
     for (auto& desc : source.image_descriptors) {
         add(desc, joined.images);
     }
+    base.rect_textures.insert(base.rect_textures.end(), source.rect_textures.begin(),
+                              source.rect_textures.end());
     return joined;
 }
 

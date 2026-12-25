@@ -205,7 +205,8 @@ func TestRejectedReportKeepsItsSummary(t *testing.T) {
 	c := s.sender(bundle(entry{"../evil", "x"}))
 	c.sendAll()
 	s.readAll()
-	if got := c.get().want(200, "").json(); !reflect.DeepEqual(got, map[string]any{"id": c.id, "state": "rejected"}) {
+	if got := c.get().want(200, "").json(); !reflect.DeepEqual(got, map[string]any{"id": c.id, "state": "rejected",
+		"outcome": map[string]any{"status": "received", "answer": "", "nightly": nil, "stable": nil, "reopened_in": nil}}) {
 		t.Fatalf("answer to the app: %v", got)
 	}
 	c.complete().want(200, "")

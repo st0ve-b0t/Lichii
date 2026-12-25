@@ -88,3 +88,57 @@ TEST_CASE("OoT's 1440p program at 1:1 is the full-size pass", "[video_core][ocar
     CHECK(FindOcarinaUpscalePass(0, 0xc033c3ddc9f0897bULL) == OneToOne);
     CHECK(FindOcarinaUpscalePass(0, 0) == None);
 }
+
+TEST_CASE("OoT upscale passes take a scene with their target's shape", "[video_core][ocarina]") {
+    using enum VideoCommon::OcarinaUpscalePass;
+    using VideoCommon::OcarinaUpscaleSizesMatch;
+    // The scaled pass with an ultrawide mod's scene (#1665).
+    CHECK(OcarinaUpscaleSizesMatch(Scaled, false, 3440, 1440, 3440, 1440));
+    CHECK(OcarinaUpscaleSizesMatch(Scaled, false, 2560, 1080, 2560, 1080));
+    CHECK(OcarinaUpscaleSizesMatch(Scaled, false, 3416, 1440, 3416, 1440));
+    CHECK(OcarinaUpscaleSizesMatch(Scaled, false, 2580, 1080, 3440, 1440));
+    CHECK(OcarinaUpscaleSizesMatch(Scaled, false, 2560, 1440, 3440, 1440));
+    CHECK_FALSE(OcarinaUpscaleSizesMatch(Scaled, false, 1920, 1440, 3440, 1440));
+    CHECK_FALSE(OcarinaUpscaleSizesMatch(Scaled, false, 3440, 1440, 2580, 1080));
+    // The full-size pass is 1:1, whatever its shape.
+    CHECK(OcarinaUpscaleSizesMatch(OneToOne, false, 3440, 1440, 3440, 1440));
+    CHECK(OcarinaUpscaleSizesMatch(OneToOne, false, 1920, 1080, 1920, 1080));
+    CHECK_FALSE(OcarinaUpscaleSizesMatch(OneToOne, false, 1280, 720, 1920, 1080));
+    // The 3/4 pass.
+    CHECK(OcarinaUpscaleSizesMatch(ThreeQuarter, false, 1920, 1080, 2560, 1440));
+    CHECK(OcarinaUpscaleSizesMatch(ThreeQuarter, false, 1440, 810, 1920, 1080));
+    CHECK_FALSE(OcarinaUpscaleSizesMatch(ThreeQuarter, false, 2560, 1440, 2560, 1440));
+}
+
+TEST_CASE("OoT upscale passes to a 16:9 target take the same scenes as before",
+          "[video_core][ocarina]") {
+    using enum VideoCommon::OcarinaUpscalePass;
+    // The rule of nx2 ee09ba2e04, for every scene size around 16:9.
+    const auto before = [](u32 w, u32 h, u32 target_w, u32 target_h) {
+        const s64 skew = s64{w} * 9 - s64{h} * 16;
+        return w <= target_w && h <= target_h && (skew < 0 ? -skew : skew) <= 32;
+    };
+    struct Target {
+        VideoCommon::OcarinaUpscalePass pass;
+        bool full_size;
+        u32 width;
+        u32 height;
+    };
+    for (const auto& target : {Target{OneToOne, true, 2560, 1440}, Target{Scaled, true, 2560, 1440},
+                               Target{ThreeQuarter, true, 2560, 1440},
+                               Target{Scaled, false, 1920, 1080},
+                               Target{Scaled, false, 1280, 720}}) {
+        u32 taken = 0;
+        u32 different = 0;
+        for (u32 h = 1; h <= target.height + 8; ++h) {
+            for (u32 w = h * 16 / 9 > 40 ? h * 16 / 9 - 40 : 1; w <= h * 16 / 9 + 40; ++w) {
+                const bool now = VideoCommon::OcarinaUpscaleSizesMatch(
+                    target.pass, target.full_size, w, h, target.width, target.height);
+                taken += now;
+                different += now != before(w, h, target.width, target.height);
+            }
+        }
+        CHECK(taken > 0);
+        CHECK(different == 0);
+    }
+}

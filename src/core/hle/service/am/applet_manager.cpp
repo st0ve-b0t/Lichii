@@ -383,6 +383,8 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
         PushInShowController(m_system, InitializeFakeCallerApplet(m_system, applet));
         break;
     default:
+        // No arguments, but the services still need the channels.
+        InitializeFakeCallerApplet(m_system, applet);
         break;
     }
 

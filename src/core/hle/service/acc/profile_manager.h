@@ -81,6 +81,7 @@ public:
     Result AddUser(const ProfileInfo& user);
     Result CreateNewUser(Common::UUID uuid, const ProfileUsername& username);
     Result CreateNewUser(Common::UUID uuid, const std::string& username);
+    bool RestoreUser(Common::UUID uuid, const std::string& username);
     std::optional<Common::UUID> GetUser(std::size_t index) const;
     std::optional<Common::UUID> GetCurrentUser() const;
     std::optional<std::size_t> GetUserIndex(const Common::UUID& uuid) const;
@@ -122,10 +123,13 @@ public:
     bool UserSaveFileRead() const {
         return user_save_file_read;
     }
+    /// Whether profiles.dat is there but could not be read, so this session has a temporary user.
+    bool UserSaveFileLocked() const {
+        return user_save_file_locked;
+    }
 
     std::vector<Common::UUID> FindExistingProfileUUIDs();
     std::vector<std::string> FindExistingProfileStrings();
-    std::vector<std::string> FindGoodProfiles();
     std::vector<std::string> FindOrphanedProfiles();
 
 private:
@@ -138,6 +142,10 @@ private:
     const ProfileStorage storage;
     bool is_save_needed{};
     bool user_save_file_read{};
+    /// profiles.dat is there but could not be read: it is not written over this session.
+    bool user_save_file_locked{};
+    /// profiles.dat was cut short or held no user: the next write first keeps a copy of it.
+    bool user_save_file_damaged{};
     std::array<ProfileInfo, MAX_USERS> profiles{};
     std::array<ProfileInfo, MAX_USERS> stored_opened_profiles{};
     std::size_t user_count{};

@@ -79,6 +79,15 @@ public:
     bool UsesNativeTiling() const {
         return native_tiling;
     }
+    /// The channel's device asked for the Tegra X1's GOB order on all its block-linear surfaces.
+    void UseMaxwellGobOrder() {
+        maxwell_gob_order = true;
+    }
+    /// Whether block-linear surfaces are in the console's own GOB order. UsesNativeTiling is true
+    /// for every Switch 2 channel, whichever order its surfaces have.
+    bool UsesNativeGobOrder() const {
+        return native_tiling && !maxwell_gob_order;
+    }
     bool IsShuttingDown() const;
 
     static constexpr bool HAS_FLUSH_INVALIDATION = true;
@@ -399,6 +408,7 @@ private:
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash2{};
 
     bool native_tiling{};
+    bool maxwell_gob_order{};
     /// What this address space maps, for a GPU trace that starts later (gpu_trace/recorder.h).
     VideoCommon::GpuTrace::MapLog trace_maps;
     mutable std::mutex guard;

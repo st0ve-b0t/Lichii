@@ -104,6 +104,10 @@ constexpr size_t EponaCaveOffset = sizeof(Loader::NSOHeader) + 0x3C46FB4;
 constexpr u32 EponaOriginalInstruction = 0x54000145;
 constexpr u32 EponaHookInstruction = 0x14403065;
 constexpr size_t EponaRoutineSize = 72;
+constexpr size_t MenuVisibilityHookOffset = sizeof(Loader::NSOHeader) + 0x154FF48;
+constexpr size_t MenuVisibilityRoutineOffset = sizeof(Loader::NSOHeader) + 0x177F1E4;
+constexpr u32 MenuVisibilityOriginalInstruction = 0xA9003FF0; // stp x16, x15, [sp]
+constexpr u32 MenuVisibilityHookInstruction = 0x1408BCA7;     // b main+0x177F1E4
 constexpr size_t TurnSpeedHookOffset = sizeof(Loader::NSOHeader) + 0x261EB18;
 constexpr u32 TurnSpeedOriginalInstruction = 0x1E210801;
 constexpr u32 TurnSpeedHookInstruction = 0x1458A021;
@@ -558,6 +562,8 @@ std::vector<u8> MakeDynamicMain() {
     std::memcpy(nso.data() + DynamicCallOffset, &DynamicOriginalInstruction,
                 sizeof(DynamicOriginalInstruction));
     std::memcpy(nso.data() + EponaHookOffset, &EponaOriginalInstruction, sizeof(u32));
+    std::memcpy(nso.data() + MenuVisibilityHookOffset, &MenuVisibilityOriginalInstruction,
+                sizeof(u32));
     std::memcpy(nso.data() + WaterHookOffset, &WaterOriginalInstruction,
                 sizeof(WaterOriginalInstruction));
     std::memcpy(nso.data() + WaterMulOffset, &WaterMulOriginalInstruction,
@@ -823,6 +829,38 @@ TEST_CASE("FPS Unlock fixes Epona's jump only when its hook and cave are free",
         REQUIRE(std::equal(nso.begin() + EponaCaveOffset,
                            nso.begin() + EponaCaveOffset + EponaRoutineSize,
                            patched.begin() + EponaCaveOffset));
+    }
+}
+
+TEST_CASE("FPS Unlock rounds the frame of a menu's on/off curves up", "[patch_manager]") {
+    auto nso = MakeDynamicMain();
+    bool applies = true;
+    PatchManagerTestContext context{std::nullopt, 0};
+    SECTION("Unmodified main") {}
+    SECTION("Unknown hook word") {
+        std::memcpy(nso.data() + MenuVisibilityHookOffset, &NopInstruction, sizeof(u32));
+        applies = false;
+    }
+    SECTION("The slot is in use") {
+        nso[MenuVisibilityRoutineOffset] = 1;
+        applies = false;
+    }
+    SECTION("Only Dark's Dynamic FPS is enabled") {
+        Settings::values.disabled_addons[OcarinaTitleId] = {std::string{FpsUnlock}};
+        applies = false;
+    }
+
+    const auto patched = context.Manager().PatchNSO(nso, "main");
+    if (applies) {
+        REQUIRE(WordAt(patched, SoundEntryOffset) == SoundEntryBranchInstruction);
+        REQUIRE(WordAt(patched, MenuVisibilityHookOffset) == MenuVisibilityHookInstruction);
+        REQUIRE(Common::HexToString(std::span{patched}.subspan(MenuVisibilityRoutineOffset, 16)) ==
+                "4B00003508C1241EF03F00A95743F717");
+    } else {
+        REQUIRE(WordAt(patched, MenuVisibilityHookOffset) == WordAt(nso, MenuVisibilityHookOffset));
+        REQUIRE(std::equal(nso.begin() + MenuVisibilityRoutineOffset,
+                           nso.begin() + MenuVisibilityRoutineOffset + 16,
+                           patched.begin() + MenuVisibilityRoutineOffset));
     }
 }
 

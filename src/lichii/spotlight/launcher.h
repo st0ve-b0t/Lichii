@@ -70,6 +70,7 @@ public:
     void SetInlineEmulation(bool running);
     void SetInlineFullscreen(bool fullscreen);
     void UpdateBannerVisibility();
+    void SetSettingsDot(bool on);
 
     void SetBigPictureMode(bool enabled);
     void UpdateLibraryLayout();

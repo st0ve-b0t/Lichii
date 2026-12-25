@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "audio_core/common/feature_support.h"
 #include "audio_core/renderer/behavior/behavior_info.h"
 
@@ -28,8 +30,10 @@ u32 BehaviorInfo::GetUserRevision() const {
 
 void BehaviorInfo::SetUserLibRevision(const u32 user_revision_) {
     native_platform = IsNativeRevision(user_revision_);
-    process_revision = native_platform ? NativeCurrentRevision : CurrentRevision;
     user_revision = GetRevisionNum(user_revision_);
+    // Replies to Switch 1 programs carry revision 15 unless the program asks for a newer one.
+    process_revision =
+        native_platform ? NativeCurrentRevision : (std::max)(CurrentRevision, user_revision);
 }
 
 void BehaviorInfo::ClearError() {
@@ -202,6 +206,10 @@ bool BehaviorInfo::IsSplitterDestinationV2bSupported() const {
 
 bool BehaviorInfo::IsVoiceInParameterV2Supported() const {
     return CheckFeatureSupported(SupportTags::VoiceInParameterV2, user_revision);
+}
+
+bool BehaviorInfo::IsVoiceBiquadFilterCrossFadeCurveSupported() const {
+    return CheckFeatureSupported(SupportTags::VoiceBiquadFilterCrossFadeCurve, user_revision);
 }
 
 bool BehaviorInfo::IsBiquadFilterParameterForSplitterEnabled() const {

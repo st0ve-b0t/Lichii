@@ -114,6 +114,11 @@ public:
     /// Close all active services in use by the kernel instance.
     void CloseServices();
 
+    /// After CloseServices, waits until the services on the guest cores have returned. What
+    /// ShutdownCores cuts short never frees its locks or takes back its callbacks, which the next
+    /// game then meets. Only for guest cores that run: otherwise none of them ever returns.
+    void WaitForGuestServices();
+
     /// Retrieves a shared pointer to the system resource limit instance.
     const KResourceLimit* GetSystemResourceLimit() const;
 

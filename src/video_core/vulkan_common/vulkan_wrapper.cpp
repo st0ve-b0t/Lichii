@@ -532,10 +532,36 @@ Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char
 }
 
 std::vector<VkPhysicalDevice> Instance::EnumeratePhysicalDevices() const {
-    u32 num;
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, nullptr));
-    std::vector<VkPhysicalDevice> physical_devices(num);
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data()));
+    // VK_INCOMPLETE is a success code: some devices weren't returned. The list can change between
+    // the two calls, so ask again, with room to spare in case the count is short. An implicit layer
+    // can leave the list incomplete every time; the devices it did return are valid.
+    constexpr u32 MaxAttempts = 4;
+    constexpr u32 SpareRoom = 8;
+    std::vector<VkPhysicalDevice> physical_devices;
+    VkResult result = VK_INCOMPLETE;
+    for (u32 attempt = 0; attempt < MaxAttempts && result == VK_INCOMPLETE; ++attempt) {
+        u32 num = 0;
+        if (const VkResult count_result = dld->vkEnumeratePhysicalDevices(handle, &num, nullptr);
+            count_result != VK_INCOMPLETE) {
+            Check(count_result);
+        }
+        num += attempt == 0 ? 0 : SpareRoom;
+        physical_devices.assign(num, VkPhysicalDevice{});
+        result = dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data());
+        if (result != VK_INCOMPLETE) {
+            Check(result);
+        }
+        physical_devices.resize(std::min<size_t>(num, physical_devices.size()));
+        std::erase(physical_devices, VkPhysicalDevice{});
+    }
+    if (result == VK_INCOMPLETE) {
+        if (physical_devices.empty()) {
+            throw Exception(result);
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "The Vulkan device list stayed incomplete, using the {} device(s) it returned",
+                    physical_devices.size());
+    }
     SortPhysicalDevices(physical_devices, *dld);
     return physical_devices;
 }

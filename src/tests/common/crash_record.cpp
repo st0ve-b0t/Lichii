@@ -75,9 +75,11 @@ TEST_CASE("A lost graphics device leaves a record", "[common][crash_record]") {
     const std::string record = RecordOf("device");
     INFO(record);
     CHECK(Has(record, "kind device_lost\n"));
+    CHECK(Has(record, "code \n"));
     CHECK(Has(record, "where crash_helper.cpp\n"));
     CHECK(Has(record, "frame lichii"));
     CHECK(record.ends_with("\nend\n"));
+    CHECK(Has(RecordOf("queries"), "code queries_missing\n"));
 }
 
 #if defined(__linux__) && defined(__x86_64__)

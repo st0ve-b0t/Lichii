@@ -6,6 +6,7 @@
 #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
 #include "audio_core/renderer/command/effect/biquad_filter.h"
 #include "audio_core/renderer/voice/voice_state.h"
+#include <cmath>
 #include <numeric>
 #include <bit>
 
@@ -85,6 +86,49 @@ void ApplyBiquadFilterFloat2(std::span<s32> output, std::span<const s32> input,
     state.s3 = std::bit_cast<s64>(s[3]);
 }
 
+void ApplyBiquadFilterCrossFade(std::span<s32> output, std::span<const s32> input,
+                                const BiquadFilterCrossFadeCommand::Coefficients& old_biquad,
+                                const BiquadFilterCrossFadeCommand::Coefficients& new_biquad,
+                                const BiquadFadeCurve curve, VoiceState::BiquadFilterState& state,
+                                const u32 sample_count) {
+    constexpr f64 min{(std::numeric_limits<s32>::min)()};
+    constexpr f64 max{(std::numeric_limits<s32>::max)()};
+
+    const auto filter{[](const BiquadFilterCrossFadeCommand::Coefficients& biquad,
+                         std::array<f64, 4>& s, const f64 in_sample) {
+        const f64 sample{in_sample * biquad.numerator[0] + s[0] * biquad.numerator[1] +
+                         s[1] * biquad.numerator[2] + s[2] * biquad.denominator[0] +
+                         s[3] * biquad.denominator[1]};
+        s = {in_sample, s[0], sample, s[2]};
+        return sample;
+    }};
+
+    std::array<f64, 4> old_state{std::bit_cast<f64>(state.s0), std::bit_cast<f64>(state.s1),
+                                 std::bit_cast<f64>(state.s2), std::bit_cast<f64>(state.s3)};
+    std::array<f64, 4> new_state{};
+
+    for (u32 i = 0; i < sample_count; i++) {
+        const f64 in_sample{static_cast<f64>(input[i])};
+        const f64 old_sample{filter(old_biquad, old_state, in_sample)};
+        const f64 new_sample{filter(new_biquad, new_state, in_sample)};
+
+        f64 new_weight{static_cast<f64>(i) / sample_count};
+        f64 old_weight{1.0 - new_weight};
+        if (curve == BiquadFadeCurve::SquareRoot) {
+            new_weight = std::sqrt(new_weight);
+            old_weight = std::sqrt(old_weight);
+        }
+
+        output[i] = static_cast<s32>(
+            std::clamp(old_sample * old_weight + new_sample * new_weight, min, max));
+    }
+
+    state.s0 = std::bit_cast<s64>(new_state[0]);
+    state.s1 = std::bit_cast<s64>(new_state[1]);
+    state.s2 = std::bit_cast<s64>(new_state[2]);
+    state.s3 = std::bit_cast<s64>(new_state[3]);
+}
+
 /**
  * Biquad filter s32 implementation.
  *
@@ -147,6 +191,24 @@ void BiquadFilterCommand::Process(const AudioRenderer::CommandListProcessor& pro
 }
 
 bool BiquadFilterCommand::Verify(const AudioRenderer::CommandListProcessor& processor) {
+    return true;
+}
+
+void BiquadFilterCrossFadeCommand::Dump(
+    [[maybe_unused]] const AudioRenderer::CommandListProcessor& processor, std::string& string) {
+    string += fmt::format("BiquadFilterCrossFadeCommand\n\tinput {:02X} output {:02X} curve {}\n",
+                          input, output, static_cast<u32>(curve));
+}
+
+void BiquadFilterCrossFadeCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
+    ApplyBiquadFilterCrossFade(
+        processor.mix_buffers.subspan(output * processor.sample_count, processor.sample_count),
+        processor.mix_buffers.subspan(input * processor.sample_count, processor.sample_count),
+        old_biquad, new_biquad, curve, *reinterpret_cast<VoiceState::BiquadFilterState*>(state),
+        processor.sample_count);
+}
+
+bool BiquadFilterCrossFadeCommand::Verify(const AudioRenderer::CommandListProcessor& processor) {
     return true;
 }
 

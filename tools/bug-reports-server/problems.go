@@ -160,7 +160,11 @@ func (s *server) reopen(ctx context.Context, tx *sql.Tx, problem int64, tag stri
 	if !builds.reaches(tag, fixedIn, fixedAt) {
 		return nil
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE problems SET status='new', status_at=?, reopened_in=? WHERE id=?", s.now().Unix(), tag, problem)
+	return s.openAgain(ctx, tx, problem, tag)
+}
+
+func (s *server) openAgain(ctx context.Context, tx *sql.Tx, problem int64, tag string) error {
+	_, err := tx.ExecContext(ctx, "UPDATE problems SET status='new', status_at=?, reopened_in=? WHERE id=?", s.now().Unix(), tag, problem)
 	return err
 }
 

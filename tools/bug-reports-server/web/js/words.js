@@ -58,6 +58,25 @@ export const fixedIn = (problem, builds) =>
 
 export const STATUS = { new: ["New", "accent-light"], investigating: ["In progress", "purple"], fixed: ["Fixed", "success"], ignored: ["Ignored", "secondary"] };
 
+/** What Lichii tells a player, for a preview. Its own words are in src/lichii/report_status.cpp. */
+export function playerWords({ status, answer, nightly, stable, reopened_in: back }, channel) {
+  const name = (build) => (build.tag.startsWith("build-") ? `build ${build.tag.slice(6)}` : build.date ? `nightly ${new Date(build.date).toUTCString().slice(5, 11).replace(/^0/, "")}` : build.tag.replace("-", " "));
+  const words = (title, detail, icon, tone) => ({ title, detail, icon, tone });
+  const onNightly = channel === "nightly";
+  if (status === "in_progress") return words("In progress", "Someone is working on it", "wrench", "purple");
+  if (status === "should_be_fixed") {
+    const build = onNightly ? nightly : stable;
+    return build ? words(`Should be fixed in ${name(build)}`, `You have an older ${onNightly ? "nightly" : "build"}`, "arrow-circle-up", "success")
+      : words(`Should be fixed in the next ${onNightly ? "nightly" : "release"}`, "Not out yet", "clock", "success");
+  }
+  if (status === "not_fixed") return words("Not fixed yet", `It came back in ${back && back.tag.startsWith("nightly-") === onNightly ? name(back) : "a newer version"}`, "warning-circle", "warning");
+  if (status === "closed") return answer ? words("Answered", "", "chat-circle", "info") : words("Closed", "We looked at it and don’t plan a change", "minus", "soft");
+  return words("Received", "Nobody has looked at it yet", "paper-plane-tilt", "soft");
+}
+
+const PLAYERS_READ = { new: "Received", investigating: "In progress", fixed: "Should be fixed in…", ignored: "Closed. With an answer: Answered" };
+export const playersRead = (status) => `Players read: ${PLAYERS_READ[status]}`;
+
 /** The label and colour in the Status column. */
 export function statusOf(problem, builds, short) {
   if (problem.status === "fixed" && problem.fixed_in) {

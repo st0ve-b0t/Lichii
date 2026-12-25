@@ -333,6 +333,8 @@ public:
     Id layer{};
     Id viewport_index{};
     Id viewport_mask{};
+    /// The shader writes no layer of its own to add the viewport to.
+    bool clear_viewport_relative_layer{};
     Id primitive_id{};
 
     Id fswzadd_lut_a{};

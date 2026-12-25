@@ -80,6 +80,7 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
     for (u32 i = 0; i < voice_count; i++) {
         VoiceInfo::InParameter local_in{};
         std::array<VoiceInfo::BiquadFilterParameter2, MaxBiquadFilters> float_biquads{};
+        BiquadFadeCurve biquad_fade_curve{BiquadFadeCurve::None};
 
         if (!use_v2) {
             const auto* in_param_ptr = reinterpret_cast<const VoiceInfo::InParameter*>(
@@ -123,7 +124,7 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
                 VoiceInfo::Flags flags;
                 u8 reserved_after_flags;
                 SrcQuality src_quality;
-                u8 crossfade_curve;
+                BiquadFadeCurve crossfade_curve;
                 u32 external_ctx;
                 u32 external_ctx_size;
                 u32 reserved3[2];
@@ -131,11 +132,6 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             static_assert(sizeof(VoiceInParameterV2) == 0x188);
             static_assert(offsetof(VoiceInParameterV2, crossfade_curve) == 0x177);
             const auto* vin = reinterpret_cast<const VoiceInParameterV2*>(input + i * in_stride);
-            if (behaviour.GetUserRevisionNum() >= 16 && vin->in_use && vin->crossfade_curve != 0) {
-                LOG_ERROR(Service_Audio, "Unsupported voice biquad crossfade curve {}",
-                          vin->crossfade_curve);
-                return Service::Audio::ResultInvalidUpdateInfo;
-            }
             local_in.id = vin->id;
             local_in.node_id = vin->node_id;
             local_in.is_new = vin->is_new;
@@ -178,6 +174,7 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             local_in.flush_buffer_count = vin->flush_wave_buffer_count;
             local_in.flags = vin->flags;
             local_in.src_quality = vin->src_quality;
+            biquad_fade_curve = vin->crossfade_curve;
         }
         const auto& in_param = local_in;
         std::array<VoiceState*, MaxChannels> voice_states{};
@@ -209,6 +206,15 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             voice_info.biquads_float = float_biquads;
         } else {
             voice_info.use_float_biquads = false;
+        }
+
+        if (behaviour.IsVoiceBiquadFilterCrossFadeCurveSupported()) {
+            auto& fade{voice_context.GetBiquadFade(in_param.id)};
+            if (in_param.is_new) {
+                fade = {};
+            }
+            fade.curve = in_param.flags.IsBiquadFilterCrossFadeEnabled ? biquad_fade_curve
+                                                                       : BiquadFadeCurve::None;
         }
 
         if (!update_error.error_code.IsSuccess()) {
