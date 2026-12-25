@@ -255,7 +255,8 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
 
     Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
-    if (!ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+    const bool any_nan = ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) || ctx.HasOptimization(OptimizationFlag::Unsafe_HostNaNPayload);
+    if (!ctx.FPCR().DN() && !any_nan) {
         end = ProcessNaN<fsize>(code, ctx, result);
     }
     if constexpr (std::is_member_function_pointer_v<Function>) {
@@ -263,7 +264,7 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
     } else {
         fn(result);
     }
-    if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+    if (any_nan) {
         // Do nothing
     } else if (ctx.FPCR().DN()) {
         ForceToDefaultNaN<fsize>(code, result);
@@ -272,16 +273,38 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
     }
     code.L(*end);
 
+    inst->xmm_zero_above = args[0].IsZeroAboveInXmm();
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
+using AvxThreeOp = void (Xbyak::CodeGenerator::*)(const Xbyak::Xmm&, const Xbyak::Operand&, const Xbyak::Operand&);
+
 template<size_t fsize, typename Function>
-void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
+void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, AvxThreeOp avx_fn) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool any_nan = ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) || ctx.HasOptimization(OptimizationFlag::Unsafe_HostNaNPayload);
+    // The host copies the bits above the result from the first operand; the NaN paths may take the
+    // second operand whole.
+    inst->xmm_zero_above = args[0].IsZeroAboveInXmm() && (any_nan || args[1].IsZeroAboveInXmm());
 
-    if (ctx.FPCR().DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+    if (any_nan && code.lean_scalar_fp) {
+        const auto op = inst->GetOpcode();
+        const bool commutes = op == IR::Opcode::FPAdd32 || op == IR::Opcode::FPAdd64 || op == IR::Opcode::FPMul32 || op == IR::Opcode::FPMul64;
+        if (commutes && !inst->xmm_zero_above && args[1].IsZeroAboveInXmm()) {
+            std::swap(args[0], args[1]);
+            inst->xmm_zero_above = true;
+        }
+        const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm op2 = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        (code.*avx_fn)(result, op1, op2);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
+
+    if (ctx.FPCR().DN() || any_nan) {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         const Xbyak::Xmm operand = ctx.reg_alloc.UseScratchXmm(code, args[1]);
 
@@ -291,7 +314,7 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn)
             fn(result, operand);
         }
 
-        if (!ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        if (!any_nan) {
             ForceToDefaultNaN<fsize>(code, result);
         }
 
@@ -306,11 +329,15 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn)
 
     SharedLabel end = ctx.GenSharedLabel(), nan = ctx.GenSharedLabel();
 
-    code.movaps(result, op1);
-    if constexpr (std::is_member_function_pointer_v<Function>) {
-        (code.*fn)(result, op2);
+    if (code.lean_scalar_fp) {
+        (code.*avx_fn)(result, op1, op2);
     } else {
-        fn(result, op2);
+        code.movaps(result, op1);
+        if constexpr (std::is_member_function_pointer_v<Function>) {
+            (code.*fn)(result, op2);
+        } else {
+            fn(result, op2);
+        }
     }
     FCODE(ucomis)(result, result);
     code.jp(*nan, code.T_NEAR);
@@ -345,6 +372,7 @@ void FPAbs(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
     code.andps(result, mask);
 
+    inst->xmm_zero_above = true;  // So is the mask
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
@@ -371,6 +399,7 @@ void FPNeg(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
     code.xorps(result, mask);
 
+    inst->xmm_zero_above = args[0].IsZeroAboveInXmm();
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
@@ -387,19 +416,19 @@ void EmitX64::EmitFPNeg64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPAdd32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::addss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::addss, &Xbyak::CodeGenerator::vaddss);
 }
 
 void EmitX64::EmitFPAdd64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::addsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::addsd, &Xbyak::CodeGenerator::vaddsd);
 }
 
 void EmitX64::EmitFPDiv32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::divss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::divss, &Xbyak::CodeGenerator::vdivss);
 }
 
 void EmitX64::EmitFPDiv64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::divsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::divsd, &Xbyak::CodeGenerator::vdivsd);
 }
 
 template<size_t fsize>
@@ -595,11 +624,11 @@ void EmitX64::EmitFPMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPMul32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::mulss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::mulss, &Xbyak::CodeGenerator::vmulss);
 }
 
 void EmitX64::EmitFPMul64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::mulsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::mulsd, &Xbyak::CodeGenerator::vmulsd);
 }
 
 template<size_t fsize>
@@ -611,7 +640,9 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
 
     if constexpr (fsize != 16) {
         const bool needs_rounding_correction = ctx.FPCR().FZ();
-        const bool needs_nan_correction = !ctx.FPCR().DN();
+        const bool needs_nan_correction = !ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_HostNaNPayload);
+        // The rounding fallback returns 32 bits in a 64-bit register.
+        inst->xmm_zero_above = !needs_rounding_correction && args[0].IsZeroAboveInXmm() && (!needs_nan_correction || (args[1].IsZeroAboveInXmm() && args[2].IsZeroAboveInXmm()));
 
         if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
             const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -1383,11 +1414,11 @@ void EmitX64::EmitFPSqrt64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPSub32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::subss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::subss, &Xbyak::CodeGenerator::vsubss);
 }
 
 void EmitX64::EmitFPSub64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd, &Xbyak::CodeGenerator::vsubsd);
 }
 
 static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
@@ -1411,7 +1442,12 @@ static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
 
     code.mov(nzcv, 0x0101'4100'8000'0100);
     code.sete(cl);
-    code.rcl(cl, 5);  // cl = ZF:CF:0000
+    if (code.lean_scalar_fp) {
+        code.adc(cl, cl);
+        code.shl(cl, 4);  // cl = ZF:CF:0000
+    } else {
+        code.rcl(cl, 5);  // cl = ZF:CF:0000
+    }
     code.shr(nzcv, cl);
 
     return nzcv;

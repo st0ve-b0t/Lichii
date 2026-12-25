@@ -36,6 +36,12 @@ std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_t
 std::atomic<u64> g_code_invalidations{1};
 #endif
 
+/// Read when a process starts, for its JITs: a code cache holds one kind of code.
+[[maybe_unused]] bool SwitchOn(const char* name) {
+    const char* const value = std::getenv(name);
+    return value != nullptr && value[0] == '1';
+}
+
 void TraceJit(size_t core) {
     const auto& now = g_jit_counters[core];
     auto& traced = g_jit_traced[core];
@@ -559,6 +565,15 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         config.elide_redundant_zext = true;
         // ldr/str of an S or D register: one XMM load or store instead of a trip through a GPR.
         config.fp_memory_in_xmm = true;
+        // EDEN_NX2_JIT_LEAN_FP=1: scalar and by-element floating point without redundant clears,
+        // copies and trips through a GPR. Same results bit for bit.
+        config.lean_scalar_fp = SwitchOn("EDEN_NX2_JIT_LEAN_FP");
+        // EDEN_NX2_JIT_HOST_NAN=1: NaN results of arithmetic keep the host's sign and payload, so
+        // there is no check after each operation. Only code that looks at a NaN's bits can tell.
+        if (SwitchOn("EDEN_NX2_JIT_HOST_NAN")) {
+            config.unsafe_optimizations = true;
+            config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_HostNaNPayload;
+        }
         // ldr/str [xN, #imm]: the immediate goes into the fastmem addressing mode instead of a
         // separate LEA (and often a register copy).
         config.fold_address_offsets = true;

@@ -243,6 +243,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     }
     code.fp_memory_in_xmm = conf.fp_memory_in_xmm;
     code.elide_redundant_zext = conf.elide_redundant_zext;
+    code.lean_scalar_fp = conf.lean_scalar_fp && code.HasHostFeature(HostFeature::AVX);
     if (conf.far_code) {
         code.EnableFarCode(conf.code_cache_size / 4);
     }
