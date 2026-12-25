@@ -13,7 +13,8 @@ import subprocess
 import tempfile
 
 import numpy as np
-from vulkan import VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_SFLOAT
+from vulkan import (VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_SFLOAT,
+                    VK_FORMAT_R16G16B16A16_SFLOAT)
 
 from test_frame_gen_shaders import VulkanTest
 
@@ -28,11 +29,13 @@ def search(vk, shader, previous, motion, coarse):
     inputs = [vk.image(np.ascontiguousarray(data), fmt)
               for data, fmt in ((current, VK_FORMAT_R16_SFLOAT), (previous, VK_FORMAT_R16_SFLOAT),
                                 (field, VK_FORMAT_R16G16_SFLOAT))]
-    output = vk.image(np.zeros((H, W, 2), np.float16), VK_FORMAT_R16G16_SFLOAT)
-    # The push constants are integers: size, radius, has_coarse, subpixel.
-    constants = struct.unpack("6f", struct.pack("6i", W, H, 1, 1, 0, 0))
-    found = vk.dispatch(shader, inputs, output, constants)
-    return found[8:-8, 40:-40]
+    # Motion, and how far it is to be trusted.
+    output = vk.image(np.zeros((H, W, 4), np.float16), VK_FORMAT_R16G16B16A16_SFLOAT)
+    # The push constants are integers: size, radius, has_coarse, subpixel, check_reverse.
+    constants = struct.unpack("6f", struct.pack("6i", W, H, 1, 1, 0, -1))
+    # The reverse motion is only read at the coarsest level.
+    found = vk.dispatch(shader, inputs, output, constants, more_inputs=[inputs[2]])
+    return found[8:-8, 40:-40, :2]
 
 
 def main():

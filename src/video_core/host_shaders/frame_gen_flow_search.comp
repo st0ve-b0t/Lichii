@@ -31,7 +31,7 @@ layout(push_constant) uniform PushConstants {
     int radius;
     int has_coarse;
     int subpixel;
-    int check_reverse;
+    int check_reverse; // 1: check against ReverseMotion, 0: don't, -1: nor doubt any motion
 };
 
 // In the full search, ties go to the smaller motion; this keeps flat areas and static overlays
@@ -157,7 +157,7 @@ void main() {
     // OpticalFlow::Consistent: at the coarsest level, the block matched at p + best must match back
     // to p in the reverse search. One that does not takes no motion, and is not trusted.
     bool consistent = true;
-    if (check_reverse != 0 && best != ivec2(0)) {
+    if (check_reverse > 0 && best != ivec2(0)) {
         const vec2 back = texelFetch(ReverseMotion, clamp(p + best, ivec2(0), last), 0).rg;
         consistent = length(vec2(best) + back) <= CONSISTENCY_TOLERANCE;
         if (!consistent) {
@@ -169,7 +169,7 @@ void main() {
     float confidence = 0.0;
     if (consistent) {
         confidence = 1.0;
-        if (best != ivec2(0)) {
+        if (check_reverse >= 0 && best != ivec2(0)) {
             confidence = clamp((zero_raw - best_raw) / max(TRUST_ADVANTAGE * energy, 1e-4), 0.0,
                                1.0);
         }

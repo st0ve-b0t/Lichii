@@ -163,22 +163,25 @@ class VulkanTest:
         vkUnmapMemory(self.device, memory)
         return result
 
-    def dispatch(self, shader, inputs, output, constants, defer=False):
-        images = inputs + [output]
-        types = [VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER] * len(inputs) + [VK_DESCRIPTOR_TYPE_STORAGE_IMAGE]
+    def dispatch(self, shader, inputs, output, constants, defer=False, more_inputs=()):
+        """more_inputs: sampled images bound after the output."""
+        sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        images = [*inputs, output, *more_inputs]
+        types = ([sampled] * len(inputs) + [VK_DESCRIPTOR_TYPE_STORAGE_IMAGE] +
+                 [sampled] * len(more_inputs))
         layout = vkCreateDescriptorSetLayout(self.device, VkDescriptorSetLayoutCreateInfo(
             pBindings=[VkDescriptorSetLayoutBinding(i, t, 1, VK_SHADER_STAGE_COMPUTE_BIT)
                        for i, t in enumerate(types)]), None)
         self.cleanup.append(lambda: vkDestroyDescriptorSetLayout(self.device, layout, None))
         pool = vkCreateDescriptorPool(self.device, VkDescriptorPoolCreateInfo(
-            maxSets=1, pPoolSizes=[VkDescriptorPoolSize(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, len(inputs)),
+            maxSets=1, pPoolSizes=[VkDescriptorPoolSize(sampled, len(inputs) + len(more_inputs)),
                                   VkDescriptorPoolSize(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1)]), None)
         self.cleanup.append(lambda: vkDestroyDescriptorPool(self.device, pool, None))
         descriptor = vkAllocateDescriptorSets(self.device, VkDescriptorSetAllocateInfo(
             descriptorPool=pool, pSetLayouts=[layout]))[0]
         writes = [VkWriteDescriptorSet(
             dstSet=descriptor, dstBinding=i, descriptorCount=1, descriptorType=t,
-            pImageInfo=[VkDescriptorImageInfo(self.sampler if i < len(inputs) else VK_NULL_HANDLE,
+            pImageInfo=[VkDescriptorImageInfo(self.sampler if t == sampled else VK_NULL_HANDLE,
                                              image[1], VK_IMAGE_LAYOUT_GENERAL)])
                   for i, (image, t) in enumerate(zip(images, types))]
         vkUpdateDescriptorSets(self.device, len(writes), writes, 0, None)

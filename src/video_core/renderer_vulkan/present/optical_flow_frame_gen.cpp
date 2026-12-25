@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 #include "video_core/renderer_vulkan/present/optical_flow_frame_gen.h"
@@ -140,6 +141,16 @@ struct DownsamplePushConstants {
     s32 destination_height;
     s32 is_color;
 };
+
+/// EDEN_NX2_FRAME_GEN_CHECK=1: rejects motion the coarsest search doesn't find backward too, and
+/// shows the nearer real frame where the motion is not to be trusted (optical_flow_rules.h).
+bool ChecksMotion() {
+    static const bool checks = [] {
+        const char* const value = std::getenv("EDEN_NX2_FRAME_GEN_CHECK");
+        return value != nullptr && value[0] == '1';
+    }();
+    return checks;
+}
 
 struct SearchPushConstants {
     s32 width;
@@ -454,7 +465,7 @@ void OpticalFlowFrameGen::RecordFlow(vk::CommandBuffer cmdbuf, u32 parity, bool 
         return;
     }
     cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_search_pipeline);
-    {
+    if (ChecksMotion()) {
         // The coarsest search backward first: the forward one rejects a vector whose block does
         // not match back (OpticalFlow::Consistent).
         const VkExtent2D extent = m_levels[FLOW_LEVELS - 1].extent;
@@ -484,7 +495,9 @@ void OpticalFlowFrameGen::RecordFlow(vk::CommandBuffer cmdbuf, u32 parity, bool 
                                  .radius = coarsest ? COARSE_SEARCH_RADIUS : 1,
                                  .has_coarse = coarsest ? 0 : 1,
                                  .subpixel = level == 0 ? 1 : 0,
-                                 .check_reverse = coarsest ? 1 : 0,
+                                 .check_reverse = !ChecksMotion() ? -1
+                                                  : coarsest    ? 1
+                                                                : 0,
                              });
         cmdbuf.Dispatch(GroupCount(extent.width), GroupCount(extent.height), 1);
         ComputeToComputeBarrier(cmdbuf);
