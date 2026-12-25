@@ -25,6 +25,7 @@
 #include "common/critical_path.h"
 #include "common/critical_path_position.h"
 #include "common/spin_recursive_mutex.h"
+#include "video_core/front_sleep.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_list_wait_trace.h"
@@ -2005,10 +2006,13 @@ private:
     [[nodiscard]] bool ReachedOnEngine(u64 target, std::memory_order order) const;
     /// After the back published consumption or finished its idle hook.
     void NotifyFront() {
-        if (front_waiting.load(std::memory_order_seq_cst)) {
-            front_wake.fetch_add(1, std::memory_order_seq_cst);
-            front_wake.notify_one();
-        }
+        front_sleep.Notify([this](const FrontSleep::For& wait) {
+            // Without the lead this is what ends the wait (SleepForBack), and the lead only makes
+            // it true earlier: each position it is compared with only grows.
+            const u64 target = wait.target - std::min(wait.target, FrontSleep::Lead);
+            return Reached(target, wait.on_engine, std::memory_order_seq_cst) &&
+                   (!wait.idle || back_quiet.load(std::memory_order_seq_cst));
+        });
     }
 
     /// What the front's waits read. With EDEN_NX2_RENDER_PLAYED=1 that is "played": the back's
@@ -2499,8 +2503,7 @@ private:
     alignas(128) std::atomic<bool> back_waiting{};
     std::atomic<u32> wake{};
     /// The front sleeps in Backoff (#161: instead of yielding).
-    alignas(128) std::atomic<bool> front_waiting{};
-    std::atomic<u32> front_wake{};
+    alignas(128) FrontSleep front_sleep;
     /// The back's position when it last ran out of work, stored before it waits: while
     /// it equals published_local, the back waits for the words the front holds (Commit). Port of
     /// the publish part of 62db242b34 (jpkto, PR #805).
