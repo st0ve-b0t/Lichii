@@ -71,6 +71,7 @@ add_library(video_core STATIC
     render_trace.h
     fsr.cpp
     fsr.h
+    front_sleep.h
     fsr4_support.h
     ocarina_camera.h
     game_dlss_status.cpp

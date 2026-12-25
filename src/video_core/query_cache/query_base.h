@@ -2,8 +2,11 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "video_core/live_switch.h"
 
 namespace VideoCommon {
 
@@ -20,12 +23,37 @@ enum class QueryFlagBits : u32 {
 };
 DECLARE_ENUM_FLAG_OPERATORS(QueryFlagBits)
 
+/// EDEN_NX2_LEAN_REPORTS=1: what a report's operation needs is kept in its query, so the operation
+/// fits in a std::function without an allocation (one per occlusion report, over 1,800 a frame in
+/// Ocarina of Time), and the copies that sync reports are sorted out without a map.
+[[nodiscard]] inline LiveSwitch& LeanReportsSwitch() {
+    static LiveSwitch value{"EDEN_NX2_LEAN_REPORTS"};
+    return value;
+}
+/// Reports made that way.
+inline std::atomic<u64> g_lean_reports{};
+
+/// What writes a report to guest memory once its value is known.
+struct QueryReport {
+    u64 timestamp;
+    GPUVAddr addr;
+    u32 stream_id;
+    u32 query_id;
+    u32 asid;
+    u8 counter_type;
+    bool mirrored : 1;
+    bool wide : 1;
+    bool noted : 1;
+    bool timestamp_captured : 1;
+};
+
 class QueryBase {
 public:
     DAddr guest_address{};
     QueryFlagBits flags{};
     u64 value{};
     u64 release_entry{~u64{0}}; ///< The entry that reported it (GpuSplit::RunningEntry)
+    QueryReport report{};       ///< Set before its operation is queued (LeanReportsSwitch)
 
 protected:
     // Default constructor

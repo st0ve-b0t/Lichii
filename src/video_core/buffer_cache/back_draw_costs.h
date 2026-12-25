@@ -48,6 +48,16 @@ namespace BackDrawCosts {
     return UploadRunsSwitch().On();
 }
 
+/// EDEN_NX2_BACK_STREAM_UNIFORMS=1: an unlent draw's small uniform buffers go from guest memory to
+/// the back's own stream buffer, with their descriptors, as its other ones do. Off, the back copies
+/// them to a ring and GPURender compares and copies them again, and waits until those copies left
+/// the CPU. More work for the back (write-combined memory), less for GPURender. Comes before
+/// EDEN_NX2_BACK_UNIFORM_KEEP, which then has nothing to keep.
+[[nodiscard]] inline LiveSwitch& BackStreamUniformsSwitch() {
+    static LiveSwitch value{"EDEN_NX2_BACK_STREAM_UNIFORMS"};
+    return value;
+}
+
 /// Written and read by the thread that owns the buffer cache (the back).
 struct Counts {
     u64 draws{};
@@ -58,6 +68,7 @@ struct Counts {
     u64 uniform_bytes_copied{};
     u64 uniforms_kept{}; ///< with the switch off: copied, but unchanged
     u64 uniform_bytes_kept{};
+    u64 uniforms_streamed{}; ///< EDEN_NX2_BACK_STREAM_UNIFORMS
     u64 uploads{};         ///< that found guest-written pages
     u64 upload_runs{};     ///< with written pages right after them
     u64 upload_run_pages{}; ///< those pages (with the switch off: left for later uploads)

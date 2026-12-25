@@ -788,7 +788,10 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                                        "look better than they are");
         }
         ab_cycle.emplace(VideoCommon::AbCycle::ParsePlan(
-                             std::string_view{plan} == "1" ? default_ab_plan : plan, ab_switches,
+                             std::string_view{plan} == "1"        ? default_ab_plan
+                             : std::string_view{plan} == "render" ? render_ab_plan
+                                                                  : plan,
+                             ab_switches,
                              ab_launch_only, base),
                          ab_switches, VideoCommon::AbCycle::ReadOptions(),
                          [](const std::string& line) {

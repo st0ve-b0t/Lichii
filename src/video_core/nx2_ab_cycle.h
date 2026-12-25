@@ -27,6 +27,7 @@
 // every 4 to 5 s made settings that do nothing look better in a quarter of the runs), so each is up
 // to a quarter longer or shorter.
 //   EDEN_NX2_AB_CYCLE=1             the default list (Vulkan::default_ab_plan)
+//   EDEN_NX2_AB_CYCLE=render        what takes work off GPURender (Vulkan::render_ab_plan)
 //   EDEN_NX2_AB_CYCLE=A,B+C,x:D+E   configurations by switch name (EDEN_NX2_ may be left out),
 //                                   "+" joins switches, "x:" names a configuration
 //   EDEN_NX2_AB_CYCLE_DELAY         seconds before it looks for a steady scene (20)
