@@ -56,3 +56,21 @@ TEST_CASE("Nx2ComputeWrites: an unplaced shader has every reason", "[video_core]
     CHECK(most.placeable);
     CHECK(most.null_count == MaxNullPointerSlots);
 }
+
+TEST_CASE("Nx2ComputeWrites: a written binding reaches as far as the back's", "[video_core]") {
+    constexpr u64 Large = u64{1} << 32;
+    constexpr u64 Bare = u64{8} << 20;
+    // Its last byte is on the page after the one 8 MiB past the block.
+    CHECK((0x10000000 + WrittenBindingSize(0x10000004, 0, Large) - 1) >> 12 ==
+          (0x10000004 + Bare - 1) >> 12);
+    for (u64 pointer = 0x10000000; pointer < 0x10001000; pointer += 4) {
+        for (const u64 next : {u64{0}, u64{0x100}, Bare + 4, u64{64} << 20, u64{1} << 33}) {
+            const u64 size = next > Bare && next < Large ? next : Bare;
+            REQUIRE((pointer & ~u64{0xff}) + WrittenBindingSize(pointer, next, Large) ==
+                    pointer + size);
+        }
+    }
+    CHECK(WrittenBindingSize(0x10000004, 0, 0x100) == 0x104);
+    CHECK(WrittenBindingSize(0x10000004, 0x2000000, 0x1000) == 0x1004);
+    CHECK(WrittenBindingSize(0x10000004, 0, 0) == 0);
+}

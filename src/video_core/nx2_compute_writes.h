@@ -94,6 +94,17 @@ inline void InvalidateAll() noexcept {
     GetTable().generation.fetch_add(1, std::memory_order_release);
 }
 
+/// How far the back may bind a native program's written storage buffer, from the 256-byte block of
+/// `pointer` on (BufferCache::StorageBufferBinding, which counts from the pointer itself).
+/// `next_qword` is the word after the pointer, `layout_size` how far the mapping goes from it.
+[[nodiscard]] constexpr u64 WrittenBindingSize(u64 pointer, u64 next_qword, u64 layout_size) {
+    const u64 bare = std::min<u64>(layout_size, u64{8} << 20);
+    const u64 declared = next_qword <= std::min<u64>(layout_size, ~u32{0}) ? next_qword : 0;
+    const u64 size =
+        declared > bare ? std::min<u64>(declared, (u64{1} << 30) - (u64{64} << 10)) : bare;
+    return size == 0 ? 0 : (pointer & 0xff) + size;
+}
+
 [[nodiscard]] inline size_t SetIndex(u64 address_space, u64 code_addr) noexcept {
     const u64 h = (code_addr ^ (address_space * 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL;
     return static_cast<size_t>((h >> 32) & (TableSets - 1));
