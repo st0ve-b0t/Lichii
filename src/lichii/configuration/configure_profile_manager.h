@@ -64,6 +64,10 @@ public:
     explicit ConfigureProfileManager(Core::System& system_, QWidget* parent = nullptr);
     ~ConfigureProfileManager() override;
 
+    /// Reads the users again. Returns whether they became unreadable with this read.
+    static bool ReloadUsers(Service::Account::ProfileManager& manager);
+    static void ShowUsersUnreadable(QWidget* parent);
+
     void ApplyConfiguration();
     QWidget* CreateSwitcher(std::function<void()> manage);
 

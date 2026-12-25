@@ -278,6 +278,11 @@ void PillButton::SetForegroundColor(const QColor& color) {
     update();
 }
 
+void PillButton::SetDot(bool on) {
+    dot = on;
+    update();
+}
+
 QSize PillButton::sizeHint() const {
     const bool large = height >= 58;
     const int icon_px = icon_name.isEmpty() ? 0 : large ? qRound(height * 0.36) : height >= 52 ? 18 : height == 26 ? 14 : 15;
@@ -349,6 +354,12 @@ void PillButton::paintEvent(QPaintEvent*) {
                              QRectF(x + text_w + glyph_gap, (height - glyph_size) / 2.0,
                                     glyph_size, glyph_size),
                              *trailing_glyph, glyph_fill, glyph_ink);
+    }
+    if (dot) {
+        const qreal size = height * 0.24;
+        painter.setPen(QPen(Color::Window(), size / 5));
+        painter.setBrush(Color::Accent());
+        painter.drawEllipse(QRectF(width() - size * 1.4, size * 0.15, size, size));
     }
 }
 

@@ -11,6 +11,8 @@ A small anonymized report that Lichii sends by itself when a game crashes, the g
 | Out of graphics memory | An uncaught `vk::Exception` about memory | Yes | Yes, with glibc | No |
 | The game didn't start | `MainWindow::LoadROM` | Yes | Yes | Yes |
 
+A lost device has the code `queries_missing` when no driver call returned the loss: the GPU passed the work that writes occlusion queries, but their results were still missing 1 s later (`SamplesQueryBank::Sync`).
+
 A missing key and a bad game file are not reported. Freezes are only measured for now: see [Freezes](#freezes).
 
 Only published builds report (`BugReports::CanReportAutomatically`): the addresses of another build can't be read.

@@ -20,6 +20,9 @@ class Scheduler;
 /// Frame generation without engine motion vectors: coarse-to-fine block matching on a luma
 /// pyramid finds per-pixel motion between the last two frames (at half resolution, tracking camera
 /// pans up to 192 pixels per frame), and bilateral interpolation warps both frames along it.
+/// At the coarsest level a vector must also match back in a reverse search, or it is rejected.
+/// Each level stores how far its motion is trusted, and where it is not, the generated pixel moves
+/// toward the nearer real frame (see video_core/optical_flow_rules.h).
 class OpticalFlowFrameGen {
 public:
     explicit OpticalFlowFrameGen(const Device& device, MemoryAllocator& memory_allocator,
@@ -80,6 +83,11 @@ private:
     /// Indexed by parity * FLOW_LEVELS + level.
     vk::DescriptorSets m_downsample_desc_sets;
     vk::DescriptorSets m_search_desc_sets;
+    /// The coarsest level's search run backward (from the older frame to the newer), which the
+    /// forward one checks its vectors against, and its descriptor sets by parity.
+    vk::Image m_reverse_motion;
+    vk::ImageView m_reverse_motion_view;
+    vk::DescriptorSets m_reverse_desc_sets;
     std::array<FlowLevel, FLOW_LEVELS> m_levels;
     u32 m_parity{};
     std::optional<DescriptorPool> m_interp_pool;

@@ -51,10 +51,14 @@ func TestUploadFollowsTheContract(t *testing.T) {
 	}
 	c.put(1).want(204, "")
 	done := map[string]any{"id": c.id, "state": "received", "delete_after": "2027-03-23T15:00:00Z"}
-	for _, call := range []func() answer{c.complete, c.complete, c.get, c.create} {
+	for _, call := range []func() answer{c.complete, c.complete, c.create} {
 		if got := call().want(200, "").json(); !reflect.DeepEqual(got, done) {
 			t.Fatalf("after completion: %v", got)
 		}
+	}
+	done["outcome"] = map[string]any{"status": "received", "answer": "", "nightly": nil, "stable": nil, "reopened_in": nil}
+	if got := c.get().want(200, "").json(); !reflect.DeepEqual(got, done) {
+		t.Fatalf("asked after completion: %v", got)
 	}
 	c.put(1).want(409, "already_complete")
 	stored, err := os.ReadFile(s.zipPath(c.id))

@@ -147,6 +147,7 @@ struct SearchPushConstants {
     s32 radius;
     s32 has_coarse;
     s32 subpixel;
+    s32 check_reverse;
 };
 
 struct InterpPushConstants {
@@ -291,13 +292,21 @@ void OpticalFlowFrameGen::CreateResources(const Device& device) {
             level.luma_view[parity] =
                 CreateWrappedImageView(device, level.luma[parity], VK_FORMAT_R16_SFLOAT);
         }
-        level.motion = CreateWrappedImage(m_allocator, level_extent, VK_FORMAT_R16G16_SFLOAT);
-        level.motion_view = CreateWrappedImageView(device, level.motion, VK_FORMAT_R16G16_SFLOAT);
+        // Motion (x, y) and how far it is to be trusted (z).
+        level.motion = CreateWrappedImage(m_allocator, level_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
+        level.motion_view =
+            CreateWrappedImageView(device, level.motion, VK_FORMAT_R16G16B16A16_SFLOAT);
     }
+    m_reverse_motion = CreateWrappedImage(m_allocator, m_levels[FLOW_LEVELS - 1].extent,
+                                          VK_FORMAT_R16G16B16A16_SFLOAT);
+    m_reverse_motion_view =
+        CreateWrappedImageView(device, m_reverse_motion, VK_FORMAT_R16G16B16A16_SFLOAT);
 
-    constexpr u32 SETS = 2 * 2 * FLOW_LEVELS;
+    // Downsample and search sets per parity and level, and a reverse search set per parity.
+    constexpr u32 SETS = 2 * 2 * FLOW_LEVELS + 2;
     const std::array pool_sizes{
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 4 * FLOW_LEVELS},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                             2 * (FLOW_LEVELS + 4 * FLOW_LEVELS + 4)},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, SETS},
     };
     m_desc_pool = device.GetLogical().CreateDescriptorPool(VkDescriptorPoolCreateInfo{
@@ -323,7 +332,29 @@ void OpticalFlowFrameGen::CreatePipelines(const Device& device) {
     m_downsample_pipeline =
         CreateComputePipeline(device, m_downsample_pipe_layout, m_downsample_shader);
 
-    m_search_desc_layout = CreateComputeSetLayout(device, 3);
+    {
+        // Current and previous luma, the coarser motion, the output, and the coarsest level's
+        // reverse motion.
+        std::array<VkDescriptorSetLayoutBinding, 5> bindings{};
+        for (u32 binding = 0; binding < bindings.size(); ++binding) {
+            bindings[binding] = VkDescriptorSetLayoutBinding{
+                .binding = binding,
+                .descriptorType = binding == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                               : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .pImmutableSamplers = nullptr,
+            };
+        }
+        m_search_desc_layout =
+            device.GetLogical().CreateDescriptorSetLayout(VkDescriptorSetLayoutCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .bindingCount = static_cast<u32>(bindings.size()),
+                .pBindings = bindings.data(),
+            });
+    }
     m_search_pipe_layout = CreateComputePipelineLayout(device, m_search_desc_layout,
                                                        sizeof(SearchPushConstants));
     m_search_pipeline = CreateComputePipeline(device, m_search_pipe_layout, m_search_shader);
@@ -338,11 +369,16 @@ void OpticalFlowFrameGen::CreatePipelines(const Device& device) {
     std::vector<VkDescriptorSetLayout> search_layouts(2 * FLOW_LEVELS, *m_search_desc_layout);
     m_downsample_desc_sets = CreateWrappedDescriptorSets(m_desc_pool, downsample_layouts);
     m_search_desc_sets = CreateWrappedDescriptorSets(m_desc_pool, search_layouts);
+    std::vector<VkDescriptorSetLayout> reverse_layouts(2, *m_search_desc_layout);
+    m_reverse_desc_sets = CreateWrappedDescriptorSets(m_desc_pool, reverse_layouts);
 }
 
 void OpticalFlowFrameGen::WriteFlowDescriptors(const Device& device) {
     std::vector<VkDescriptorImageInfo> image_infos;
-    image_infos.reserve(2 * 2 * 4 * FLOW_LEVELS);
+    // CreateWriteDescriptorSet keeps a pointer into image_infos: room for every write, so that
+    // it never reallocates (per parity: 2 downsample and 5 search bindings per level, and the 5
+    // of the reverse set).
+    image_infos.reserve(2 * (7 * FLOW_LEVELS + 5));
     std::vector<VkWriteDescriptorSet> updates;
     const auto storage = [&](VkImageView view, VkDescriptorSet set, u32 binding) {
         image_infos.push_back(VkDescriptorImageInfo{
@@ -383,7 +419,17 @@ void OpticalFlowFrameGen::WriteFlowDescriptors(const Device& device) {
                                             : *m_levels[0].motion_view,
                     search, 2);
             storage(*here.motion_view, search, 3);
+            sampled(*m_reverse_motion_view, search, 4);
         }
+        // The reverse search at the coarsest level: the older frame's luma as "current", the newer
+        // as "previous". It reads neither binding 2 nor 4.
+        const FlowLevel& coarsest = m_levels[FLOW_LEVELS - 1];
+        const VkDescriptorSet reverse = m_reverse_desc_sets[parity];
+        sampled(*coarsest.luma_view[parity ^ 1], reverse, 0);
+        sampled(*coarsest.luma_view[parity], reverse, 1);
+        sampled(*m_levels[0].motion_view, reverse, 2);
+        storage(*m_reverse_motion_view, reverse, 3);
+        sampled(*m_levels[0].motion_view, reverse, 4);
     }
     device.GetLogical().UpdateDescriptorSets(updates, {});
 }
@@ -408,6 +454,24 @@ void OpticalFlowFrameGen::RecordFlow(vk::CommandBuffer cmdbuf, u32 parity, bool 
         return;
     }
     cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_search_pipeline);
+    {
+        // The coarsest search backward first: the forward one rejects a vector whose block does
+        // not match back (OpticalFlow::Consistent).
+        const VkExtent2D extent = m_levels[FLOW_LEVELS - 1].extent;
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *m_search_pipe_layout, 0,
+                                  m_reverse_desc_sets[parity], {});
+        cmdbuf.PushConstants(*m_search_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                             SearchPushConstants{
+                                 .width = static_cast<s32>(extent.width),
+                                 .height = static_cast<s32>(extent.height),
+                                 .radius = COARSE_SEARCH_RADIUS,
+                                 .has_coarse = 0,
+                                 .subpixel = 0,
+                                 .check_reverse = 0,
+                             });
+        cmdbuf.Dispatch(GroupCount(extent.width), GroupCount(extent.height), 1);
+        ComputeToComputeBarrier(cmdbuf);
+    }
     for (size_t level = FLOW_LEVELS; level-- > 0;) {
         const VkExtent2D extent = m_levels[level].extent;
         const bool coarsest = level + 1 == FLOW_LEVELS;
@@ -420,6 +484,7 @@ void OpticalFlowFrameGen::RecordFlow(vk::CommandBuffer cmdbuf, u32 parity, bool 
                                  .radius = coarsest ? COARSE_SEARCH_RADIUS : 1,
                                  .has_coarse = coarsest ? 0 : 1,
                                  .subpixel = level == 0 ? 1 : 0,
+                                 .check_reverse = coarsest ? 1 : 0,
                              });
         cmdbuf.Dispatch(GroupCount(extent.width), GroupCount(extent.height), 1);
         ComputeToComputeBarrier(cmdbuf);
@@ -447,6 +512,10 @@ void OpticalFlowFrameGen::Process(const Device& device, Scheduler& scheduler, Vk
                 barriers.push_back(MakeBarrier(*level.motion, 0, VK_ACCESS_SHADER_WRITE_BIT,
                                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
             }
+            // The reverse coarsest search's output, written and sampled in GENERAL from the second
+            // frame on.
+            barriers.push_back(MakeBarrier(*m_reverse_motion, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, {}, {}, barriers);
             RecordFlow(cmdbuf, parity, false);

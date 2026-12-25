@@ -28,7 +28,7 @@ enum class Kind { Crash, DeviceLost };
 
 struct Failure {
     Kind kind{};
-    /// An exception, a signal or the name of a fail-fast
+    /// An exception, a signal, the name of a fail-fast or how a lost device showed
     const char* code = "";
     /// The source file that saw it, without its folder
     const char* where = "";
@@ -47,6 +47,7 @@ void Write(const Failure& failure);
 bool SetOutOfMemory(bool out_of_memory);
 
 /// Write for a failure that Lichii noticed itself, with the calling thread's stack.
-void WriteHere(Kind kind, std::source_location where = std::source_location::current());
+void WriteHere(Kind kind, std::source_location where = std::source_location::current(),
+               const char* code = "");
 
 } // namespace Common::CrashRecord

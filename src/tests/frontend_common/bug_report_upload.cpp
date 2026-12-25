@@ -46,6 +46,7 @@ public:
         u64 bytes{};
         std::map<u64, std::string> parts;
         bool received{};
+        json outcome;
     };
 
     FakeServer() {
@@ -95,6 +96,16 @@ public:
                     route([this](const auto& request, auto& response) {
                         if (Report* const report = Find(request, response)) {
                             report->received = true;
+                            Show(*report, response);
+                        }
+                    }));
+        server.Post(R"(/v1/reports/([^/]+)/still-happens)",
+                    route([this](const auto& request, auto& response) {
+                        if (Report* const report = Find(request, response)) {
+                            last_build = json::parse(request.body)["build"];
+                            report->outcome = {{"status", "not_fixed"},
+                                               {"answer", ""},
+                                               {"reopened_in", {{"tag", last_build}}}};
                             Show(*report, response);
                         }
                     }));
@@ -159,6 +170,7 @@ public:
     std::vector<std::string> calls;
     std::function<bool(const httplib::Request&, httplib::Response&)> fail;
     json last_summary;
+    std::string last_build;
 
 private:
     Report* Find(const httplib::Request& request, httplib::Response& response) {
@@ -179,6 +191,9 @@ private:
             for (const auto& [index, part] : report.parts) {
                 out["received_parts"].push_back(index);
             }
+        }
+        if (!report.outcome.is_null()) {
+            out["outcome"] = report.outcome;
         }
         response.set_content(out.dump(), "application/json");
     }
@@ -780,4 +795,296 @@ TEST_CASE("A no while an automatic report is on its way deletes it",
     REQUIRE(server.WaitCount("DELETE /v1/reports/LR-7K3M-0001", 1));
     queue.reset();
     REQUIRE(server.reports.empty());
+}
+
+namespace {
+
+using Kind = BugReports::News::Kind;
+using BugReports::Build;
+using BugReports::Player;
+
+const Build OldNightly{"nightly-0123456789", 1'798'000'000};
+const Build NewNightly{"nightly-66ed645124", 1'798'087'380};
+const Player OnNightly{.nightly = true, .running = OldNightly};
+const Player OnStable{.nightly = false, .running = {"build-753"}};
+
+json FixedOutcome() {
+    return {{"status", "should_be_fixed"},
+            {"answer", ""},
+            {"nightly", {{"tag", NewNightly.tag}, {"date", "2026-12-24T04:43:00Z"}}},
+            {"stable", nullptr},
+            {"reopened_in", nullptr}};
+}
+
+/// Sent reports, a server that knows them and a watch that doesn't wait long.
+struct News {
+    explicit News(int reports) {
+        Updates updates;
+        BugReports::Queue queue{setup.Options(server.Url()), updates.Listener()};
+        for (int i = 0; i < reports; ++i) {
+            queue.AddAutomatic(Crash(fmt::format("SIG{}", i)));
+        }
+        const auto until = std::chrono::steady_clock::now() + 20s;
+        while (Reports().size() < static_cast<size_t>(reports) &&
+               std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(5ms);
+        }
+        REQUIRE(Reports().size() == static_cast<size_t>(reports));
+    }
+
+    BugReports::OutcomeWatch::Options Options(const Player& player) const {
+        return {.server = server.Url(),
+                .directory = directory,
+                .player = player,
+                .start = 5ms,
+                .pause = 4ms,
+                .short_pause = 2ms,
+                .retry = 20ms};
+    }
+
+    std::vector<BugReports::SentReport> Reports() const {
+        return BugReports::SentReports(directory);
+    }
+
+    void SetOutcome(const json& outcome) {
+        std::scoped_lock lock{server.mutex};
+        for (auto& [key, report] : server.reports) {
+            report.outcome = outcome;
+        }
+    }
+
+    void SetFail(decltype(FakeServer::fail) fail) {
+        std::scoped_lock lock{server.mutex};
+        server.fail = std::move(fail);
+    }
+
+    template <typename Done>
+    static bool Wait(Done done) {
+        const auto until = std::chrono::steady_clock::now() + 20s;
+        while (!done()) {
+            if (std::chrono::steady_clock::now() > until) {
+                return false;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        return true;
+    }
+
+    bool WaitAsked() const {
+        return Wait([this] {
+            return std::ranges::all_of(Reports(), [](const auto& report) {
+                return report.asked.time_since_epoch() != 0s;
+            });
+        });
+    }
+
+    size_t Questions() {
+        std::scoped_lock lock{server.mutex};
+        return static_cast<size_t>(std::ranges::count_if(
+            server.calls, [](const std::string& call) { return call.starts_with("GET"); }));
+    }
+
+    Setup setup;
+    std::filesystem::path directory = setup.directory / "queue";
+    FakeServer server;
+};
+
+bool Refuse(const httplib::Request&, httplib::Response& response) {
+    FakeServer::Refuse(response, 503, "not_accepting");
+    return true;
+}
+
+} // Anonymous namespace
+
+TEST_CASE("A nightly's name gives its date", "[frontend_common][report_outcome]") {
+    using BugReports::NightlyDate;
+    REQUIRE(NightlyDate("Nightly \u00b7 24 Dec 2026 \u00b7 04:43 UTC") == NewNightly.date);
+    REQUIRE(NightlyDate("Nightly \u00b7 1 Jan 1970 \u00b7 00:01 UTC") == 60);
+    for (const char* const name :
+         {"", "Lichii 2026.12.4", "Test build 731", "Nightly \u00b7 24 Foo 2026 \u00b7 04:43 UTC",
+          "Nightly \u00b7 31 Feb 2026 \u00b7 04:43 UTC"}) {
+        INFO(name);
+        REQUIRE(NightlyDate(name) == 0);
+    }
+}
+
+TEST_CASE("The player's channel and build decide what a report says",
+          "[frontend_common][report_outcome]") {
+    const auto tell = [](const json& outcome, const Player& player) {
+        return BugReports::Tell(*BugReports::ReadOutcome(outcome), player);
+    };
+    json outcome = FixedOutcome();
+    const Player updated{.nightly = true, .running = NewNightly};
+    const Player newer{.nightly = true, .running = {"nightly-ffffffffff", NewNightly.date + 60}};
+    REQUIRE(tell(outcome, OnNightly) == BugReports::News{Kind::FixOut, NewNightly, ""});
+    REQUIRE(tell(outcome, updated) == BugReports::News{Kind::FixInstalled, NewNightly, ""});
+    REQUIRE(tell(outcome, newer).kind == Kind::FixInstalled);
+    REQUIRE(tell(outcome, OnStable) == BugReports::News{Kind::FixComing, {}, ""});
+
+    outcome["stable"] = {{"tag", "build-780"}, {"date", nullptr}};
+    REQUIRE(tell(outcome, OnStable) == BugReports::News{Kind::FixOut, {"build-780"}, ""});
+    REQUIRE(tell(outcome, {.nightly = false, .running = {"build-780"}}).kind == Kind::FixInstalled);
+    // The stable build has it, whatever comes next.
+    REQUIRE(tell(outcome, {.nightly = true, .running = {"build-781"}}) ==
+            BugReports::News{Kind::FixInstalled, {"build-780"}, ""});
+    // A build of one's own has no known fixes.
+    REQUIRE(tell(outcome, {.nightly = true, .running = {}}).kind == Kind::FixOut);
+
+    outcome = {{"status", "not_fixed"},
+               {"reopened_in", {{"tag", NewNightly.tag}, {"date", "2026-12-24T04:43:00Z"}}}};
+    REQUIRE(tell(outcome, OnNightly) == BugReports::News{Kind::NotFixed, NewNightly, ""});
+    REQUIRE(tell(outcome, OnStable) == BugReports::News{Kind::NotFixed, {}, ""});
+    REQUIRE(tell({{"status", "closed"}}, OnStable).kind == Kind::Closed);
+    REQUIRE(tell({{"status", "closed"}, {"answer", "Turn off the mod"}}, OnStable) ==
+            BugReports::News{Kind::Answered, {}, "Turn off the mod"});
+    REQUIRE(tell({{"status", "something new"}}, OnStable).kind == Kind::Received);
+    REQUIRE_FALSE(BugReports::ReadOutcome(nullptr));
+    REQUIRE_FALSE(BugReports::ReadOutcome(json::array()));
+}
+
+TEST_CASE("Lichii asks about each report once a day", "[frontend_common][report_outcome]") {
+    News news{3};
+    news.SetOutcome({{"status", "in_progress"}, {"answer", ""}});
+    {
+        BugReports::OutcomeWatch watch{news.Options(OnNightly), {}};
+        REQUIRE(news.WaitAsked());
+    }
+    for (const auto& report : news.Reports()) {
+        REQUIRE(report.Tell(OnNightly).kind == Kind::InProgress);
+        REQUIRE(report.unseen);
+    }
+    REQUIRE(news.Questions() == 3);
+    BugReports::MarkSeen(news.directory);
+    BugReports::OutcomeWatch watch{news.Options(OnNightly), {}};
+    std::this_thread::sleep_for(100ms);
+    // The list shows what is known from a moment ago.
+    watch.AskNow();
+    REQUIRE_FALSE(watch.GetState().asking);
+    std::this_thread::sleep_for(100ms);
+    REQUIRE(news.Questions() == 3);
+    REQUIRE_FALSE(news.Reports().front().unseen);
+}
+
+TEST_CASE("A server that gives no outcome changes nothing", "[frontend_common][report_outcome]") {
+    News news{1};
+    BugReports::OutcomeWatch watch{news.Options(OnNightly), {}};
+    REQUIRE(news.WaitAsked());
+    const auto report = news.Reports().front();
+    REQUIRE(report.Tell(OnNightly).kind == Kind::Sent);
+    REQUIRE_FALSE(report.unseen);
+    REQUIRE_FALSE(report.CanStillHappen(OnNightly));
+}
+
+TEST_CASE("Offline, the last answers stay", "[frontend_common][report_outcome]") {
+    News news{2};
+    news.SetOutcome(FixedOutcome());
+    {
+        BugReports::OutcomeWatch watch{news.Options(OnNightly), {}};
+        REQUIRE(news.WaitAsked());
+    }
+    auto options = news.Options(OnNightly);
+    options.start = 1h;
+    BugReports::OutcomeWatch watch{options, {}};
+    news.SetFail(Refuse);
+    // Answers from less than five minutes ago are not asked for again, so say something.
+    watch.StillHappens(news.Reports().front().id);
+    REQUIRE(News::Wait([&] { return watch.GetState().offline; }));
+    const auto reports = news.Reports();
+    REQUIRE(reports.back().Tell(OnNightly).kind == Kind::FixOut);
+    REQUIRE(reports.front().Tell(OnNightly).kind == Kind::StillHappens);
+    REQUIRE_FALSE(reports.front().still_happens_told);
+}
+
+TEST_CASE("A report that is gone is not asked about again", "[frontend_common][report_outcome]") {
+    News news{1};
+    {
+        std::scoped_lock lock{news.server.mutex};
+        news.server.reports.clear();
+    }
+    for (int i = 0; i < 2; ++i) {
+        BugReports::OutcomeWatch watch{news.Options(OnNightly), {}};
+        REQUIRE(News::Wait([&] { return news.Reports().front().gone; }));
+        watch.AskNow();
+        std::this_thread::sleep_for(50ms);
+    }
+    REQUIRE(news.Questions() == 1);
+    REQUIRE(news.Reports().front().Tell(OnNightly).kind == Kind::Deleted);
+    BugReports::ForgetSentReport(news.directory, news.Reports().front().id);
+    REQUIRE(news.Reports().empty());
+}
+
+TEST_CASE("Still happens is told once the server answers", "[frontend_common][report_outcome]") {
+    News news{1};
+    news.SetOutcome(FixedOutcome());
+    const Player player{.nightly = true, .running = NewNightly};
+    const std::string id = news.Reports().front().id;
+    {
+        BugReports::OutcomeWatch watch{news.Options(player), {}};
+        REQUIRE(news.WaitAsked());
+        BugReports::MarkSeen(news.directory);
+        REQUIRE(news.Reports().front().CanStillHappen(player));
+        news.SetFail(Refuse);
+        watch.StillHappens(id);
+        REQUIRE(news.server.WaitCount("POST /v1/reports/" + id + "/still-happens", 2));
+    }
+    REQUIRE_FALSE(news.Reports().front().still_happens_told);
+    news.SetFail(nullptr);
+    // Lichii was closed before it could.
+    BugReports::OutcomeWatch watch{news.Options(player), {}};
+    REQUIRE(News::Wait([&] { return news.Reports().front().still_happens_told; }));
+    REQUIRE(news.server.last_build == NewNightly.tag);
+    const auto report = news.Reports().front();
+    REQUIRE(report.Tell(player) == BugReports::News{Kind::StillHappens, NewNightly, ""});
+    REQUIRE_FALSE(report.CanStillHappen(player));
+    // The player knows this one.
+    REQUIRE_FALSE(report.unseen);
+}
+
+TEST_CASE("A sent report can change while the list is read", "[frontend_common][report_outcome]") {
+    News news{2};
+    news.SetOutcome(FixedOutcome());
+    {
+        BugReports::OutcomeWatch watch{news.Options(OnNightly), {}};
+        REQUIRE(news.WaitAsked());
+    }
+    std::atomic<bool> stop{};
+    std::jthread reader{[&] {
+        while (!stop) {
+            void(news.Reports());
+        }
+    }};
+    int lost = 0;
+    for (s64 i = 0; i < 200; ++i) {
+        const Build build{NewNightly.tag, NewNightly.date + i};
+        BugReports::CloseFixed(news.directory, {.nightly = true, .running = build});
+        const auto reports = news.Reports();
+        lost += reports.size() != 2 ||
+                std::ranges::count(reports, build, &BugReports::SentReport::closed_in) != 2;
+    }
+    stop = true;
+    REQUIRE(lost == 0);
+}
+
+TEST_CASE("After an update, the fixes that came with it are told once",
+          "[frontend_common][report_outcome]") {
+    News news{2};
+    news.SetOutcome(FixedOutcome());
+    {
+        BugReports::OutcomeWatch watch{news.Options(OnNightly), {}};
+        REQUIRE(news.WaitAsked());
+    }
+    using BugReports::CloseFixed;
+    using BugReports::FixedReports;
+    const Player updated{.nightly = true, .running = NewNightly};
+    const Player later{.nightly = true, .running = {"nightly-ffffffffff", NewNightly.date + 90}};
+    REQUIRE(FixedReports(news.directory, OnNightly).empty());
+    using BugReports::FixesIn;
+    REQUIRE(FixesIn(news.Reports(), NewNightly, OnNightly).size() == 2);
+    REQUIRE(FixesIn(news.Reports(), OldNightly, OnNightly).empty());
+    REQUIRE(FixesIn(news.Reports(), {"build-999"}, OnNightly).empty());
+    REQUIRE(FixesIn(news.Reports(), later.running, updated).empty());
+    REQUIRE(FixedReports(news.directory, updated).size() == 2);
+    CloseFixed(news.directory, updated);
+    REQUIRE(FixedReports(news.directory, updated).empty());
+    REQUIRE(FixedReports(news.directory, later).empty());
 }

@@ -56,6 +56,11 @@ enum class OptimizationFlag : std::uint32_t {
     /// result in unexpected behaviour in multithreaded scenarios, including but not limited
     /// to data races and deadlocks.
     Unsafe_IgnoreGlobalMonitor = 0x00100000,
+    /// This is an UNSAFE optimization that lets NaN results of add, subtract, multiply, divide, square root
+    /// and fused multiply-add keep the sign and payload the host gives them. Unlike Unsafe_InaccurateNaN, a
+    /// result is a NaN exactly when it should be, and FMIN, FMAX, FRECPS and FRSQRTS stay exact. With
+    /// FPCR.AHP a NaN converted to half precision becomes a zero, whose sign can then differ. x64 only.
+    Unsafe_HostNaNPayload = 0x00200000,
 };
 
 constexpr OptimizationFlag no_optimizations = static_cast<OptimizationFlag>(0);

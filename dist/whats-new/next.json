@@ -1,40 +1,45 @@
 {
-  "summary": "Send bug reports from inside Lichii, fixes for Hogwarts Legacy, Super Mario Galaxy 2, Minecraft and Fast Fusion, an optional Big Picture mode, and less CPU work in many games.",
+  "summary": "A way around AMD driver crashes on Windows, fixes for Super Mario Galaxy 2, Ocarina of Time, Breath of the Wild and Mario Tennis Fever, recovery for saves without a user, and a page that shows what happened to your bug reports.",
   "changes": [
     {
-      "icon": "bug",
-      "title": "Send a bug report from inside Lichii",
-      "body": "Press Ctrl+F12 or choose Help → Report a Bug to send a report straight to Lichii's private server. It is not anonymous: the panel lists what is in it before you send. You can save it on your PC instead."
+      "icon": "cpu",
+      "title": "AMD graphics cards on Windows",
+      "body": "Lichii now avoids crashes inside AMD's driver in Switch 2 games. This is for RX 7000 and RX 9000 cards, the Radeon 890M and handhelds such as the Xbox Ally X. We haven't tried it on an AMD card yet."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Super Mario Galaxy 2: Mario is back",
+      "body": "In the Switch 2 version, Mario and the other characters are no longer black or invisible, also when Mario gets a star."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Zelda fixes",
+      "body": "Ocarina of Time no longer flashes black when you close the item menu above 60 FPS with FPS Unlock on. It also no longer crashes right after the start with a very large shader cache. In Breath of the Wild, scope pins land where you aim, the scope stays sharp, and the camera recognizes what you point it at."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Mario Tennis Fever shadows",
+      "body": "Removes the stray dark shadows on the ground on NVIDIA cards. AMD cards need a separate fix."
+    },
+    {
+      "icon": "layers",
+      "title": "Recover saves without a user",
+      "body": "If Lichii finds saves that aren't linked to a user, you can restore them as a new user, merge them into a user you already have, or hide them. Before it merges or hides saves, Lichii makes a full backup. Nothing is deleted. If both have a save for the same game, your user keeps its own."
     },
     {
       "icon": "bug",
       "title": "Automatic reports, if you want them",
-      "body": "Lichii asks once whether it may send a small anonymized report when a game crashes or won't start. It is off until you say yes. You can read and delete sent reports, or change your answer, in Settings under Diagnostics."
+      "body": "Lichii asks once whether it may send a small anonymized report when a game crashes or doesn't start. It is off until you say yes. You can change your answer in Settings under Diagnostics."
     },
     {
-      "icon": "gamepad",
-      "title": "Game fixes",
-      "body": "Fixes the lighting and blocky picture in Hogwarts Legacy, launch and rendering problems in Super Mario Galaxy 2 and Minecraft Switch 2 Edition, color flashes in Fast Fusion's Pure mode, and slowdowns when entering shrines in Tears of the Kingdom. Also includes a fix for the first-launch crash in Kirby and the Forgotten Land – Switch 2 Edition, which has not been confirmed in the game yet."
-    },
-    {
-      "icon": "apps",
-      "title": "Big Picture mode",
-      "body": "A full-screen library, menus and settings that you can use with a controller. It is off by default: turn it on with View → Big Picture Mode."
-    },
-    {
-      "icon": "cpu",
-      "title": "Less CPU work",
-      "body": "Many games need less CPU work. Memory handling is faster too, which raised the FPS in one Ocarina of Time room on our test server. The gain depends on your PC and the game."
-    },
-    {
-      "icon": "layers",
-      "title": "Vulkan is now required",
-      "body": "OpenGL rendering has been removed. If you used OpenGL, your settings switch to Vulkan automatically."
+      "icon": "clock",
+      "title": "See what happened to your reports",
+      "body": "Settings → Diagnostics → Bug reports shows whether a problem you reported is being worked on or should be fixed, and in which version. You can also delete your reports there."
     },
     {
       "icon": "sparkles",
-      "title": "Desktop improvements",
-      "body": "The in-game title bar has a Help menu, the library marks Switch 1 and Switch 2 games, and you can load raw .nfc Amiibo files. Discord can show the game you are playing if you turn that on in Settings."
+      "title": "Smaller fixes",
+      "body": "Games show Chinese, Japanese and Korean text without firmware installed. Also fixes crashes when closing Lichii or the Installing window."
     }
   ]
 }

@@ -15,6 +15,7 @@
 
 #include "lichii/bug_report_dialog.h"
 #include "lichii/bug_report_privacy_dialog.h"
+#include "lichii/sent_reports.h"
 #include "lichii/spotlight/game_overlay_scale.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -26,6 +27,8 @@ namespace Color = Spotlight::Color;
 
 constexpr int PanelWidth = 400;
 constexpr int CardWidth = 360;
+/// With a row and a button for each report
+constexpr int WideCardWidth = 420;
 constexpr int Padding = 20;
 constexpr int EdgeGap = 24;
 constexpr int MaxDescription = 1000;
@@ -435,13 +438,22 @@ BugReportCard::BugReportCard(QWidget* area_, QWidget* parent)
     view = button(tr("View report"), {}, PillButton::Kind::Control);
     report = button(tr("Report a Bug"), {}, PillButton::Kind::Control);
     cancel = button(tr("Cancel"), {}, PillButton::Kind::Control);
+    still_happens = button(tr("Still happens"), {}, PillButton::Kind::Control);
+    see_reports = button(tr("See report"), {}, PillButton::Kind::Control);
     row->addStretch();
     column->addWidget(actions);
 
     hide_timer.setSingleShot(true);
     hide_timer.setInterval(CloseAfterMs);
     connect(&hide_timer, &QTimer::timeout, this, &QWidget::hide);
-    connect(close, &QAbstractButton::clicked, this, &QWidget::hide);
+    connect(close, &QAbstractButton::clicked, this, [this] {
+        hide();
+        if (kind == Kind::Fixed) {
+            emit FixedClosed();
+        }
+    });
+    connect(still_happens, &QAbstractButton::clicked, this, &BugReportCard::StillHappensRequested);
+    connect(see_reports, &QAbstractButton::clicked, this, &BugReportCard::SeeReportsRequested);
     connect(retry, &QAbstractButton::clicked, this, &BugReportCard::RetryRequested);
     connect(open_folder, &QAbstractButton::clicked, this, &BugReportCard::OpenFolderRequested);
     connect(view, &QAbstractButton::clicked, this, &BugReportCard::ViewRequested);
@@ -455,7 +467,8 @@ void BugReportCard::ApplyScale() {
     scale =
         Spotlight::IsBigPictureActive() ? Spotlight::GameOverlayScale(area->window()->size()) : 1.0;
     const auto px = [this](int size) { return qRound(size * scale); };
-    setFixedWidth(px(CardWidth) + CardShadow.left() + CardShadow.right());
+    setFixedWidth(px(kind == Kind::Fixed && fixes ? WideCardWidth : CardWidth) + CardShadow.left() +
+                  CardShadow.right());
     layout()->setContentsMargins(CardShadow +
                                  QMargins{px(Padding), px(Padding), px(Padding), px(Padding)});
     title->setFont(Spotlight::DisplayFont(px(20)));
@@ -465,7 +478,8 @@ void BugReportCard::ApplyScale() {
     track->setFixedHeight(px(6));
     id_row->ApplyScale(scale);
     actions->layout()->setContentsMargins(0, px(14), 0, 0);
-    for (auto* const pill : {retry, open_folder, view, report, cancel}) {
+    for (auto* const pill :
+         {retry, open_folder, view, report, cancel, still_happens, see_reports}) {
         pill->SetButtonHeight(px(36), scale > 1.0 ? px(14) : 0);
     }
 }
@@ -473,6 +487,9 @@ void BugReportCard::ApplyScale() {
 void BugReportCard::Present(Kind next, const QString& heading, const QString& body,
                             const QString& id) {
     kind = next;
+    if (kind != Kind::Fixed && fixes) {
+        std::exchange(fixes, nullptr)->deleteLater();
+    }
     ApplyScale();
     const auto px = [this](int size) { return qRound(size * scale); };
     const auto [icon_name, tint] = [this]() -> std::pair<QStringView, QColor> {
@@ -482,10 +499,13 @@ void BugReportCard::Present(Kind next, const QString& heading, const QString& bo
         case Kind::Sent:
         case Kind::Saved:
         case Kind::Reported:
+        case Kind::Thanks:
             return {u"check-circle-fill", Color::Success()};
         case Kind::Waiting:
         case Kind::Stuck:
             return {u"clock", Color::Warning()};
+        case Kind::Fixed:
+            return {u"seal-check", Color::Success()};
         case Kind::MovesAgain:
             return {u"play-fill", Color::Success()};
         case Kind::Failed:
@@ -513,11 +533,15 @@ void BugReportCard::Present(Kind next, const QString& heading, const QString& bo
     report->setVisible(kind == Kind::Stuck);
     cancel->setText(kind == Kind::Reporting ? tr("Don’t send") : tr("Cancel"));
     cancel->setVisible(kind == Kind::Sending || kind == Kind::Waiting || kind == Kind::Reporting);
-    actions->setVisible(!open_folder->isHidden() || !view->isHidden() || !report->isHidden() ||
-                        !cancel->isHidden());
+    still_happens->setVisible(kind == Kind::Fixed && !fixes);
+    see_reports->setText(fixes ? tr("See reports") : tr("See report"));
+    see_reports->setVisible(kind == Kind::Fixed || kind == Kind::Thanks);
+    actions->setVisible(!see_reports->isHidden() || !open_folder->isHidden() || !view->isHidden() ||
+                        !report->isHidden() || !cancel->isHidden());
     // A controller can't reach the card, so nothing may stay over the game in Big Picture.
     if ((kind != Kind::Preparing && kind != Kind::Sending && kind != Kind::Failed &&
-         kind != Kind::Reporting && kind != Kind::Stuck) ||
+         kind != Kind::Reporting && kind != Kind::Stuck && kind != Kind::Fixed &&
+         kind != Kind::Thanks) ||
         Spotlight::IsBigPictureActive()) {
         hide_timer.start();
     } else {
@@ -617,6 +641,33 @@ void BugReportCard::HideStuck() {
     if (kind == Kind::Stuck) {
         hide();
     }
+}
+
+void BugReportCard::ShowFixed(ReportNews& news,
+                              const std::vector<BugReports::SentReport>& reports) {
+    delete std::exchange(fixes, nullptr);
+    if (reports.size() > 1) {
+        fixes = new FixedRows(news, reports, 1.0, false);
+        fixes->setContentsMargins(0, 8, 0, 0);
+        auto* const column = static_cast<QVBoxLayout*>(layout());
+        column->insertWidget(column->indexOf(actions), fixes);
+    }
+    Present(Kind::Fixed, ReportText::FixedTitle(reports), ReportText::FixedText(reports), {});
+    Fit();
+    show();
+}
+
+void BugReportCard::ShowThanks(const QString& body) {
+    if (kind == Kind::Thanks && text->text() == body) {
+        return;
+    }
+    Present(Kind::Thanks, tr("Thanks for telling us"), body, {});
+    Fit();
+    show();
+}
+
+bool BugReportCard::IsAboutFixes() const {
+    return kind == Kind::Fixed || kind == Kind::Thanks;
 }
 
 bool BugReportCard::IsBusy() const {

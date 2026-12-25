@@ -46,6 +46,7 @@
 #include "video_core/shader_cache_v2/cache.h"
 #include "video_core/shader_cache_v2/records.h"
 #include "video_core/shader_environment.h"
+#include "video_core/shader_handle_program.h"
 #include "video_core/shader_stage_translation.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/textures/texture.h"
@@ -2176,6 +2177,62 @@ bool RetryComputeHandleBankRefusal(u32 refused_bound_buffer, u32 bound_buffer, u
     return bound_buffer != refused_bound_buffer &&
            bound_buffer < Tegra::Engines::KeplerCompute::NumConstBuffers &&
            retries < MaxComputeHandleBankRetries;
+}
+
+void ReadRectTextureHeaders(RectTextureHeaders& headers, const Shader::Info& info,
+                            const Tegra::Engines::Maxwell3D& maxwell3d,
+                            Tegra::MemoryManager& gpu_memory, size_t stage) {
+    const auto& regs{maxwell3d.regs};
+    const auto& cbufs{maxwell3d.state.shader_stages[stage].const_buffers};
+    const auto cbuf_address = [&](u32 index) -> CbufBinding {
+        if (index < cbufs.size() && cbufs[index].enabled) {
+            return {cbufs[index].address, cbufs[index].size};
+        }
+        if (index == 17 && maxwell3d.root_tables.loaded) {
+            const auto& tables{maxwell3d.root_tables.tables};
+            return {0, static_cast<u32>(sizeof(tables)),
+                    reinterpret_cast<const u8*>(tables.data())};
+        }
+        return {};
+    };
+    const auto read_word = [&](u32 index, u32 offset) {
+        return VideoCommon::ReadCbufValue<u32>(
+            cbuf_address, index, offset,
+            [&](GPUVAddr address) { return gpu_memory.Read<u32>(address); });
+    };
+    const bool via_header_index{regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding};
+    const bool byte_offsets{Tegra::Texture::UsesHeaderByteOffsetHandles(
+        gpu_memory.UsesNativeTiling(), Settings::GetCurrentProgramID())};
+    for (const Shader::TextureDescriptor& desc : info.rect_textures) {
+        if (headers.count == 32) {
+            return;
+        }
+        const u32 bit{1U << headers.count++};
+        u32 raw{read_word(desc.cbuf_index, desc.cbuf_offset)};
+        if (desc.has_secondary) {
+            raw = (raw << desc.shift_left) |
+                  (read_word(desc.secondary_cbuf_index, desc.secondary_cbuf_offset)
+                   << desc.secondary_shift_left);
+        }
+        const u32 index{Tegra::Texture::TextureHeaderIndex(
+            Tegra::Texture::TexturePair(raw, via_header_index).first, regs.tex_header.limit,
+            byte_offsets)};
+        if (index > regs.tex_header.limit) {
+            continue;
+        }
+        Tegra::Texture::TICEntry entry;
+        gpu_memory.ReadBlock(regs.tex_header.Address() + index * sizeof(entry), &entry,
+                             sizeof(entry));
+        const Shader::TextureType type{ConvertTextureType(entry)};
+        if (type == Shader::TextureType::Color2DRect) {
+            headers.rect |= bit;
+        } else if (type != Shader::TextureType::Color2D) {
+            continue;
+        }
+        if (entry.Address() != 0) {
+            headers.bound |= bit;
+        }
+    }
 }
 
 void CheckComputeHandleBanks(const Shader::Info& info) {

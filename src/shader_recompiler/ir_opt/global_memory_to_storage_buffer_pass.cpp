@@ -19,6 +19,7 @@
 #include "common/alignment.h"
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
+#include "shader_recompiler/codegen_switches.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
@@ -157,6 +158,10 @@ struct StorageInfo {
     /// The storage buffers the pass without table entries bound; bound again, they take nothing
     /// from table_budget, which they were left out of.
     StorageBufferSet counted;
+    /// The backend can route global accesses among bound buffers (needs 64-bit integers).
+    bool can_route{};
+    /// Free bindings that bindless constant buffer tables leave to AddNVNStorageBuffers
+    size_t nvn_reserve{};
     small_vector<StorageBufferAddr, 8> table_candidates;
     /// Buffers a store or atomic that stayed global may write to (at run time, at any offset)
     StorageBufferSet unbounded_writes;
@@ -1313,6 +1318,146 @@ std::optional<std::pair<u32, u32>> DynamicPointerSlots(const IR::Value& offset) 
     return std::pair{base, *stride};
 }
 
+/// Matches an address built from an Ampere bindless constant buffer descriptor that is read from a
+/// table at a dynamic offset. Unlike `cx[URn][offset]`, the program decodes the descriptor itself:
+/// low sums (lo_word << 4), high sums ((descriptor << 4) >> 32) & 0x1ffff.
+std::optional<PointerArray> TrackBindlessCbufTable(const LowAddrInfo& addr) {
+    const auto find_term = [](const IR::Value& root, auto&& match) -> const IR::Inst* {
+        std::vector<IR::Value> pending{root};
+        std::unordered_set<const IR::Inst*> visited;
+        while (!pending.empty()) {
+            const IR::Value term{pending.back()};
+            pending.pop_back();
+            if (term.IsImmediate() || !visited.insert(term.InstRecursive()).second) {
+                continue;
+            }
+            const IR::Inst* const inst{term.InstRecursive()};
+            if (inst->GetOpcode() == IR::Opcode::IAdd32) {
+                pending.push_back(inst->Arg(1));
+                pending.push_back(inst->Arg(0));
+            } else if (const IR::Inst* const found{match(inst)}) {
+                return found;
+            }
+        }
+        return nullptr;
+    };
+    const IR::Inst* const descriptor{
+        find_term(addr.value, [](const IR::Inst* inst) -> const IR::Inst* {
+            if (inst->GetOpcode() != IR::Opcode::ShiftLeftLogical32 ||
+                !inst->Arg(1).IsImmediate() || inst->Arg(1).U32() != 4U ||
+                inst->Arg(0).IsImmediate()) {
+                return nullptr;
+            }
+            const IR::Inst* const low{inst->Arg(0).InstRecursive()};
+            if (low->GetOpcode() != IR::Opcode::CompositeExtractU32x2 ||
+                !low->Arg(1).IsImmediate() || low->Arg(1).U32() != 0U ||
+                low->Arg(0).IsImmediate()) {
+                return nullptr;
+            }
+            const IR::Inst* const read{low->Arg(0).InstRecursive()};
+            return read->GetOpcode() == IR::Opcode::GetCbufU32x2 && read->Arg(0).IsImmediate() &&
+                           !read->Arg(1).IsImmediate()
+                       ? read
+                       : nullptr;
+        })};
+    if (!descriptor) {
+        return std::nullopt;
+    }
+    const auto is_descriptor = [descriptor](const IR::Inst* inst) -> std::optional<bool> {
+        return inst == descriptor ? std::optional{true} : std::nullopt;
+    };
+    const IR::Inst* const high{find_term(addr.high, [&](const IR::Inst* inst) -> const IR::Inst* {
+        if (inst->GetOpcode() != IR::Opcode::BitwiseAnd32 || !inst->Arg(1).IsImmediate() ||
+            inst->Arg(1).U32() != 0x1ffffU) {
+            return nullptr;
+        }
+        return IR::BreadthFirstSearch(inst->Arg(0), is_descriptor) ? inst : nullptr;
+    })};
+    const auto slots{DynamicPointerSlots(descriptor->Arg(1))};
+    if (!high || !slots) {
+        return std::nullopt;
+    }
+    return PointerArray{
+        .first{.index = descriptor->Arg(0).U32(), .offset = slots->first, .is_bindless_cbuf = true},
+        .stride = slots->second,
+    };
+}
+
+/// The most storage buffers AddNVNStorageBuffers can add to a program that keeps a global access: it
+/// binds the NVN descriptors in bank 0 that the program may read (see CheckCBufNVN).
+size_t NvnStorageBufferReserve(const IR::Program& program) {
+    static constexpr size_t num_buffers{16};
+    static constexpr u32 descriptors_begin{0x110};
+    static constexpr u32 descriptors_end{0x610};
+    flat_set<u32> descriptors;
+    for (const IR::Block* const block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            switch (inst.GetOpcode()) {
+            case IR::Opcode::GetCbufU8:
+            case IR::Opcode::GetCbufS8:
+            case IR::Opcode::GetCbufU16:
+            case IR::Opcode::GetCbufS16:
+            case IR::Opcode::GetCbufU32:
+            case IR::Opcode::GetCbufF32:
+            case IR::Opcode::GetCbufU32x2:
+                break;
+            default:
+                continue;
+            }
+            const IR::Value index{inst.Arg(0)};
+            const IR::Value offset{inst.Arg(1)};
+            if (!index.IsImmediate() || (index.U32() == 0 && !offset.IsImmediate())) {
+                return num_buffers;
+            }
+            if (index.U32() == 0 && offset.U32() >= descriptors_begin &&
+                offset.U32() < descriptors_end) {
+                descriptors.insert(offset.U32() / 0x10);
+            }
+        }
+    }
+    return (std::min)(descriptors.size(), num_buffers);
+}
+
+/// Binds the slots of a bindless constant buffer table that a load can reach, in the bindings the
+/// program's other storage buffers leave free, and leaves the load global: the backend picks the
+/// buffer at run time. Returns false when nothing was bound.
+bool CollectBindlessCbufTable(IR::Inst& inst, const PointerArray& table, StorageInfo& info) {
+    static constexpr u32 max_slots{16};
+    static constexpr u32 root_table_bank{17};
+    static constexpr u32 root_table_size{256};
+    info.tables_seen = true;
+    if (!info.tables_enabled) {
+        return false;
+    }
+    RoutedAccess routed{.inst = &inst, .arrays{table}};
+    bool all_bound{true};
+    for (u32 slot = 0; slot < max_slots; ++slot) {
+        StorageBufferAddr buffer{table.first};
+        buffer.offset += slot * table.stride;
+        if (buffer.index == root_table_bank &&
+            buffer.offset / root_table_size != table.first.offset / root_table_size) {
+            break;
+        }
+        if (!info.set.contains(buffer) && !info.counted.contains(buffer)) {
+            if (info.table_used + info.nvn_reserve >= info.table_budget) {
+                all_bound = false;
+                break;
+            }
+            ++info.table_used;
+        }
+        info.set.insert(buffer);
+        routed.buffers.insert(buffer);
+    }
+    if (routed.buffers.empty()) {
+        return false;
+    }
+    info.native_runtime_bounds = true;
+    if (all_bound) {
+        info.routed.push_back(std::move(routed));
+    }
+    return true;
+}
+
 /// Slots of a pointer array read at a dynamic offset, following phis and selects of the offset.
 /// A stride of zero is a single slot. Returns false when a path of the offset matches no slot
 /// pattern.
@@ -1808,6 +1953,12 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
             .block = &block,
         });
         return true;
+    }
+    if (info.can_route && env.IsNativeProgram() && !IsGlobalMemoryWrite(inst) &&
+        IsRuntimeRoutable(inst)) {
+        if (const auto table{TrackBindlessCbufTable(*low_addr_info)}) {
+            return CollectBindlessCbufTable(inst, *table, info);
+        }
     }
     // First try to find storage buffers in the NVN address
     const IR::U32 low_addr{low_addr_info->value};
@@ -2433,11 +2584,142 @@ private:
     bool guard_failed{};
 };
 
+/// Low word of the buffer's pointer: a word read, or the first of a two-word one
+bool ReadsPointerWord(const IR::Value& value, const StorageBufferAddr& buffer) {
+    const IR::Inst* inst{value.TryInstRecursive()};
+    if (inst && inst->GetOpcode() == IR::Opcode::CompositeExtractU32x2) {
+        if (inst->Arg(1) != IR::Value{0U}) {
+            return false;
+        }
+        inst = inst->Arg(0).TryInstRecursive();
+        if (!inst || inst->GetOpcode() != IR::Opcode::GetCbufU32x2) {
+            return false;
+        }
+    } else if (!inst || inst->GetOpcode() != IR::Opcode::GetCbufU32) {
+        return false;
+    }
+    return inst->Arg(0) == IR::Value{buffer.index} && inst->Arg(1) == IR::Value{buffer.offset};
+}
+
+/// The terms of a sum of 32-bit words
+struct Addends {
+    small_vector<IR::U32, 8> terms;
+    u32 constant{};
+    bool has_pointer{};
+};
+
+/// Splits a guest address into its terms, leaving out the buffer's pointer the first time it shows
+/// up. False when the sum has more terms than are worth writing again.
+bool SplitAddress(const IR::Value& value, const StorageBufferAddr& buffer, Addends& sum) {
+    if (value.IsImmediate()) {
+        sum.constant += value.U32();
+        return true;
+    }
+    if (!sum.has_pointer && ReadsPointerWord(value, buffer)) {
+        sum.has_pointer = true;
+        return true;
+    }
+    const IR::Inst* const inst{value.InstRecursive()};
+    if (inst->GetOpcode() == IR::Opcode::IAdd32) {
+        return SplitAddress(inst->Arg(0), buffer, sum) && SplitAddress(inst->Arg(1), buffer, sum);
+    }
+    if (sum.terms.size() == 4) {
+        return false;
+    }
+    sum.terms.emplace_back(value);
+    return true;
+}
+
+/// How many of the low bits of a word are zero whatever its operands are
+u32 KnownTrailingZeros(const IR::Value& value, u32 depth = 0) {
+    if (value.IsImmediate()) {
+        return static_cast<u32>(std::countr_zero(value.U32()));
+    }
+    const IR::Inst* const inst{value.InstRecursive()};
+    if (depth == 6) {
+        return 0;
+    }
+    const auto arg{[&](size_t index) { return KnownTrailingZeros(inst->Arg(index), depth + 1); }};
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::BitwiseOr32:
+        return (std::min)(arg(0), arg(1));
+    case IR::Opcode::BitwiseAnd32:
+        return (std::max)(arg(0), arg(1));
+    case IR::Opcode::IMul32:
+        return (std::min)(arg(0) + arg(1), 32U);
+    case IR::Opcode::ShiftLeftLogical32:
+        return inst->Arg(1).IsImmediate() && inst->Arg(1).U32() < 32
+                   ? (std::min)(arg(0) + inst->Arg(1).U32(), 32U)
+                   : arg(0);
+    default:
+        return 0;
+    }
+}
+
+/// True when a global memory access is made of whole 32-bit words
+bool AccessesWords(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::LoadGlobal32:
+    case IR::Opcode::LoadGlobal64:
+    case IR::Opcode::LoadGlobal128:
+    case IR::Opcode::WriteGlobal32:
+    case IR::Opcode::WriteGlobal64:
+    case IR::Opcode::WriteGlobal128:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// The offset from the pointer rounded down to the host's alignment, without computing the address:
+/// (pointer + x) - (pointer & ~(alignment - 1)) = x + (pointer & (alignment - 1)), modulo 2^32.
+/// With an alignment of 4 (AMD) the rest of the pointer is less than a word, so it can't change the
+/// index of a word when x is a multiple of 4.
+std::optional<IR::U32> FoldedStorageOffset(IR::IREmitter& ir, const IR::Inst& inst,
+                                           const LowAddrInfo& low_addr,
+                                           const StorageBufferAddr& buffer, u32 alignment) {
+    if (buffer.is_bindless_cbuf || buffer.indirect != ~0U) {
+        return std::nullopt;
+    }
+    Addends sum{.terms{}, .constant = static_cast<u32>(low_addr.imm_offset)};
+    if (!SplitAddress(low_addr.value, buffer, sum) || !sum.has_pointer) {
+        return std::nullopt;
+    }
+    const bool drops_rest{
+        alignment == 4 && AccessesWords(inst) && sum.constant % 4 == 0 &&
+        std::ranges::all_of(sum.terms, [](const IR::U32& term) {
+            return KnownTrailingZeros(term) >= 2;
+        })};
+    if (alignment > 1 && !drops_rest) {
+        sum.terms.emplace_back(
+            ir.BitwiseAnd(ir.GetCbuf(ir.Imm32(buffer.index), ir.Imm32(buffer.offset)),
+                          ir.Imm32(alignment - 1U)));
+    }
+    if (sum.terms.empty()) {
+        return ir.Imm32(sum.constant);
+    }
+    IR::U32 offset{sum.terms.front()};
+    for (size_t index = 1; index < sum.terms.size(); ++index) {
+        offset = ir.IAdd(offset, sum.terms[index]);
+    }
+    if (sum.constant != 0) {
+        offset = ir.IAdd(offset, ir.Imm32(sum.constant));
+    }
+    return offset;
+}
+
 /// Returns the offset in indices (not bytes) for an equivalent storage instruction
 IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment) {
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
     IR::U32 offset;
     if (const std::optional<LowAddrInfo> low_addr{TrackLowAddress(&inst)}) {
+        if (Switches().storage_offsets) {
+            if (const auto folded{FoldedStorageOffset(ir, inst, *low_addr, buffer, alignment)}) {
+                return *folded;
+            }
+        }
         offset = low_addr->value;
         if (low_addr->imm_offset != 0) {
             offset = ir.IAdd(offset, ir.Imm32(low_addr->imm_offset));
@@ -2575,6 +2857,8 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
     StorageInfo info;
     // Without 64-bit integers the backend cannot route global accesses among bound buffers.
     info.bind_competing_loaded = host_info.support_int64;
+    info.can_route = host_info.support_int64;
+    info.nvn_reserve = NvnStorageBufferReserve(program);
     info.iterator_words = CollectIteratorWords(program);
     info.atomic_pointers = CollectAtomicPointers(program);
     const auto collect = [&] {
@@ -2597,6 +2881,8 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         paired.iterator_words = std::move(info.iterator_words);
         paired.atomic_pointers = std::move(info.atomic_pointers);
         paired.bind_competing_loaded = false;
+        paired.can_route = info.can_route;
+        paired.nvn_reserve = info.nvn_reserve;
         info = std::move(paired);
         collect();
     }
@@ -2606,6 +2892,8 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         with_tables.iterator_words = info.iterator_words;
         with_tables.atomic_pointers = info.atomic_pointers;
         with_tables.bind_competing_loaded = info.bind_competing_loaded;
+        with_tables.can_route = info.can_route;
+        with_tables.nvn_reserve = info.nvn_reserve;
         with_tables.tables_enabled = true;
         with_tables.table_budget = max_ssbos - info.set.size();
         with_tables.counted = info.set;
@@ -2652,6 +2940,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         for (const PointerArray& array : routed.arrays) {
             for (const StorageBufferAddr& buffer : info.set) {
                 if (buffer.index == array.first.index && buffer.indirect == array.first.indirect &&
+                    buffer.is_bindless_cbuf == array.first.is_bindless_cbuf &&
                     buffer.offset >= array.first.offset &&
                     (buffer.offset - array.first.offset) % array.stride == 0) {
                     routed.buffers.insert(buffer);

@@ -108,6 +108,10 @@ func TestAutomaticJoinsLog(t *testing.T) {
 			b["kind"] = "device_lost"
 			b["failure"] = map[string]any{"code": "", "where": "vk_scheduler.cpp", "thread": "", "frames": []frame{}}
 		}},
+		"missing query results": {"Device loss occurred! First seen at C:/src/video_core/renderer_vulkan/vk_query_cache.cpp:166 (x) on thread 1", func(b map[string]any) {
+			b["kind"] = "device_lost"
+			b["failure"] = map[string]any{"code": "queries_missing", "where": "vk_query_cache.cpp", "thread": "", "frames": []frame{}}
+		}},
 		"out of memory": {"No memory for a 1024 byte staging buffer (usage 1)", func(b map[string]any) {
 			b["kind"] = "out_of_memory"
 			b["failure"] = map[string]any{"code": "", "where": "", "thread": "", "frames": []frame{}}

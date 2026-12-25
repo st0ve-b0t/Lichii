@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "common/logging.h"
 #include "common/assert.h"
 #include "input_common/input_engine.h"
@@ -512,6 +513,14 @@ int InputEngine::SetCallback(InputIdentifier input_identifier) {
     ++last_callback_key;
     callback_list.insert_or_assign(last_callback_key, std::move(input_identifier));
     return last_callback_key;
+}
+
+bool InputEngine::IsButtonBound(const PadIdentifier& identifier, int button) const {
+    std::scoped_lock lock{mutex_callback};
+    return std::ranges::any_of(callback_list, [&](const auto& entry) {
+        return entry.second.type == EngineInputType::Button && entry.second.index == button &&
+               entry.second.identifier == identifier;
+    });
 }
 
 void InputEngine::SetMappingCallback(MappingCallback callback) {

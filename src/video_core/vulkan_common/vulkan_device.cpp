@@ -1339,12 +1339,12 @@ void Device::ReportUnresponsive() const {
     std::_Exit(EXIT_FAILURE);
 }
 
-void Device::ReportLoss(std::source_location location) const {
+void Device::ReportLoss(std::source_location location, const char* code) const {
     ClaimDeviceReport();
     LOG_CRITICAL(Render_Vulkan, "Device loss occurred! First seen at {}:{} ({}) on thread {}",
                  location.file_name(), location.line(), location.function_name(),
                  std::hash<std::thread::id>{}(std::this_thread::get_id()));
-    Common::CrashRecord::WriteHere(Common::CrashRecord::Kind::DeviceLost, location);
+    Common::CrashRecord::WriteHere(Common::CrashRecord::Kind::DeviceLost, location, code);
     ReportDeviceFault();
     if (nsight_aftermath_tracker) {
         // Give Nsight Aftermath time to write its dump.
@@ -2234,7 +2234,9 @@ void Device::RemoveUnsuitableExtensions() {
                                        VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
 
     // VK_KHR_pipeline_executable_properties
-    if (Settings::values.renderer_shader_feedback.GetValue()) {
+    // EDEN_NX2_SHADER_STATS (pipeline_statistics.h) needs it too.
+    const char* const shader_stats = std::getenv("EDEN_NX2_SHADER_STATS");
+    if (Settings::values.renderer_shader_feedback.GetValue() || (shader_stats && *shader_stats)) {
         extensions.pipeline_executable_properties =
             features.pipeline_executable_properties.pipelineExecutableInfo;
         RemoveExtensionFeatureIfUnsuitable(extensions.pipeline_executable_properties,

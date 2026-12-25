@@ -256,6 +256,8 @@ public:
     bool GetButton(const PadIdentifier& identifier, int button) const;
     bool GetHatButton(const PadIdentifier& identifier, int button, u8 direction) const;
     f32 GetAxis(const PadIdentifier& identifier, int axis) const;
+    /// Returns true if a device listens to the button
+    bool IsButtonBound(const PadIdentifier& identifier, int button) const;
     Common::Input::BatteryLevel GetBattery(const PadIdentifier& identifier) const;
     Common::Input::BodyColorStatus GetColor(const PadIdentifier& identifier) const;
     BasicMotion GetMotion(const PadIdentifier& identifier, int motion) const;

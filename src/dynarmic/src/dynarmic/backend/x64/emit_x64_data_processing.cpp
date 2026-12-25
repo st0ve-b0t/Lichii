@@ -1542,6 +1542,11 @@ static bool IsLoadInXmm(BlockOfCode& code, EmitContext& ctx, Argument& arg, IR::
     return code.fp_memory_in_xmm && !arg.IsImmediate() && arg.GetInst()->GetOpcode() == load && arg.IsInXmm(ctx.reg_alloc);
 }
 
+/// lean_scalar_fp: a floating-point result whose register is already zero above it.
+static bool IsZeroAboveScalar(BlockOfCode& code, EmitContext& ctx, Argument& arg) {
+    return code.lean_scalar_fp && !arg.IsImmediate() && arg.IsZeroAboveInXmm() && arg.IsInXmm(ctx.reg_alloc);
+}
+
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     // Only a register is known to be zero-extended: a spill slot holds just the 32 bits written to
@@ -1550,7 +1555,7 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
         return;
     }
-    if (IsLoadInXmm(code, ctx, args[0], IR::Opcode::A64ReadMemory32)) {
+    if (IsLoadInXmm(code, ctx, args[0], IR::Opcode::A64ReadMemory32) || IsZeroAboveScalar(code, ctx, args[0])) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
         return;
     }
@@ -1581,11 +1586,14 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
                args[0].GetInst()->GetOpcode() == IR::Opcode::ZeroExtendWordToLong &&
                code.HasHostFeature(HostFeature::SSE41)) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
-    } else if (IsLoadInXmm(code, ctx, args[0], IR::Opcode::A64ReadMemory64)) {
+    } else if (IsLoadInXmm(code, ctx, args[0], IR::Opcode::A64ReadMemory64) || IsZeroAboveScalar(code, ctx, args[0])) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
     } else {
+        const bool is_zero_above = code.lean_scalar_fp && args[0].IsImmediate();
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-        code.movq(result, result);
+        if (!is_zero_above) {
+            code.movq(result, result);
+        }
         ctx.reg_alloc.DefineValue(code, inst, result);
     }
 }

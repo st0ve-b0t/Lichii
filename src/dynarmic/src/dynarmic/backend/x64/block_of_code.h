@@ -189,6 +189,9 @@ public:
     /// A64 fp_memory_in_xmm.
     bool fp_memory_in_xmm = false;
 
+    /// A64 lean_scalar_fp.
+    bool lean_scalar_fp = false;
+
     /// A64 elide_redundant_zext.
     bool elide_redundant_zext = false;
 

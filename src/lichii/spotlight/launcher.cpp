@@ -1379,6 +1379,10 @@ void Launcher::SetBannerHeight(int height) {
     LayoutHero();
 }
 
+void Launcher::SetSettingsDot(bool on) {
+    top->SetSettingsDot(on);
+}
+
 void Launcher::UpdateBannerVisibility() {
     LayoutHero();
     fade.stop();

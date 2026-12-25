@@ -23,7 +23,7 @@ export async function startServer({ seed = true, hostile = false, env = {} } = {
   await run("go", ["build", "-o", binary, "."], { cwd: dirname(here) });
   const [uploads, dashboard] = [await freePort(), await freePort()].map((port) => `127.0.0.1:${port}`);
   const data = join(folder, "data");
-  const child = spawn(binary, { stdio: "ignore", env: { ...process.env, BUGREPORTS_LOCAL_LOGIN: "1", BUGREPORTS_MIN_FREE_GIB: "1",
+  const child = spawn(binary, { stdio: "ignore", env: { ...process.env, BUGREPORTS_LOCAL_LOGIN: "1", BUGREPORTS_GITHUB_API: "0", BUGREPORTS_MIN_FREE_GIB: "1",
     BUGREPORTS_DATA_DIR: data, BUGREPORTS_UPLOAD_ADDR: uploads, BUGREPORTS_DASHBOARD_ADDR: dashboard, ...env } });
   const url = `http://${dashboard}`;
   for (let i = 0; ; i++) {

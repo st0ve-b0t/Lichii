@@ -24,6 +24,9 @@ public:
                  QWidget* parent = nullptr);
     ~UpdateDialog();
 
+    // Shows `note` above the release notes.
+    void AddNote(QWidget* note);
+
     // Start `target` again once this process has exited, then close `window`.
     static void Restart(QWidget* window, const QString& target);
 

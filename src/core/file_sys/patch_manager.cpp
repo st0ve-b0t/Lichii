@@ -484,6 +484,27 @@ constexpr std::array EPONA_JUMP_RECORDS{
     BuiltinPatchRecord{EPONA_JUMP_CAVE_OFFSET, EPONA_JUMP_ROUTINE, {}, true},
 };
 
+// The item menu shows a sharp copy of the scene from frame 1 of its animation, under a blurred copy
+// that fades. Closing plays the animation back from frame 10. The game's steps are whole there, but
+// FPS Unlock's stop between 1 and 0: the sharp copy was hidden and the scene behind the menu black
+// until the world was drawn again. The menus' on/off curves (type 0, in w11) now read the next
+// whole frame; the others keep the exact one (s8).
+constexpr size_t MENU_VISIBILITY_HOOK_OFFSET = 0x154FF48;
+constexpr size_t MENU_VISIBILITY_CAVE_OFFSET = 0x177F1E4;
+constexpr std::array<u8, 4> MENU_VISIBILITY_ORIGINAL{0xF0, 0x3F, 0x00, 0xA9}; // stp x16, x15, [sp]
+constexpr std::array<u8, 4> MENU_VISIBILITY_BRANCH{0xA7, 0xBC, 0x08, 0x14};   // b main+0x177F1E4
+constexpr std::array<u8, 16> MENU_VISIBILITY_PADDING{};
+constexpr std::array<u8, 16> MENU_VISIBILITY_ROUTINE{
+    0x4B, 0x00, 0x00, 0x35, 0x08, 0xC1, 0x24, 0x1E, // cbnz w11, +8 ; frintp s8, s8
+    0xF0, 0x3F, 0x00, 0xA9, 0x57, 0x43, 0xF7, 0x17, // stp x16, x15, [sp] ; b main+0x154FF4C
+};
+constexpr std::array MENU_VISIBILITY_RECORDS{
+    BuiltinPatchRecord{MENU_VISIBILITY_HOOK_OFFSET, MENU_VISIBILITY_BRANCH,
+                       MENU_VISIBILITY_ORIGINAL},
+    BuiltinPatchRecord{MENU_VISIBILITY_CAVE_OFFSET, MENU_VISIBILITY_ROUTINE,
+                       MENU_VISIBILITY_PADDING},
+};
+
 // The physics world's solver steps (port of Hookshot's fix by hckrman101, Z-TOON/Hookshot
 // 8fcc8c22b9, GPL-3.0): each update the game sets them to (int)(step * the steps of a 60 fps
 // frame + 0.001), stored at the solver's +0x2C8 (main+0x38AEB80 and main+0x38AFC10, the same code
@@ -903,6 +924,14 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = EPONA_JUMP_RECORDS,
+        .requires_patch = FPS_UNLOCK_NAME,
+    },
+    BuiltinPatch{
+        .name = "Menu visibility (FPS Unlock)",
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = MENU_VISIBILITY_RECORDS,
         .requires_patch = FPS_UNLOCK_NAME,
     },
     BuiltinPatch{

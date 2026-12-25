@@ -1486,6 +1486,31 @@ static void PolyfillPass(IR::Block& block, const PolyfillOptions& polyfill) {
     }
 }
 
+/// Reads of the low 64 bits of a vector do not need its upper half cleared first, as FMUL (by
+/// element) and scalar operations on a vector register do.
+static void LowHalfReads(IR::Block& block) {
+    for (auto& inst : block.instructions) {
+        u8 low_elements = 0;
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::VectorGetElement32:
+        case IR::Opcode::VectorBroadcastElement32:
+            low_elements = 2;
+            break;
+        case IR::Opcode::VectorGetElement64:
+        case IR::Opcode::VectorBroadcastElement64:
+            low_elements = 1;
+            break;
+        default:
+            continue;
+        }
+        const IR::Value vector = inst.GetArg(0);
+        if (inst.GetArg(1).GetU8() < low_elements && !vector.IsImmediate() &&
+            vector.GetInstRecursive()->GetOpcode() == IR::Opcode::VectorZeroUpper) {
+            inst.SetArg(0, vector.GetInstRecursive()->GetArg(0));
+        }
+    }
+}
+
 static void VerificationPass(const IR::Block& block) {
     for (auto const& inst : block.instructions) {
         for (size_t i = 0; i < inst.NumArgs(); i++) {
@@ -1529,6 +1554,9 @@ void Optimize(IR::Block& block, const A64::UserConfig& conf, const Optimization:
     bool ran_dce = false;
     if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
         Optimization::A64GetSetElimination(block);
+        if (conf.lean_scalar_fp) {
+            Optimization::LowHalfReads(block);
+        }
         Optimization::DeadCodeElimination(block);
         ran_dce = true;
     }

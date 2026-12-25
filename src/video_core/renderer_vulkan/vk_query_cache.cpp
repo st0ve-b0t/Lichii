@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <thread>
 #include "common/container/unordered_map.h"
@@ -120,12 +121,12 @@ public:
             }
             if (passed_at &&
                 std::chrono::steady_clock::now() - *passed_at > std::chrono::seconds{1}) {
-                LOG_CRITICAL(Render_Vulkan,
-                             "Occlusion queries {}..{} of bank {} are unavailable 1 s after the "
-                             "GPU passed tick {}: their submission was dropped",
-                             start, start + size, index, written_tick);
-                query_result = VK_ERROR_DEVICE_LOST;
-                break;
+                // This thread may have been held up since the last read.
+                query_result = read();
+                if (query_result != VK_NOT_READY) {
+                    break;
+                }
+                ReportMissing(start, size, written_tick);
             }
             std::this_thread::yield();
             query_result = read();
@@ -155,6 +156,21 @@ public:
     size_t next_bank;
 
 private:
+    [[noreturn]] void ReportMissing(size_t start, size_t size, u64 written_tick) const {
+        const u64 gpu_tick = scheduler.KnownGpuTick();
+        const u64 current_tick = scheduler.CurrentTick();
+        // The current tick is not submitted yet: a GPU at or past it is a driver ending the waits
+        // on a lost device.
+        const bool lost = gpu_tick >= current_tick;
+        LOG_CRITICAL(Render_Vulkan,
+                     "Occlusion queries {}..{} of bank {} are unavailable 1 s after the GPU passed "
+                     "tick {}: {} (GPU tick {}, current tick {})",
+                     start, start + size, index, written_tick,
+                     lost ? "the device was lost" : "their submission was dropped", gpu_tick,
+                     current_tick);
+        device.ReportLoss(std::source_location::current(), lost ? "" : "queries_missing");
+    }
+
     const Device& device;
     Scheduler& scheduler;
     const size_t index;

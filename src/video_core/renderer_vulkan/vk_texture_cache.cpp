@@ -1601,6 +1601,17 @@ StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool de
     return staging_buffer_pool.Request(size, MemoryUsage::Download, deferred);
 }
 
+std::optional<StagingBufferRef> TextureCacheRuntime::TryDownloadStagingBuffer(size_t size) {
+    try {
+        return DownloadStagingBuffer(size, true);
+    } catch (const vk::Exception& exception) {
+        if (exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            return std::nullopt;
+        }
+        throw;
+    }
+}
+
 void TextureCacheRuntime::FreeDeferredStagingBuffer(StagingBufferRef& ref) {
     staging_buffer_pool.FreeDeferred(ref);
 }
@@ -1754,17 +1765,21 @@ VkImageView TextureCacheRuntime::ResolveColorFeedback(const ImageView& sampled,
                view.type == VideoCommon::ImageViewType::e2DArray ||
                view.type == VideoCommon::ImageViewType::Rect;
     };
+    const VkFormat format = sampled.ViewVkFormat();
     if (!image || !sampled.ImageHandle() || sampled.ImageHandle() != attachment.ImageHandle() ||
         !is_2d(sampled) || !is_2d(attachment) || sampled.Samples() != VK_SAMPLE_COUNT_1_BIT ||
         attachment.Samples() != VK_SAMPLE_COUNT_1_BIT ||
-        sampled.format != PixelFormat::A2B10G10R10_UNORM || attachment.format != sampled.format ||
+        attachment.format != sampled.format ||
+        VideoCore::Surface::GetFormatType(sampled.format) !=
+            VideoCore::Surface::SurfaceType::ColorTexture ||
+        format == VK_FORMAT_UNDEFINED ||
         image->info.format != sampled.format || sampled.range.extent.levels != 1 ||
         sampled.range.extent.layers != 1 || attachment.range != sampled.range ||
         sampled.range.base.level < 0 || sampled.range.base.layer < 0 ||
         static_cast<u32>(sampled.range.base.level) >= image->HostMipLevels() ||
         sampled.range.base.layer >= image->info.resources.layers ||
         image->info.type != ImageType::e2D || image->host_level_offset != 0 ||
-        image->info.is_sparse || image->IsRescaled() ||
+        image->info.is_sparse ||
         True(image->flags & (ImageFlagBits::Converted | ImageFlagBits::Unbacked |
                              ImageFlagBits::SparseLayers | ImageFlagBits::SparseTiles)) ||
         sampled.ImageHandle() != image->Handle() || sampled.size.depth != 1 ||
@@ -1772,7 +1787,6 @@ VkImageView TextureCacheRuntime::ResolveColorFeedback(const ImageView& sampled,
         !(image->UsageFlags() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         return VK_NULL_HANDLE;
     }
-    constexpr VkFormat format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     if (!device.IsFormatSupported(format,
                                   VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                                       VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
@@ -1780,6 +1794,14 @@ VkImageView TextureCacheRuntime::ResolveColorFeedback(const ImageView& sampled,
                                   FormatType::Optimal)) {
         return VK_NULL_HANDLE;
     }
+    const u32 level = static_cast<u32>(sampled.range.base.level);
+    const bool rescaled = image->IsRescaled();
+    const u32 base_width =
+        rescaled ? resolution.ScaleUp(image->info.size.width) : image->info.size.width;
+    const u32 base_height =
+        rescaled ? resolution.ScaleUp(image->info.size.height) : image->info.size.height;
+    const VideoCommon::Extent3D extent{(std::max)(1U, base_width >> level),
+                                       (std::max)(1U, base_height >> level), 1};
     const VkImage src = sampled.ImageHandle();
     const VkImageSubresourceRange src_range =
         MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, sampled.range);
@@ -1788,9 +1810,9 @@ VkImageView TextureCacheRuntime::ResolveColorFeedback(const ImageView& sampled,
     const VkComponentMapping swizzle = sampled.Swizzle();
     for (auto& candidate : color_feedback_snapshots) {
         if (!candidate.used_this_frame && scheduler.IsFree(candidate.tick) &&
-            candidate.size == sampled.size && candidate.swizzle.r == swizzle.r &&
-            candidate.swizzle.g == swizzle.g && candidate.swizzle.b == swizzle.b &&
-            candidate.swizzle.a == swizzle.a) {
+            candidate.format == format && candidate.size == extent &&
+            candidate.swizzle.r == swizzle.r && candidate.swizzle.g == swizzle.g &&
+            candidate.swizzle.b == swizzle.b && candidate.swizzle.a == swizzle.a) {
             snapshot = &candidate;
             break;
         }
@@ -1801,7 +1823,7 @@ VkImageView TextureCacheRuntime::ResolveColorFeedback(const ImageView& sampled,
                 .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                 .imageType = VK_IMAGE_TYPE_2D,
                 .format = format,
-                .extent = {sampled.size.width, sampled.size.height, 1},
+                .extent = {extent.width, extent.height, 1},
                 .mipLevels = 1,
                 .arrayLayers = 1,
                 .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -1811,7 +1833,8 @@ VkImageView TextureCacheRuntime::ResolveColorFeedback(const ImageView& sampled,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             }),
             .view = {},
-            .size = sampled.size,
+            .format = format,
+            .size = extent,
             .swizzle = swizzle,
         };
         // Out of memory: sample the attachment as before rather than an unbacked copy.
@@ -1839,7 +1862,7 @@ VkImageView TextureCacheRuntime::ResolveColorFeedback(const ImageView& sampled,
         .srcOffset = {},
         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .dstOffset = {},
-        .extent = {sampled.size.width, sampled.size.height, 1},
+        .extent = {extent.width, extent.height, 1},
     };
     scheduler.Record([src, dst, src_range, copy](vk::CommandBuffer cmdbuf) {
         const VkImageSubresourceRange dst_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};

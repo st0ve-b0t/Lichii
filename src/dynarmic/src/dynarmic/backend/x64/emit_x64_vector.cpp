@@ -218,6 +218,11 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
 
     if (index == 0 && !args[0].IsImmediate()) {
+        // A scalar written to the vector register: zero above 32 bits.
+        if (const auto* quad = args[0].GetInst(); quad->GetOpcode() == IR::Opcode::ZeroExtendLongToQuad) {
+            const auto scalar = quad->GetArg(0);
+            inst->xmm_zero_above = !scalar.IsImmediate() && scalar.GetInst()->GetOpcode() == IR::Opcode::ZeroExtendWordToLong;
+        }
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
         return;
     }
@@ -243,6 +248,7 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
 
     if (index == 0) {
         if (!args[0].IsImmediate()) {
+            inst->xmm_zero_above = args[0].GetInst()->GetOpcode() == IR::Opcode::ZeroExtendLongToQuad;
             ctx.reg_alloc.DefineValue(code, inst, args[0]);
             return;
         }
@@ -316,6 +322,15 @@ void EmitX64::EmitVectorSetElement32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
+    // From Lichii #3673 by Headchii.
+    if (code.lean_scalar_fp && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {
+        auto const vec = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const elem = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vinsertps(result, vec, elem, u8(index << 4));
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -339,6 +354,19 @@ void EmitX64::EmitVectorSetElement64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
+    // From Lichii #3673 by Headchii.
+    if (code.lean_scalar_fp && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {
+        auto const vec = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const elem = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        if (index == 0) {
+            code.vmovsd(result, vec, elem);
+        } else {
+            code.vpunpcklqdq(result, vec, elem);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -819,11 +847,19 @@ void EmitX64::EmitVectorBroadcastElement16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastElement32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 4);
 
+    if (code.lean_scalar_fp) {
+        auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpshufd(result, source, mcl::bit::replicate_element<2, u8>(index));
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
+
+    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     code.pshufd(a, a, mcl::bit::replicate_element<2, u8>(index));
 
     ctx.reg_alloc.DefineValue(code, inst, a);

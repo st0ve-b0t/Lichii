@@ -62,10 +62,11 @@ public:
         bar = new QProgressBar(this);
         bar->setRange(0, 100);
         bar->setTextVisible(false);
-        bar->setStyleSheet(QStringLiteral(
-            "QProgressBar { background-color: rgba(255, 255, 255, 46); border-radius: 4px; "
-            "min-height: 8px; max-height: 8px; } "
-            "QProgressBar::chunk { border-radius: 4px; }"));
+        bar->setStyleSheet(
+            QStringLiteral("QProgressBar { background-color: %1; border-radius: 4px; "
+                           "min-height: 8px; max-height: 8px; } "
+                           "QProgressBar::chunk { border-radius: 4px; }")
+                .arg(Spotlight::CssColor(Spotlight::Color::Ink(46))));
         percent = new QLabel(this);
         QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
         mono.setPixelSize(13);
@@ -163,17 +164,19 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_swi
     // A switch is only offered when asked for, so there is no later release to skip it for.
     ui->skip->setVisible(!channel_switch);
     ui->url->setText(
-        tr("<a href=\"%1\" style=\"color: #8fb5ff; text-decoration: none\">View on GitHub</a>")
-            .arg(QString::fromStdString(release.html_url)));
+        QStringLiteral("<a href=\"%1\" style=\"color: %2; text-decoration: none\">%3</a>")
+            .arg(QString::fromStdString(release.html_url), Spotlight::Color::Info().name(),
+                 tr("View on GitHub")));
     ui->url->setFont(Spotlight::Font(look.active ? look.Px(21, 14, 15) : 13, 600));
     ui->urlIcon->setPixmap(
         Spotlight::IconPixmap(u"github-logo", 14, Spotlight::Color::Info(), devicePixelRatioF()));
 
     for (auto* card : {ui->notesCard, ui->groupBox}) {
-        card->setStyleSheet(QStringLiteral("#%1 { background-color: rgba(255, 255, 255, 13); "
-                                           "border: 1px solid rgba(255, 255, 255, 20); "
+        card->setStyleSheet(QStringLiteral("#%1 { background-color: %2; border: 1px solid %3; "
                                            "border-radius: 16px; }")
-                                .arg(card->objectName()));
+                                .arg(card->objectName(),
+                                     Spotlight::CssColor(Spotlight::Color::FillFaint()),
+                                     Spotlight::CssColor(Spotlight::Color::StrokeSubtle())));
     }
     ui->notesTitle->setFont(Spotlight::Font(look.active ? look.Px(18, 12, 13) : 12, 600));
     Spotlight::SetTextColor(ui->notesTitle, Spotlight::Color::TextSecondary());
@@ -186,9 +189,9 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_swi
         text = text.substr(0, pos);
     }
 
-    ui->body->setStyleSheet(QStringLiteral(
-        "QTextBrowser { background: transparent; border: 0; padding: 0; "
-        "color: rgba(255, 255, 255, 158); }"));
+    ui->body->setStyleSheet(
+        QStringLiteral("QTextBrowser { background: transparent; border: 0; padding: 0; color: %1; }")
+            .arg(Spotlight::CssColor(Spotlight::Color::TextSecondary())));
     ui->body->viewport()->setAutoFillBackground(false);
     ui->body->document()->setDocumentMargin(0);
     ui->body->document()->setDefaultFont(Spotlight::Font(look.active ? look.Px(19, 13, 14) : 13, 400));
@@ -255,6 +258,10 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_swi
         connect(this, &QDialog::accepted, this, &UpdateDialog::Download);
     }
     SetSubtitle(subtitle);
+}
+
+void UpdateDialog::AddNote(QWidget* note) {
+    ui->mainLayout->insertWidget(0, note);
 }
 
 UpdateDialog::~UpdateDialog() {

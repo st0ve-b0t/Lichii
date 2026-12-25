@@ -48,6 +48,7 @@
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_list_indirect_stats.h"
 #include "video_core/nx2_list_macro_trace.h"
+#include "video_core/query_dma.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace Tegra {
@@ -1760,14 +1761,20 @@ bool DmaPusher::FlushCachedCommands(GPUVAddr address, size_t size, bool live) {
     }
     bool image_written = false;
     split.Run(
-        [memory = &memory_manager, address, size, live, image_written = &image_written] {
+        [this, address, size, live, image_written = &image_written] {
             using VideoCommon::CacheType;
-            *image_written = memory->IsMemoryDirty(address, size, CacheType::TextureCache);
+            *image_written = memory_manager.IsMemoryDirty(address, size, CacheType::TextureCache);
             if (*image_written) {
-                memory->FlushRegion(address, size, CacheType::All);
+                memory_manager.FlushRegion(address, size, CacheType::All);
             } else if (live) {
-                memory->FlushRegion(address, size, CacheType::TextureCache | CacheType::QueryCache);
+                memory_manager.FlushRegion(address, size,
+                                           CacheType::TextureCache | CacheType::QueryCache);
+            } else {
+                return;
             }
+            // The flush leaves out counters whose host results are still to come, such as the
+            // byte count of a transform feedback the list draws. The GPU wrote them by now.
+            VideoCommon::QueryDma::FlushPending(memory_manager, *rasterizer, address, size);
         },
         VideoCommon::DrainSite::SafeRead);
     static std::atomic<u64> flushes{};

@@ -389,6 +389,14 @@ public:
     bool IsVoiceInParameterV2Supported() const;
 
     /**
+     * Check if a voice chooses how a change of its biquad filters is faded in (revision 16+).
+     * See BiquadFadeCurve.
+     *
+     * @return True if supported, otherwise false.
+     */
+    bool IsVoiceBiquadFilterCrossFadeCurveSupported() const;
+
+    /**
      * Check if splitter destinations can carry biquad filter parameters (revision 12+).
      *
      * @return True if supported, otherwise false.

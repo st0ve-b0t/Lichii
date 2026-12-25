@@ -87,6 +87,8 @@ public:
     static constexpr u8 NoHostLoc = 0xFF;
     // Cached HostLoc index maintained by the x64 RegAlloc for O(1) ValueLocation lookups.
     u8 reg_alloc_loc = NoHostLoc;
+    // x64 lean_scalar_fp: a 32- or 64-bit value whose XMM register, if it is in one, is zero above it.
+    bool xmm_zero_above = false;
     alignas(64) std::array<Value, max_arg_count> args; //16 * 4 = 64 (1 cache line)
 };
 //static_assert(sizeof(Inst) == 128);

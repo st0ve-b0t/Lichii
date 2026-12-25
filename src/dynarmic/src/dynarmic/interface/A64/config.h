@@ -326,6 +326,12 @@ struct UserConfig {
     /// register directly instead of through a GPR.
     bool fp_memory_in_xmm = false;
 
+    /// x64 only, needs AVX. Scalar floating-point results are not zero-extended again when the
+    /// operation left the rest of the register zero, use the three-operand encodings, and FCMP
+    /// builds NZCV without RCL (microcoded on Zen). Results are the same bit for
+    /// bit, but the sticky exception flags in FPSR can differ.
+    bool lean_scalar_fp = false;
+
     /// x64 only. A 32-bit value known to be zero-extended in its host register (written by a
     /// 32-bit instruction) is not zero-extended again by SetW / ZeroExtendWordToLong.
     bool elide_redundant_zext = false;

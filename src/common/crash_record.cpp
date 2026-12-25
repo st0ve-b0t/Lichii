@@ -370,7 +370,7 @@ bool SetOutOfMemory(bool out_of_memory) {
     return std::exchange(memory_error, out_of_memory);
 }
 
-void WriteHere(Kind kind, std::source_location where) {
+void WriteHere(Kind kind, std::source_location where, const char* code) {
     std::array<void*, MaxFrames> frames;
 #ifdef _WIN32
     const size_t count = RtlCaptureStackBackTrace(0, static_cast<DWORD>(MaxFrames), frames.data(),
@@ -381,6 +381,7 @@ void WriteHere(Kind kind, std::source_location where) {
     const size_t count = 0;
 #endif
     Write({.kind = kind,
+           .code = code,
            .where = FileName(where.file_name()).data(),
            // Without this function
            .frames = std::span<void* const>{frames.data(), count}.subspan(count != 0 ? 1 : 0)});

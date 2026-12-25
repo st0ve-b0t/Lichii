@@ -1,31 +1,29 @@
-# Orphaned Profiles
+# Saves that aren't linked to a user
 
-A bug present in earlier versions of Eden and Yuzu caused some profiles to be read from the incorrect location if your NAND directory was set to anything other than the default. This bug was fixed in Eden v0.0.4-rc1, but it can be destructive if you're not careful.
+At start, Lichii can say that some saves aren't linked to a user. It found save folders that belong to none of the users in your profile settings.
 
-## What are they?
+**Don't delete these folders. They may hold your game progress.** The saves in them are still on disk, but games can't find them. It's safe to leave the folders where they are.
 
-Orphaned profiles refer to emulated user profiles that may or may not contain valid save data, but are not referenced by the internal profile map. This means the save data is effectively inaccessible, and should be fixed in order to access your save data.
+This can happen when the list of users was lost or replaced, or when your NAND folder comes from another install. Earlier versions of Eden and yuzu could also read the users from the wrong place if the NAND folder wasn't the default one.
 
-## How do I fix it?
+## Getting your saves back
 
-There are lots of different cases of varying complexity.
+Close any other emulator that uses the same folder. Select a folder in the message to see the games it holds and when their saves last changed. A game without available name information is shown by its title ID. Then choose what to do:
 
-Remember to ALWAYS back up your saves!
+- **Restore as a user** adds a user for the folder and leaves the save files where they are. Select the new user in your profile settings before you start a game.
+- **Merge into a profile** adds the saves to a user you already have, but only for games that user has no save for. If both have a save for the same game, your user's save stays in use and the other one is in the backup. Your user doesn't need a save folder yet: Lichii makes it if it's missing. Lichii recommends a user when exactly one has no save for any of these games.
+- **Back up and hide** moves the whole folder out of the active saves without linking it to a user.
+- **Not now** changes nothing. Lichii can ask again at the next start.
 
-### Simple Copy
+Merging and backing up first make a checked copy of the whole folder under `save-recovery` in Lichii's user directory. The original folder is then renamed, not deleted, in case another program wrote to it in the meantime. Lichii shows both locations when it's done. If something fails, the original folder stays in place. On systems where Lichii can't move folders without the risk of replacing one, it offers only **Restore as a user** and **Not now**.
 
-Sometimes, a simple copying is all you need. For example, if the orphaned profile folder contains game saves, BUT the good profile is completely empty, then you can simply remove the empty folder and rename the orphaned profile to the same name as the good one.
+## Using the other save after a merge
 
-### Combination
+If both had a save for the same game and you want the one from the backup:
 
-In more extreme cases, game saves can be strewn all throughout different profiles. In this case, you must look at each profile individually.
-
-Typically, one folder will clearly have more recent/numerous save data, in which case you can remove all the other profile folders and follow the same procedure as the simple copy.
-
-If multiple profile folders contain valid data, the recommended approach is to copy the contents of one folder into the other. There are likely to be file conflicts, the resolution of which is up to you.
-
-An alternate method for dealing with multiple valid profiles is to go into System -> Profiles, and create a new profile. From there, you can copy the contents of each previously-orphaned profile into a new profile.
-
-### Edge Cases
-
-There are way too many edge cases to cover here, but in general, make backups! You can never go wrong if you always have a backup of your saves.
+1. In your profile settings, select the user you merged into.
+2. Right-click the game and choose **Open folder → Save data**. This is the folder with the save your user has now.
+3. Close Lichii and any other emulator that uses the same folder.
+4. Move everything in that folder to a safe place outside the Lichii folder. Don't mix the two saves.
+5. In the backup, open the folder named after the game's title ID, and copy everything in it into the folder from step 2.
+6. Start Lichii and check the save in the game. You can swap them back later.

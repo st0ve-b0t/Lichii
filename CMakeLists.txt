@@ -228,6 +228,19 @@ if (CXX_CLANG_CL)
             $<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>
         )
     endif()
+
+    # LLVM 21 to 23 turn a string length loop in a catch block into a call without the funclet it
+    # belongs to. WinEHPrepare then drops the call and the rest of the block, so handling the
+    # exception crashes. LLVM 24 fixes it and has no such options. ThinLTO runs the pass again when
+    # it links.
+    if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 24)
+        foreach (option IN ITEMS -disable-loop-idiom-strlen -disable-loop-idiom-wcslen)
+            add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-mllvm ${option}>")
+            if (CMAKE_LINKER MATCHES "lld-link")
+                add_link_options(/mllvm:${option})
+            endif()
+        endforeach()
+    endif()
 endif()
 
 # Disable Warnings as Errors for MSVC

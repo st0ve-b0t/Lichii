@@ -17,6 +17,9 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
 #include "shader_recompiler/environment.h"
+#include "shader_recompiler/frontend/ir/ir_emitter.h"
+#include "shader_recompiler/host_translate_info.h"
+#include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/program_header.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/engines/maxwell_3d.h"
@@ -313,4 +316,113 @@ TEST_CASE("Detached snapshots can be released before queued serialization",
     CHECK(env.ReadCbufValue(0, 0) == Value);
     CHECK_THROWS_AS(env.ReadCbufValue(0, 4), VideoCommon::DetachedShaderStateRequired);
     CHECK_THROWS_AS(env.ReadTextureType(0), VideoCommon::DetachedShaderStateRequired);
+}
+
+TEST_CASE("A texture sampled at pixel coordinates changes to normalized ones after translation",
+          "[shader_environment][rect_textures]") {
+    namespace IR = Shader::IR;
+    DetachedGraphicsFixture fixture;
+    constexpr u32 HandleOffset = 0x20;
+    constexpr u32 FirstSlot = 7;
+    constexpr u32 SecondSlot = 9;
+
+    auto& cbuf = fixture.maxwell3d->state.shader_stages[0].const_buffers[2];
+    cbuf.address = DetachedGraphicsFixture::CbufBase;
+    cbuf.size = 0x1000;
+    cbuf.enabled = true;
+    const auto bind = [&](u32 slot) {
+        std::memcpy(fixture.bytes + DetachedGraphicsFixture::CbufOffset + HandleOffset, &slot,
+                    sizeof(slot));
+    };
+    const auto write_header = [&](u32 slot, bool normalized, u32 address) {
+        Tegra::Texture::TICEntry tic{};
+        tic.format.Assign(Tegra::Texture::TextureFormat::R8);
+        tic.r_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        tic.g_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        tic.b_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        tic.a_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        tic.address_low = address;
+        tic.texture_type.Assign(Tegra::Texture::TextureType::Texture2D);
+        tic.normalized_coords.Assign(normalized ? 1 : 0);
+        std::memcpy(fixture.bytes + DetachedGraphicsFixture::TicOffset + slot * sizeof(tic), &tic,
+                    sizeof(tic));
+    };
+    struct Translation {
+        Shader::Info info;
+        bool divides_by_size{};
+    };
+    const auto translate = [&] {
+        auto env = fixture.MakeVertexEnvironment();
+        Shader::ObjectPool<IR::Inst> pool{256};
+        IR::Block block{pool};
+        IR::Program program;
+        program.stage = Shader::Stage::VertexB;
+        program.blocks = {&block};
+        program.post_order_blocks = {&block};
+        IR::IREmitter ir{block};
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(Shader::TextureType::Color2D);
+        const auto coords = ir.CompositeConstruct(ir.Imm32(0.5f), ir.Imm32(0.5f));
+        const auto sample = ir.ImageSampleImplicitLod(
+            ir.GetCbuf(ir.Imm32(2), ir.Imm32(HandleOffset)), coords, ir.Imm32(0.0f), {}, {}, flags);
+        Shader::HostTranslateInfo host;
+        host.ApplyDescriptorLimitPolicy();
+        Shader::Optimization::TexturePass(env, program, host);
+        return Translation{program.info, !(sample.Inst()->Arg(1) == coords)};
+    };
+    const auto read_headers = [&](const Translation& translation) {
+        VideoCommon::RectTextureHeaders headers;
+        VideoCommon::ReadRectTextureHeaders(headers, translation.info, *fixture.maxwell3d,
+                                            *fixture.memory, 0);
+        return headers;
+    };
+    const auto changed = [&](const Translation& translation) {
+        const auto headers = read_headers(translation);
+        return !headers.Fit(headers.AllRect());
+    };
+
+    write_header(FirstSlot, false, 0x1000);
+    bind(FirstSlot);
+    const Translation first = translate();
+    REQUIRE(first.divides_by_size);
+    REQUIRE(first.info.rect_textures.size() == 1);
+    CHECK_FALSE(changed(first));
+
+    SECTION("The header is rewritten") {
+        write_header(FirstSlot, true, 0x1000);
+    }
+    SECTION("Another texture is bound") {
+        write_header(SecondSlot, true, 0x2000);
+        bind(SecondSlot);
+    }
+    CHECK(changed(first));
+    const Translation second = translate();
+    CHECK_FALSE(second.divides_by_size);
+    CHECK(second.info.rect_textures.empty());
+    CHECK_FALSE(changed(second));
+
+    write_header(SecondSlot, true, 0);
+    bind(SecondSlot);
+    CHECK_FALSE(changed(first));
+    bind(FirstSlot);
+    write_header(FirstSlot, false, 0x1000);
+    CHECK_FALSE(changed(first));
+}
+
+TEST_CASE("Each mix of pixel and normalized coordinates needs a translation of its own",
+          "[shader_environment][rect_textures]") {
+    // Two textures the first translation sampled at pixel coordinates
+    using Headers = VideoCommon::RectTextureHeaders;
+    const Headers both{.count = 2, .rect = 0b11, .bound = 0b11};
+    const Headers first{.count = 2, .rect = 0b01, .bound = 0b11};
+    const Headers none{.count = 2, .rect = 0b00, .bound = 0b11};
+    const Headers first_and_null{.count = 2, .rect = 0b01, .bound = 0b01};
+    CHECK(both.Fit(both.AllRect()));
+    CHECK_FALSE(first.Fit(first.AllRect()));
+    CHECK_FALSE(first.Fit(none.rect));
+    CHECK(first.Fit(first.rect));
+    CHECK_FALSE(none.Fit(first.rect));
+    CHECK(first_and_null.Fit(both.rect));
+    CHECK(first_and_null.Fit(first.rect));
+    CHECK_FALSE(first_and_null.Fit(none.rect));
 }
