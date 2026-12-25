@@ -11,6 +11,7 @@
 #include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/buffer_cache/read_back_waits.h"
 #include "video_core/gpu_split.h"
+#include "video_core/host_vsync.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_delay_probe.h"
@@ -109,6 +110,11 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_MACRO_DIRECT", &VideoCommon::FrontMacros::DirectSwitch,
         [] { return VideoCommon::FrontMacros::g_direct_calls.load(std::memory_order_relaxed); }},
+    // The present thread and the guest's vsync timer, which go on while the switches flip: each
+    // start decides for itself. Only with FPS Unlock and VSync Fifo.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_TIMER_START", &VideoCore::HostVsync::TimerStartSwitch,
+        [] { return VideoCore::HostVsync::g_timer_starts.load(std::memory_order_relaxed); }},
     // They only make it slower: for a plan that names them.
     delay_switch<VideoCommon::DelayProbe::Place::Back>,
     delay_switch<VideoCommon::DelayProbe::Place::Render>,

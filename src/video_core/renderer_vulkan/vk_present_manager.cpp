@@ -957,7 +957,8 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
 
 void PresentManager::WaitForDisplay() {
     if (last_present_id < 2 || !swapchain.WaitsForDisplay() ||
-        display_silent.load(std::memory_order_acquire)) {
+        display_silent.load(std::memory_order_acquire) ||
+        VideoCore::HostVsync::TimerStartSwitch().On()) {
         return;
     }
     // Long enough for any refresh rate, short enough that a window that shows nothing does not

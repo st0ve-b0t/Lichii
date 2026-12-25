@@ -3,11 +3,13 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <optional>
 
 #include "common/common_types.h"
+#include "video_core/live_switch.h"
 
 /// Starts the frames of a game whose frame rate is unlocked from the host's display instead of a
 /// fixed timer: the presenter reports each frame that reached the display (present wait), and the
@@ -16,6 +18,17 @@
 namespace VideoCore::HostVsync {
 
 using Clock = std::chrono::steady_clock;
+
+/// EDEN_NX2_TIMER_START=1: the fixed timer starts the frames of a listener the display would pace,
+/// and the presenter holds no present until an earlier one is shown, as without present waits. The
+/// swapchain stays as it is, so EDEN_NX2_AB_CYCLE can compare both ways in one run. Any thread
+/// reads it, alone each time.
+inline VideoCommon::LiveSwitch& TimerStartSwitch() {
+    static VideoCommon::LiveSwitch timer_start{"EDEN_NX2_TIMER_START"};
+    return timer_start;
+}
+/// Frames the timer started because of it. 0 while it is on: the display paces no listener.
+inline std::atomic<u64> g_timer_starts{};
 
 /// The display starts the frames of a listener now (SetPacing).
 [[nodiscard]] bool Active();
