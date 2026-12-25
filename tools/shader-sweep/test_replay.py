@@ -193,7 +193,21 @@ result = subprocess.run([{binary!r}, *sys.argv[1:]], capture_output=True, text=T
 if "--list" in sys.argv:
     listed = json.loads(result.stdout)
     directory = Path(sys.argv[sys.argv.index("--output-dir") + 1])
-    path = directory / listed["records"][{record}]["file"]
+    # The record is found by its key, not its place: the migration doesn't keep the legacy order
+    # (a key written twice keeps its last record, where that one was).
+    arguments = sys.argv[1:]
+    legacy_directory = directory.parent / (directory.name + "-legacy")
+    legacy_directory.mkdir(exist_ok=True)
+    arguments[arguments.index("--output-dir") + 1] = str(legacy_directory)
+    if "--path" in arguments:
+        arguments[arguments.index("--path") + 1] = "legacy"
+    else:
+        arguments += ["--path", "legacy"]
+    legacy = json.loads(subprocess.run([{binary!r}, *arguments], capture_output=True, text=True,
+                                       check=True).stdout)
+    key = legacy["records"][{record}]["record_key"]
+    entry = next(row for row in listed["records"] if row["record_key"] == key)
+    path = directory / entry["file"]
     data = bytearray(path.read_bytes())
     data[{offset}] ^= {mask}
     path.write_bytes(data)

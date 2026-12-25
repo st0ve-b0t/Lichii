@@ -20,8 +20,8 @@ class PillButton;
 bool DownloadFlyHighModel(QWidget* parent);
 
 /// Turning FlyHigh on: offers the download when the model is missing. Until it is there, Optical
-/// Flow runs in FlyHigh's place.
-void OfferFlyHighModel(QWidget* parent);
+/// Flow runs in FlyHigh's place. Without can_ask it only logs that the model is missing.
+void OfferFlyHighModel(QWidget* parent, bool can_ask = true);
 
 class FlyHighPanel : public QWidget {
 public:

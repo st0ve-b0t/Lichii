@@ -27,10 +27,8 @@ void MixRampGroupedCommand::Process(const AudioRenderer::CommandListProcessor& p
     for (u32 i = 0; i < buffer_count; i++) {
         auto last_sample{0};
         if (prev_volumes[i] != 0.0f || volumes[i] != 0.0f) {
-            const auto output{processor.mix_buffers.subspan(outputs[i] * processor.sample_count,
-                                                            processor.sample_count)};
-            const auto input{processor.mix_buffers.subspan(inputs[i] * processor.sample_count,
-                                                           processor.sample_count)};
+            const auto output{processor.GetMixBuffer(outputs[i])};
+            const auto input{processor.GetMixBuffer(inputs[i])};
             const auto ramp{(volumes[i] - prev_volumes[i]) /
                             static_cast<f32>(processor.sample_count)};
 

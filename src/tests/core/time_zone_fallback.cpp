@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
+#include <span>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -42,4 +43,31 @@ TEST_CASE("ToPosixTime returns both times in the repeated hour after a DST fall-
     CHECK(out[0] == 1793527200);
 
     CHECK(ToPosix(time_zone, out, {2026, 3, 8, 2, 30, 0}) == 0);
+}
+
+TEST_CASE("ToPosixTime refuses an empty output buffer instead of writing past it", "[time]") {
+    const auto file =
+        FileSys::SystemArchive::TimeZoneBinary()->GetFileRelative("zoneinfo/America/Los_Angeles");
+    REQUIRE(file != nullptr);
+    const auto binary = file->ReadAllBytes();
+
+    TimeZone time_zone;
+    REQUIRE(time_zone.ParseBinary(LocationName{}, binary) == ResultSuccess);
+    time_zone.SetInitialized();
+
+    constexpr s64 sentinel = 0x5a5a5a5a;
+    // The handler gets the guest buffer as a span; a guest that passes nothing leaves it empty
+    // and pointing at whatever follows. The sentinel stands in for that memory.
+    std::array<s64, 2> memory{sentinel, sentinel};
+    const std::span<s64> empty{memory.data() + 1, std::size_t{0}};
+    u32 count{7};
+    CHECK(time_zone.ToPosixTimeWithMyRule(count, empty, empty.size(), {2026, 6, 1, 12, 0, 0}) ==
+          ResultInvalidArgument);
+    CHECK(memory[1] == sentinel);
+
+    count = 0;
+    std::array<s64, 1> one{};
+    CHECK(time_zone.ToPosixTimeWithMyRule(count, one, one.size(), {2026, 6, 1, 12, 0, 0}) ==
+          ResultSuccess);
+    CHECK(count == 1);
 }

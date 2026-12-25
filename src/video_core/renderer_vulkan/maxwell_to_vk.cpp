@@ -289,13 +289,13 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
     } else if (!device.IsOptimalEtc2Supported() && VideoCore::Surface::IsPixelFormatETC2(pixel_format)) {
         // Transcode on hardware that doesn't support ETC2 natively
         if (pixel_format == PixelFormat::EAC_R11_SNORM) {
-            tuple.format = VK_FORMAT_R8_SNORM;
+            tuple.format = VK_FORMAT_R16_SNORM;
         } else if (pixel_format == PixelFormat::EAC_R11_UNORM) {
-            tuple.format = VK_FORMAT_R8_UNORM;
+            tuple.format = VK_FORMAT_R16_UNORM;
         } else if (pixel_format == PixelFormat::EAC_R11G11_SNORM) {
-            tuple.format = VK_FORMAT_R8G8_SNORM;
+            tuple.format = VK_FORMAT_R16G16_SNORM;
         } else if (pixel_format == PixelFormat::EAC_R11G11_UNORM) {
-            tuple.format = VK_FORMAT_R8G8_UNORM;
+            tuple.format = VK_FORMAT_R16G16_UNORM;
         } else {
             tuple.format = is_srgb ? VK_FORMAT_A8B8G8R8_SRGB_PACK32 : VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         }

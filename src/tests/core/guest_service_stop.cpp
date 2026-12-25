@@ -15,12 +15,14 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
+#include "core/device_memory.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/server_manager.h"
+#include "tests/common/host_memory_test_access.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/gpu.h"
 
@@ -94,4 +96,44 @@ TEST_CASE("Stopping a game lets the services on the guest cores return", "[core]
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
     system.ShutdownMainProcess();
     CHECK(returned);
+}
+
+TEST_CASE("A game the host has no memory to start is refused instead of never running",
+          "[core][kernel][host_memory_commit]") {
+    ScopedSystemTestContext environment;
+    const auto path = environment.Directory() / "sleep.nro";
+    const auto nro = SleepingNro();
+    std::ofstream{path, std::ios::binary}.write(reinterpret_cast<const char*>(nro.data()),
+                                                static_cast<std::streamsize>(nro.size()));
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+    Settings::values.sink_id.SetValue(Settings::AudioEngine::Null);
+
+    Core::System system;
+    REQUIRE(system.Initialize());
+    HeadlessWindow window;
+    Service::AM::FrontendAppletParameters params{
+        .applet_id = Service::AM::AppletId::Application,
+        .applet_type = Service::AM::AppletType::Application,
+    };
+    const auto stop = [&system] {
+        system.GPU().Start();
+        system.GetCpuManager().OnGpuReady();
+        system.Run();
+        system.ShutdownMainProcess();
+    };
+    auto& buffer = system.DeviceMemory().buffer;
+    // Enough for the kernel and the program, as after a game that used up the rest.
+    Common::HostMemoryTestAccess::SetCommitRoom(buffer, size_t{64} << 20);
+    const auto refused = system.Load(window, Common::FS::PathToUTF8String(path), params);
+    if (refused == Core::SystemResultStatus::Success) {
+        stop();
+    }
+    REQUIRE(refused == Core::SystemResultStatus::ErrorMemoryAllocation);
+    CHECK_FALSE(system.IsPoweredOn());
+
+    Common::HostMemoryTestAccess::SetCommitRoom(
+        buffer, Common::HostMemoryTestAccess::UnlimitedCommitRoom);
+    REQUIRE(system.Load(window, Common::FS::PathToUTF8String(path), params) ==
+            Core::SystemResultStatus::Success);
+    stop();
 }

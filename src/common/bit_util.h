@@ -8,6 +8,7 @@
 #include <bit>
 #include <climits>
 #include <cstddef>
+#include <limits>
 #include <type_traits>
 
 #include "common/common_types.h"
@@ -48,6 +49,17 @@ template<typename T>
 template <typename T>
     requires std::is_integral_v<T>
 [[nodiscard]] T NextPow2(T value) {
+    // 0 would shift the 1 out of the type below (value - 1 wraps, countl_zero is 0 and the
+    // shift exponent is the full width). The smallest power of two that fits a zero-size
+    // request is 1.
+    if (value == T(0)) {
+        return T(1);
+    }
+    // A value above the highest representable power of two has no representable result;
+    // its shift exponent below would be the full width of the type, which is UB. Wrap to 0.
+    if (value > T(T(1) << (std::numeric_limits<T>::digits - 1))) {
+        return T(0);
+    }
     return T(1ULL << (sizeof(T) * CHAR_BIT - std::countl_zero(value - 1U)));
 }
 

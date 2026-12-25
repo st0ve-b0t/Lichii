@@ -144,6 +144,21 @@ constexpr u32 NUM_TEXTURE_BUFFERS = 32;
 constexpr u32 NUM_STAGES = 5;
 
 static_assert(NUM_GRAPHICS_UNIFORM_BUFFERS <= 32, "fast bitmask must fit u32");
+static_assert(NUM_TEXTURE_BUFFERS <= 32, "texture binding masks must fit u32");
+
+inline bool FitsGraphicsTextureBufferLimit(const Shader::Info& info) {
+    u32 remaining = NUM_TEXTURE_BUFFERS;
+    const auto fits = [&remaining](const auto& descriptors) {
+        for (const auto& desc : descriptors) {
+            if (desc.count > remaining) {
+                return false;
+            }
+            remaining -= desc.count;
+        }
+        return true;
+    };
+    return fits(info.texture_buffer_descriptors) && fits(info.image_buffer_descriptors);
+}
 
 using UniformBufferSizes = std::array<std::array<u32, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>;
 using ComputeUniformBufferSizes = std::array<u32, NUM_COMPUTE_UNIFORM_BUFFERS>;
@@ -182,6 +197,9 @@ struct MultiRangeSegment {
 
 struct TextureBufferBinding : Binding {
     PixelFormat format;
+    /// For a range in several pieces, the bytes from gpu_addr to the end of the last one.
+    /// device_addr and size then cover only the piece at gpu_addr.
+    u32 split_size{};
 };
 
 static constexpr Binding NULL_BINDING{
@@ -1362,7 +1380,15 @@ private:
                            const Binding& binding);
 
     [[nodiscard]] TextureBufferBinding GetTextureBufferBinding(GPUVAddr gpu_addr, u32 size,
-                                                               PixelFormat format);
+                                                               PixelFormat format, bool is_written);
+
+    /// Finds the buffers of a texture buffer range in several pieces.
+    void ResolveSplitTextureBuffer(TextureBufferBinding& binding,
+                                   std::vector<MultiRangeSegment>& pool);
+
+    /// Binds the pieces as one range, with zeros in the holes. False if the binding has one piece.
+    bool BindSplitTextureBuffer(const TextureBufferBinding& binding, bool is_image,
+                                std::span<const MultiRangeSegment> pool);
 
     [[nodiscard]] std::span<const u8> ImmediateBufferWithData(DAddr device_addr, size_t size);
 
@@ -1544,6 +1570,11 @@ private:
         u32 size{};
     };
     std::array<SingleRangeMemo, 1024> single_ranges{};
+    /// Texture buffer ranges found in one piece (GetTextureBufferBinding).
+    struct TextureRangeMemo : SingleRangeMemo {
+        DAddr device_addr{};
+    };
+    std::array<TextureRangeMemo, 1024> texture_ranges{};
     /// Ranges proven clean by UploadModifiedMemory at `(ext_cpu_serial, tracked_write_serial)`.
     struct CleanUploadMemo {
         u64 ext_cpu_serial{};
@@ -2034,6 +2065,7 @@ private:
     Common::LeastRecentlyUsedCache<LRUItemParams> lru_cache;
     VirtualRangeCache virtual_ranges;
     std::vector<MultiRangeSegment> graphics_segments;
+    std::vector<MultiRangeSegment> graphics_texture_segments;
     std::vector<MultiRangeSegment> compute_segments;
     u64 frame_tick = 0;
     /// Buffers created since the last TickFrame; ResolveOverlaps does not cut these

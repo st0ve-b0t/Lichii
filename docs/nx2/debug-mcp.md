@@ -100,7 +100,7 @@ shutdown waits at most about 50 ms for a handler.
 Cost when unused: if `EDEN_NX2_DEBUG_SERVER` is unset, `MaybeStartService` returns at its first
 `getenv`. No thread, no socket, no log ring. The per-frame check is one relaxed atomic load,
 and each guest present stores a steady-clock timestamp in the 4096-entry ring that
-`frame_times` and the bug bundle read. The runtime reject check in the lowering is one relaxed atomic load per lowered program. When the
+`frame_times`, `frame_history` and the bug bundle read. The runtime reject check in the lowering is one relaxed atomic load per lowered program. When the
 server is on but idle, its thread sleeps in `epoll`/IOCP.
 
 ## Safety
@@ -134,6 +134,7 @@ server is on but idle, its thread sleeps in `epoll`/IOCP.
 |---|---|---|---|
 | `status` | Ask the owner what is on screen, read the log header | One call: title, program id, build, paused, presents, fps, renderer, rejected hashes | 1 |
 | `frame_times` | Frame trace and manual interval analysis | Guest-present interval statistics and VSync histogram over a timed window | 1 |
+| `frame_history` | Frame trace and manual interval analysis | The exact time of every guest present of a stretch that already ran | 1 |
 | `screenshot` | Owner takes and sends a screenshot | PNG of the next presented frame, as MCP image content | 1 |
 | `log_tail`, `log_filter` | Relaunch with a new filter, owner sends the log | Read new lines since the last call, change the filter live | 1 |
 | `capture_frame` | Relaunch with `EDEN_NX2_FRAME_DUMP`, owner touches `capture.now`, agent copies the dump | Capture the next frame now, sampled textures and bound buffers optional, get the manifest summary back; `capture_image` returns any pass PNG | 1 |
@@ -141,6 +142,7 @@ server is on but idle, its thread sleeps in `epoll`/IOCP.
 | `reject_shaders` | Rebuild the env, relaunch, replay to the spot, once per bisection step | Reject or restore hashes live; bisection becomes a loop of reject, screenshot | 1 |
 | `pause`, `resume`, `step_frames` | Not possible | Freeze on the broken frame, capture it, step one present | 2 |
 | `input`, `input_sequence` (buttons, sticks, frame-timed sequences) | Owner plays to the spot | Agent walks to the spot itself and replays a repro (done) | 2 |
+| `input_replay` (the same steps, timed in seconds) | Owner plays the route once per build | The same route in the same time at any frame rate, to compare two builds (done) | 2 |
 | `shaders` (inventory) | Shader dump and offline sweep | List loaded programs: key, hash, stage, address, lowered or rejected with the error | 2 |
 | `switches` (live `EDEN_NX2_*`) | Relaunch per switch | Toggle the observer switches live (classification below) | 2 |
 | `read_memory`, `search_memory`, `read_gpu_memory` | GDB stub session or log prints plus a rebuild | Read a range by address, find known values in the heap (done) | 3 |
@@ -153,8 +155,10 @@ server is on but idle, its thread sleeps in `epoll`/IOCP.
 
 **`status`** `{fps_window_ms?}`. It reads the title and program id that `Load` saw, the build from
 `Common::g_build_fullname` and `g_scm_rev`, and `System::IsPaused`. It measures fps from
-`Core::g_nx2_present_count` (`src/core/core.cpp:78`) over a short window. It does not call
-`GetAndResetPerfStats`, which would reset the Qt status bar's counters.
+`Core::g_nx2_present_count` (advanced by `Core::RecordGuestPresent`) over a short window, which
+begins again if another game starts during it. It does not call
+`GetAndResetPerfStats`, which would reset the Qt status bar's counters. `presents` counts the
+frames of the game session `session` (see `frame_history`).
 
 **`frame_times`** `{seconds?, refresh_hz?}` waits for `seconds` (default 5, > 0, at most 60),
 interruptible on shutdown like `status`. It measures intervals between guest presents inside
@@ -167,6 +171,24 @@ median. `intervals_ms` contains the last up to 120 intervals in chronological or
 to 0.1 ms. With fewer than two presents, statistics are zero and the interval list is empty.
 Only available samples from the 4096-timestamp ring are used; overflow sets `truncated: true`.
 For example: `{"method":"frame_times","params":{"seconds":5,"refresh_hz":60}}`.
+
+**`frame_history`** `{first_present?, last_present?, session?}` answers at once with `times_ns`, the
+steady-clock time in nanoseconds of each guest present from `first_present` (default: the oldest
+kept) to `last_present` (default: the newest), both included. Present numbers are those `status`
+and the input tools report, each with its `session`. The result's `first_present` and
+`last_present` name the range it holds. `truncated: true` means a present that was asked for is
+missing: no longer kept, or not presented yet. When there is nothing to return, `times_ns` is empty
+and `last_present` is one below `first_present`. The newest 4064 presents are kept, 67 s at 60 fps;
+the 32 oldest of the ring are
+left out because presents that arrive during the read overwrite them first. `frame_times` waits
+for its window on the server thread, so it cannot measure while an input call runs, rounds its
+interval list to 0.1 ms and leaves out the intervals that cross the window's edges. For a stretch
+of N presents, `frame_history` from the one before it to the one after it has all N + 1 intervals.
+The first present of a game has none before it. A request from 0, or one whose `first_present` is
+above its `last_present`, is refused.
+Every game counts its presents from 1 again, so the result also has `session`, a number that
+differs for every game started. Send back the `session` of an earlier answer, and the call fails if
+another game has started since, instead of returning that game's presents.
 
 **`screenshot`** `{height?, save?, timeout_s?}`. It requests a 16:9 layout from
 `Layout::DefaultFrameLayout`, and the renderer blits the presented framebuffers into it. The
@@ -341,10 +363,14 @@ sticks for `frames` presented frames and then releases them. It returns when the
 **`input_sequence`** `{steps: [{buttons?, left_stick?, right_stick?, frames}, ...], timeout_s?}`
 runs the steps back to back, at most 1000 steps and 36000 frames per call. A step with no
 buttons and no sticks injects nothing, so it works as a pause between moves.
+**`input_replay`** `{steps: [{buttons?, left_stick?, right_stick?, seconds}, ...]}` runs the same
+kind of steps by the clock, each for its `seconds` (at least 0.001), at most 1000 steps and 600 s
+per call.
 
 - **Buttons** are `A B X Y L R ZL ZR Plus Minus Up Down Left Right StickL StickR` (the
   `NpadButton` names). Home and Capture are not offered: they would leave the game. Unknown
   names and unknown step keys are refused, so a typo fails instead of doing nothing.
+  `buttons` left out or `null` means none.
 - **Sticks** are `[x, y]` in -1..1, up is +y, scaled by `HID_JOYSTICK_MAX`.
 
 Where it hooks in: `EmulatedController::SetInputInjector` installs a function that
@@ -357,9 +383,9 @@ or setting, so it works with whatever the owner has mapped and leaves nothing be
 goes to player 1, or to the handheld controller when player 1 is not connected; the result names
 which. When no injector is installed, each getter costs one atomic load.
 
-Timing is by presents, not wall time. Switch 1 advances the counter when a newly acquired,
-visible game buffer is composed; overlay-only updates and cached-buffer repeats do not count.
-Switch 2 advances it on vi2 present calls. Generated display frames do not count.
+`input` and `input_sequence` are timed by presents, not wall time. Switch 1 advances the counter
+when a newly acquired, visible game buffer is composed; overlay-only updates and cached-buffer
+repeats do not count. Switch 2 advances it on vi2 present calls. Generated display frames do not count.
 `RunInput` starts the script at `g_nx2_present_count + 1`,
 the next present. The injector looks up the active step from the present count at every read
 (`InputAt`). The game reads the newest npad entry, which the 1 ms npad timer writes
@@ -373,13 +399,47 @@ hooks can read the later count, so a one-frame step can be lost. The call return
 after its last step has its release entry too. A slow frame stretches a step in time but not in
 frames: each step still covers the same number of presents.
 
+`input_replay` is timed by the host's steady clock. The injector picks the step from the time since
+the start at every read, so a step begins at the first npad update after its time, within about
+1 ms, and those delays do not add up over a route. In a game that moves by elapsed time, walking
+for 300 frames covers half the distance at 60 fps that it covers at 30 fps, so with
+`input_sequence` two builds of different speed end up in different places. By the clock both walk
+the same route in the same time. In a game that moves a fixed distance per frame,
+`input_sequence` is the right one. The game sees a step only if it reads its input during it, so
+hold a press for longer than the slowest frame you expect. The clock keeps running while the game
+is paused or loading. The result has `start_ns` and `end_ns`, the replay's start and end on the
+clock `frame_history` uses, and `first_present` and `last_present`, the presents from `start_ns` up
+to but not including `end_ns`, like the input itself. If there was none, `last_present` is one below
+`first_present`. `session` is the one `frame_history` takes. Like the other two, the call returns
+once a present has its release entry. Right after the end the handler makes every present write one,
+and the first is enough, so the answer usually comes within a frame of `end_ns`. The call fails if
+no present comes within 10 s, for example while the game is paused. Without the HID service there is
+no entry to wait for, and the call returns at the end. To time a route:
+
+```
+{"method":"input_replay","params":{"steps":[{"left_stick":[0,1],"seconds":5},{"buttons":["B"],"seconds":0.2},{"seconds":1}]}}
+{"method":"frame_history","params":{"first_present":<first_present - 1, but at least 1>,"session":<session>}}
+```
+
+The present before the replay gives the interval that ends at its first one. At `first_present` 1
+there is none before it, so ask from 1.
+
+Requests run one at a time, so `frame_history` can be asked only after the replay. Split a route
+of more than 4000 frames (66 s at 60 fps) at a step without input and read the times after each
+part. That leaves room for 64 more of the 4064 kept: the one before the part, and about 1 s at
+60 fps between its end and the read.
+
 Release: the injector returns nothing from the end of the last step on, so the input ends on its
 exact frame even before the handler removes it. The handler removes it on every exit path
 (`SCOPE_EXIT`): when the steps are done; on timeout, when frames stop for `timeout_s` (default
-`frames / 20 + 10`, at most 900); when the game shuts down; and when the client disconnects. The
+`frames / 20 + 10`, at most 900; `input_replay` takes none, since the clock always reaches its
+end, and waits at most 10 s for its release entry); when the game shuts down or another one starts;
+and when the client disconnects. The
 transport gives every handler a `ClientGone` probe, a non-blocking peek at the request's socket
 (`nx2_debug_server.cpp`), which the wait polls every 2 ms. The adapter waits as long as the
-emulator's default timeout, so it does not drop a long sequence early.
+emulator's default timeout, so it does not drop a long sequence early. It repeats other requests
+once when the connection breaks, but never an input call that it has sent: the game may have had
+that input already, and the error says so.
 
 Use it when the owner has put the controller down: injected buttons add to whatever the owner
 presses. For an A/B test, run the same `input_sequence` from the same spot under each variant
@@ -394,7 +454,7 @@ presses. For an A/B test, run the same `input_sequence` from the same spot under
   pause button uses. `step_frames {n}` resumes, waits until `g_nx2_present_count` advances by
   `n`, then pauses. That is present-granular, not exact, because the GPU drains a frame or two
   behind the CPU. Use a capture to get an exact frame.
-- **input** and **input_sequence** are done; see "Input".
+- **input**, **input_sequence** and **input_replay** are done; see "Input".
 - **shaders.** An inventory from `ShaderCache::lookup_cache` (key, hash, size, address) and
   `rejected_native` (address plus the exception message), copied on the rasterizer thread like
   the reject change. Each entry carries its stage and whether it was lowered, rejected by the

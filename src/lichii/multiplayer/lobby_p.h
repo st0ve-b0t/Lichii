@@ -9,8 +9,10 @@
 #include <utility>
 #include <QIcon>
 #include <QPixmap>
+#include <QSortFilterProxyModel>
 #include <QStandardItem>
 #include <QStandardItemModel>
+#include <QTreeView>
 #include "common/common_types.h"
 #include "lichii/spotlight/theme.h"
 
@@ -22,6 +24,24 @@ enum List {
     HOST,
     TOTAL,
 };
+}
+
+/// Spans every visible room row's children (its description and expanded member list) across
+/// the columns, so they read as one wide row. The rows must come from the proxy: once a filter
+/// or a sort order applies, the proxy's row order no longer matches the source model's, and
+/// walking the source model by row number spans another room's children (or none) instead.
+inline void SpanLobbyRows(QTreeView& view, const QSortFilterProxyModel& proxy,
+                          const QStandardItemModel& model) {
+    for (int i = 0; i < proxy.rowCount(); ++i) {
+        const QModelIndex shown = proxy.index(i, 0);
+        const QStandardItem* room = model.itemFromIndex(proxy.mapToSource(shown));
+        if (room == nullptr) {
+            continue;
+        }
+        for (int child = 0; child < room->rowCount(); ++child) {
+            view.setFirstColumnSpanned(child, shown, true);
+        }
+    }
 }
 
 class LobbyItem : public QStandardItem {

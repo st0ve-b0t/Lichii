@@ -11,6 +11,7 @@
 #include "core/hle/kernel/k_shared_memory.h"
 #include "core/hle/kernel/k_transfer_memory.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/svc_results.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/hid/irs.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -135,6 +136,7 @@ Result IRS::RunImageTransferProcessor(
     const Core::IrSensor::PackedImageTransferProcessorConfig& processor_config,
     u64 transfer_memory_size, InCopyHandle<Kernel::KTransferMemory> t_mem) {
 
+    R_UNLESS(t_mem, Kernel::ResultInvalidHandle);
     ASSERT_MSG(t_mem->GetSize() == transfer_memory_size, "t_mem has incorrect size");
 
     LOG_INFO(Service_IRS,
@@ -284,6 +286,7 @@ Result IRS::RunImageTransferExProcessor(
     const Core::IrSensor::PackedImageTransferProcessorExConfig& processor_config,
     u64 transfer_memory_size, InCopyHandle<Kernel::KTransferMemory> t_mem) {
 
+    R_UNLESS(t_mem, Kernel::ResultInvalidHandle);
     ASSERT_MSG(t_mem->GetSize() == transfer_memory_size, "t_mem has incorrect size");
 
     LOG_INFO(Service_IRS,

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -54,4 +55,14 @@ TEST_CASE("Thread worker drain includes task capture destruction", "[common][thr
     workers.WaitForRequests();
     REQUIRE_FALSE(admitted_during_cleanup);
     REQUIRE_FALSE(returned_during_cleanup);
+}
+
+TEST_CASE("ThreadWorker waits no longer than its limit", "[common][thread_worker]") {
+    std::atomic_bool blocked{true};
+    Common::ThreadWorker workers{1, "LimitTest"};
+    workers.QueueWork([&] { blocked.wait(true); });
+    CHECK_FALSE(workers.WaitForRequestsFor(std::chrono::milliseconds{20}));
+    blocked = false;
+    blocked.notify_one();
+    CHECK(workers.WaitForRequestsFor(std::chrono::seconds{30}));
 }

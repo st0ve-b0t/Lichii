@@ -21,6 +21,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "video_core/renderer_vulkan/pipeline_eviction_policy.h"
 #include "video_core/renderer_vulkan/pipeline_build.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h"
 #include "video_core/shader_jobs.h"
@@ -294,6 +295,13 @@ TEST_CASE("Shader job budget admits by in-flight bytes", "[video_core][shader_jo
         },
         60));
     first_entered.get_future().wait();
+    // The other workers are kept busy until both later jobs are queued, so the first one that is
+    // free sees both.
+    Gate worker_gate;
+    std::vector<ShaderJobHandle> blockers;
+    for (int i = 0; i < 3; ++i) {
+        blockers.push_back(Block(scheduler, worker_gate));
+    }
     std::atomic<int> entered{};
     const auto second = scheduler.Submit(CpuJob(
         Soon,
@@ -309,7 +317,15 @@ TEST_CASE("Shader job budget admits by in-flight bytes", "[video_core][shader_jo
             later_gate.Wait();
         },
         30));
-    std::this_thread::sleep_for(50ms);
+    worker_gate.Open();
+    for (const auto& blocker : blockers) {
+        blocker.Wait();
+    }
+    for (const auto until = std::chrono::steady_clock::now() + 20s;
+         scheduler.Stats().budget_stalls == 0 && entered == 0 &&
+         std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+    }
     const auto held = scheduler.Stats();
     const bool both_queued =
         second.Status() == ShaderJobStatus::Queued && third.Status() == ShaderJobStatus::Queued;
@@ -951,6 +967,41 @@ TEST_CASE("A nonwaiting lookup leaves the running prebuild registered until it c
     REQUIRE(missing.has_value());
     REQUIRE(*missing == nullptr);
     REQUIRE(prebuild.Finished()->taken_unfinished == 0);
+}
+
+TEST_CASE("The prebuild stops while the PC still has memory for the game's graphics",
+          "[video_core][shader_jobs]") {
+    // A PC with 32 GiB of RAM and 11,261 cached pipelines no draw used, at 0.4 MiB each: 10 GiB of
+    // commit left when the prebuild starts.
+    constexpr u64 MiB = u64{1} << 20;
+    constexpr u64 PipelineCommit = 400 * 1024;
+    constexpr int Cached = 11261;
+    constexpr u64 Start = 10 * 1024 * MiB;
+    ShaderJobScheduler scheduler{Config(4, 4)};
+    std::atomic<int> builds{};
+    const auto room = [&builds] { return Start - static_cast<u64>(builds) * PipelineCommit; };
+    TestPrebuild prebuild{scheduler,
+                          [&room] { return Vulkan::RoomForUnusedPipeline(0, room()); }};
+    for (int key = 0; key < Cached; ++key) {
+        REQUIRE(prebuild.Add(key, 0, 0, [&] { return std::make_unique<TestPipeline>(builds); }));
+    }
+    prebuild.Batch().Wait();
+
+    // Whatever was in flight when the room ended is built.
+    REQUIRE(room() + 64 * PipelineCommit >= 8 * 1024 * MiB);
+    REQUIRE(builds > 5000);
+    const auto outcome = prebuild.Finished();
+    REQUIRE(outcome->built == static_cast<size_t>(builds.load()));
+    REQUIRE(outcome->left_out == Cached - outcome->built);
+    REQUIRE(outcome->failed == 0);
+    // One left out is the lookup's to build, at once.
+    std::optional<std::chrono::steady_clock::duration> waited;
+    size_t missing = 0;
+    for (int key = 0; key < Cached; ++key) {
+        missing += prebuild.Take(key, &waited) == nullptr ? 1 : 0;
+    }
+    REQUIRE(missing == outcome->left_out);
+    REQUIRE_FALSE(waited.has_value());
 }
 
 TEST_CASE("Prebuilds built in the background are taken without building again",

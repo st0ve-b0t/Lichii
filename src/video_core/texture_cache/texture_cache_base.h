@@ -185,6 +185,7 @@ template <class P>
 class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelInfo> {
     friend struct TextureCacheTestAccess;
     friend struct FramebufferTestAccess;
+    friend struct UploadMemoryTestAccess;
 
     /// Address shift for caching images into a hash table
     static constexpr u64 LICHII_PAGEBITS = 20;
@@ -313,7 +314,16 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     bool UploadWrittenLayers(Image& image);
 
     /// Gives the written layers of a SparseLayers image memory and uploads them.
-    void RefreshSparseLayers(Image& image);
+    void RefreshSparseLayers(Image& image, ImageId image_id);
+
+    /// Makes the layers that got no device memory due again, now and then.
+    void RetryRefusedLayers();
+
+    /// Marks an image's refused layers dirty, right before the refresh that tries them again.
+    void TakeRefusedLayers(Image& image);
+
+    /// Forgets an image's refused layers: newer contents than the guest's are written to it.
+    void DropRefusedLayers(ImageBase& image) noexcept;
 
     /// Image::BindLayers, with the memory it binds counted in total_used_memory.
     std::vector<u32> BindSparseLayers(Image& image, std::span<const u32> layers);
@@ -783,6 +793,10 @@ private:
     /// A deferred staging buffer to download an image into. Nothing when there is no memory for
     /// one, nor for the next 60 frames.
     std::optional<DownloadMap> TryDownloadStagingBuffer(size_t size);
+    /// Records the image's download into a buffer from TryDownloadStagingBuffer. False, with the
+    /// buffer given back, when there is no memory for what the download needs besides it.
+    [[nodiscard]] bool TryDownloadInto(Image& image, DownloadMap& map,
+                                       std::span<const BufferImageCopy> copies);
 
     /// Upload data from guest to an image
     template <typename StagingBuffer>
@@ -924,6 +938,9 @@ private:
     /// Drops a view, its bindings, its descriptor references and its framebuffers.
     void DropImageView(ImageViewId image_view_id);
 
+    /// One pass of UpdateRenderTargets.
+    void PrepareRenderTargets(bool is_clear, u32 clear_layers, u32 bounding_scissors);
+
     /// Drops and binds again every render target whose host view creation failed.
     void RetryFailedRenderTargets();
 
@@ -996,6 +1013,9 @@ private:
     std::array<ImageId, 8> rt_image_id{};
     ImageId rt_depth_image_id{};
     bool has_failed_render_target = false;
+    /// SynchronizeAliases took an image back to its own size because an alias's scaled copy got no
+    /// memory. If it is a render target, the others have to follow (UpdateRenderTargets).
+    bool alias_refused_scale = false;
     Churn churn;
     u64 image_view_removal_serial = 0;
     u64 image_structure_serial = 0;
@@ -1027,6 +1047,9 @@ private:
         bool downscaleable{};
         ImageViewId view_id{};
     };
+    /// Programs CreateImageView has logged as asking for the Switch 1 GOB order without being listed.
+    ::Common::unordered_set<u64> logged_unlisted_gob_programs;
+
     static constexpr size_t RenderTargetViewCacheSize = 32;
     std::array<RenderTargetViewCacheEntry, RenderTargetViewCacheSize> rt_view_cache{};
 
@@ -1098,6 +1121,10 @@ private:
     [[nodiscard]] static bool OverlapWritebacksEnabled();
     u64 join_writeback_reuses{};
     void WriteBackBadOverlaps(ImageId new_image_id);
+    /// The components the bound pixel shader outputs, four bits per color output.
+    [[nodiscard]] u32 PixelShaderOutputs() const;
+    /// Whether `old` is a render target that `made`, being bound as one, is again at another size.
+    [[nodiscard]] bool ReplacesResizedTarget(const ImageBase& made, const ImageBase& old) const;
     [[nodiscard]] bool GobViewBytesReady(DAddr cpu_addr, size_t size, bool native_piece = false);
     /// Collector write-backs waiting for the GPU: written to guest
     /// memory once their command buffer is done, except bytes the guest writes first; dropped if
@@ -1122,6 +1149,8 @@ private:
         bool gob_view{};
     };
     std::deque<AsyncOverlapDownload> async_overlap_downloads;
+    /// Images with refused_layers.
+    std::vector<ImageId> refused_layer_images;
     /// The GPU memory of an address space the cache has seen, or null.
     [[nodiscard]] std::shared_ptr<Tegra::MemoryManager> AddressSpaceMemory(size_t as_id);
     void FinishAsyncOverlapDownloads(bool wait_all);

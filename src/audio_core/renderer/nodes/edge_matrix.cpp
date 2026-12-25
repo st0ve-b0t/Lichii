@@ -13,14 +13,23 @@ void EdgeMatrix::Initialize([[maybe_unused]] std::span<u8> buffer,
 }
 
 bool EdgeMatrix::Connected(const u32 id, const u32 destination_id) const {
+    if (id >= count || destination_id >= count) {
+        return false;
+    }
     return edges.buffer[count * id + destination_id];
 }
 
 void EdgeMatrix::Connect(const u32 id, const u32 destination_id) {
+    if (id >= count || destination_id >= count) {
+        return;
+    }
     edges.buffer[count * id + destination_id] = true;
 }
 
 void EdgeMatrix::Disconnect(const u32 id, const u32 destination_id) {
+    if (id >= count || destination_id >= count) {
+        return;
+    }
     edges.buffer[count * id + destination_id] = false;
 }
 

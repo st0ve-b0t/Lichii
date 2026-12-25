@@ -61,6 +61,70 @@ inline constexpr u32 ClearAnySlot = ~0U;
     }
 }
 
+/// The components (R = 1 to A = 8) a color format holds.
+[[nodiscard]] inline u32 FormatComponents(VideoCore::Surface::PixelFormat format) {
+    using VideoCore::Surface::PixelFormat;
+    switch (format) {
+    case PixelFormat::R8_UNORM:
+    case PixelFormat::R8_SNORM:
+    case PixelFormat::R8_SINT:
+    case PixelFormat::R8_UINT:
+    case PixelFormat::R16_FLOAT:
+    case PixelFormat::R16_UNORM:
+    case PixelFormat::R16_SNORM:
+    case PixelFormat::R16_UINT:
+    case PixelFormat::R16_SINT:
+    case PixelFormat::R32_FLOAT:
+    case PixelFormat::R32_UINT:
+    case PixelFormat::R32_SINT:
+        return 0x1;
+    case PixelFormat::R8G8_UNORM:
+    case PixelFormat::R8G8_SNORM:
+    case PixelFormat::R8G8_SINT:
+    case PixelFormat::R8G8_UINT:
+    case PixelFormat::R16G16_FLOAT:
+    case PixelFormat::R16G16_UNORM:
+    case PixelFormat::R16G16_SNORM:
+    case PixelFormat::R16G16_SINT:
+    case PixelFormat::R16G16_UINT:
+    case PixelFormat::R32G32_FLOAT:
+    case PixelFormat::R32G32_SINT:
+    case PixelFormat::R32G32_UINT:
+        return 0x3;
+    default:
+        return VideoCore::Surface::HasAlpha(format) ? 0xF : 0x7;
+    }
+}
+
+/// Whether the draw set up in `regs` replaces every channel of the color target at `gpu_addr`, of
+/// `format`, without reading it. `pixel_outputs` holds the components the pixel shader outputs,
+/// four bits per output as in its header. Blending, logic operations and remapped outputs count as
+/// not replacing it, and so does any draw to a depth target. It says nothing about the area the
+/// draw covers.
+[[nodiscard]] inline bool DrawReplacesTarget(const Tegra::Engines::Maxwell3D::Regs& regs,
+                                             VideoCore::Surface::PixelFormat format,
+                                             GPUVAddr gpu_addr, u32 pixel_outputs) {
+    if (VideoCore::Surface::GetFormatType(format) !=
+            VideoCore::Surface::SurfaceType::ColorTexture ||
+        regs.logic_op.enable) {
+        return false;
+    }
+    const u32 needed = FormatComponents(format);
+    for (u32 index = 0; index < regs.rt_control.count && index < regs.rt.size(); ++index) {
+        if (regs.rt[index].Address() != gpu_addr || regs.rt_control.Map(index) != index ||
+            regs.blend.enable[index]) {
+            continue;
+        }
+        const auto& mask = regs.color_mask[regs.color_mask_common ? 0 : index];
+        const u32 enabled =
+            (mask.R ? 1u : 0u) | (mask.G ? 2u : 0u) | (mask.B ? 4u : 0u) | (mask.A ? 8u : 0u);
+        if ((enabled & (pixel_outputs >> (index * 4)) & needed) == needed) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Whether the clear set up in `regs` covers all of a `width` x `height` target, judged from the
 /// guest's registers (not the host's possibly rescaled rect): the surface clip spans the target
 /// (as TextureCache::ClearCovers), a scissor, when the clear uses it, is off or spans it, and no
@@ -85,6 +149,24 @@ inline constexpr u32 ClearAnySlot = ~0U;
     const s64 min_y = lower_left ? clip_height - scissor.max_y : s64{scissor.min_y};
     const s64 max_y = lower_left ? clip_height - scissor.min_y : s64{scissor.max_y};
     return scissor.min_x == 0 && scissor.max_x >= width && min_y <= 0 && max_y >= s64{height};
+}
+
+/// What decides whether a clear can wait to be the load operation of the next render pass.
+struct ClearDeferral {
+    bool covers_render_area{};
+    bool covers_all_layers{};
+    /// It writes every channel or aspect it asks for.
+    bool writes_all{};
+    bool in_render_pass{};
+    /// Host conditional rendering decides on the GPU whether the clear runs.
+    bool conditional{};
+};
+
+/// Vulkan predicates draws, dispatches and vkCmdClearAttachments, never a load operation: a
+/// conditional clear has to be recorded inside the pass, or it runs with its condition false too.
+[[nodiscard]] constexpr bool CanDeferClear(const ClearDeferral& clear) {
+    return clear.covers_render_area && clear.covers_all_layers && clear.writes_all &&
+           !clear.in_render_pass && !clear.conditional;
 }
 
 /// Whether a host render area (rescaled: `(size * up_scale) >> down_shift`) spans a `width` x

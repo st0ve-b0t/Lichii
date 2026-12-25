@@ -756,6 +756,15 @@ namespace Kernel {
         return m_waiting_lock_info != nullptr ? m_waiting_lock_info->GetOwner() : nullptr;
     }
 
+    std::span<KSynchronizationObject* const> KThread::GetWaitObjectsForDebugging(
+        KernelCore& kernel) const {
+        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        if (this->GetState() != ThreadState::Waiting || m_wait_queue == nullptr) {
+            return {};
+        }
+        return m_wait_queue->GetObjectsForDebugging();
+    }
+
     void KThread::IncreaseBasePriority(KernelCore& kernel, s32 priority) {
         ASSERT(Svc::HighestThreadPriority <= priority && priority <= Svc::LowestThreadPriority);
         ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));

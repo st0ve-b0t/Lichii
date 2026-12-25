@@ -1218,7 +1218,6 @@ void InGameMenu::Open(QWidget* anchor, const QKeySequence& shortcut, const QPixm
     raise();
     activateWindow();
     if (IsBigPictureActive() && pause_tile != nullptr) {
-        setAttribute(Qt::WA_KeyboardFocusChange, true);
         pause_tile->setFocus(Qt::TabFocusReason);
     } else {
         setFocus(Qt::PopupFocusReason);

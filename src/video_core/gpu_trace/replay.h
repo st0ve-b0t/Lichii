@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -62,6 +63,9 @@ struct ReplayOptions {
     u64 read_ahead = u64{1} << 30;
     /// Renderer settings by name, over the recorded ones.
     std::vector<std::pair<std::string, std::string>> settings;
+
+    /// Tests: called once the System is up, before the snapshot's memory is loaded.
+    std::function<void(Core::System&)> on_system_up;
 };
 
 /// Replays a GPU trace without a window: restores the snapshot, feeds the recorded records

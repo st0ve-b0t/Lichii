@@ -378,6 +378,9 @@ public:
     void CallMultiMethod(Core::System& system, u32 method, const u32* base_start, u32 amount, u32 methods_pending) override;
 
 private:
+    /// Guest memory the launch may read, whatever layout it picks (size 0: none).
+    [[nodiscard]] WriteRange SourceOfLaunch() const;
+
     /// Performs the copy from the source buffer to the destination buffer as configured in the
     /// registers.
     void Launch();

@@ -47,9 +47,7 @@ void CommandGenerator::GenerateDataSourceCommand(VoiceInfo& voice_info,
             u32 dest_id{0};
             while (destination != nullptr) {
                 if (destination->IsConfigured()) {
-                    auto mix_id{destination->GetMixId()};
-                    if (mix_id < mix_context.GetCount() && mix_id != UnusedSplitterId) {
-                        auto mix_info{mix_context.GetInfo(mix_id)};
+                    if (const auto* mix_info{mix_context.FindInfo(destination->GetMixId())}) {
                         command_buffer.GenerateDepopPrepareCommand(
                             voice_info.node_id, voice_state, render_context.depop_buffer,
                             mix_info->buffer_count, mix_info->buffer_offset,
@@ -60,8 +58,7 @@ void CommandGenerator::GenerateDataSourceCommand(VoiceInfo& voice_info,
                 destination = splitter_context.GetDestinationData(voice_info.splitter_id, dest_id);
             }
         }
-    } else {
-        auto mix_info{mix_context.GetInfo(voice_info.mix_id)};
+    } else if (const auto* mix_info{mix_context.FindInfo(voice_info.mix_id)}) {
         command_buffer.GenerateDepopPrepareCommand(
             voice_info.node_id, voice_state, render_context.depop_buffer, mix_info->buffer_count,
             mix_info->buffer_offset, voice_info.was_playing);
@@ -268,10 +265,8 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
                 auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
                 while (destination != nullptr) {
                     if (destination->IsConfigured()) {
-                        const auto mix_id{destination->GetMixId()};
-                        if (mix_id < mix_context.GetCount() &&
-                            static_cast<s32>(mix_id) != UnusedSplitterId) {
-                            auto mix_info{mix_context.GetInfo(mix_id)};
+                        if (const auto* mix_info{
+                                mix_context.FindInfo(destination->GetMixId())}) {
                             GenerateVoiceMixCommand(
                                 destination->GetMixVolume(), destination->GetMixVolumePrev(),
                                 voice_state, mix_info->buffer_offset, mix_info->buffer_count,
@@ -283,10 +278,9 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
                     destination = splitter_context.GetDestinationData(voice_info.splitter_id, i);
                 }
             }
-        } else {
+        } else if (const auto* mix_info{mix_context.FindInfo(voice_info.mix_id)}) {
             DetailAspect volume_mix_detail_aspect(*this, PerformanceEntryType::Voice,
                                                   voice_info.node_id, PerformanceDetailType::Unk3);
-            auto mix_info{mix_context.GetInfo(voice_info.mix_id)};
             GenerateVoiceMixCommand(channel_resource.mix_volumes, channel_resource.prev_mix_volumes,
                                     voice_state, mix_info->buffer_offset, mix_info->buffer_count,
                                     render_context.mix_buffer_count + channel, voice_info.node_id);
@@ -642,9 +636,8 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
                 splitter_context.GetDestinationData(mix_info.dst_splitter_id, dest_id)};
             while (destination != nullptr) {
                 if (destination->IsConfigured()) {
-                    auto splitter_mix_id{destination->GetMixId()};
-                    if (splitter_mix_id < mix_context.GetCount()) {
-                        auto splitter_mix_info{mix_context.GetInfo(splitter_mix_id)};
+                    if (const auto* splitter_mix_info{
+                            mix_context.FindInfo(destination->GetMixId())}) {
                         const s16 input_index{static_cast<s16>(mix_info.buffer_offset +
                                                                (dest_id % mix_info.buffer_count))};
                         for (s16 i = 0; i < splitter_mix_info->buffer_count; i++) {
@@ -662,8 +655,7 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
                     splitter_context.GetDestinationData(mix_info.dst_splitter_id, dest_id);
             }
         }
-    } else {
-        auto dest_mix_info{mix_context.GetInfo(mix_info.dst_mix_id)};
+    } else if (const auto* dest_mix_info{mix_context.FindInfo(mix_info.dst_mix_id)}) {
         for (s16 i = 0; i < mix_info.buffer_count; i++) {
             for (s16 j = 0; j < dest_mix_info->buffer_count; j++) {
                 auto volume{mix_info.volume * mix_info.mix_volumes[i][j]};

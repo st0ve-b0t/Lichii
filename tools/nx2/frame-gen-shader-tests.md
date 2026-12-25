@@ -59,3 +59,15 @@ reuse, and Vulkan object teardown. Synchronization validation is enabled.
 the matching Clang ASan runtime and add its directory to `LD_LIBRARY_PATH`.
 Disable leak detection for the Python/driver host with
 `ASAN_OPTIONS=detect_leaks=0`. No game, emulator launch, or PC is needed.
+
+## Block search
+
+`test_frame_gen_flow_search.py` runs one refinement level of
+`frame_gen_flow_search.comp`, with the same requirements and no `--build`. It
+checks that a coarser level which matched the next step of a repeating pattern
+does not outweigh the true small motion, and that fast motion and flat areas
+still follow the coarser level. `--shader <file>` checks another version.
+
+```sh
+python tools/nx2/test_frame_gen_flow_search.py
+```

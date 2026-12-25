@@ -397,7 +397,7 @@ public:
         m_scheduled_queue.MoveToFront(member->GetPriority(), member->GetActiveCore(), member);
     }
 
-    constexpr KThread* MoveToScheduledBack(Member* member) {
+    constexpr Member* MoveToScheduledBack(Member* member) {
         // This is for host (dummy) threads that we do not want to enter the priority queue.
         if (member->IsDummyThread()) {
             return {};

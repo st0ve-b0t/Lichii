@@ -47,10 +47,8 @@ void VolumeCommand::Process(const AudioRenderer::CommandListProcessor& processor
         return;
     }
 
-    auto output{processor.mix_buffers.subspan(output_index * processor.sample_count,
-                                              processor.sample_count)};
-    auto input{processor.mix_buffers.subspan(input_index * processor.sample_count,
-                                             processor.sample_count)};
+    auto output{processor.GetMixBuffer(output_index)};
+    auto input{processor.GetMixBuffer(input_index)};
 
     switch (precision) {
     case 15:

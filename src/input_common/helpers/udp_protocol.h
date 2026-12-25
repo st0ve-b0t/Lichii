@@ -31,6 +31,9 @@ enum class Type : u32 {
     Version = 0x00100000,
     PortInfo = 0x00100001,
     PadData = 0x00100002,
+    // Not part of the original protocol, see https://github.com/v1993/cemuhook-protocol
+    MotorInfo = 0x00110001,
+    Rumble = 0x00110002,
 };
 
 struct Header {
@@ -113,6 +116,27 @@ static_assert(sizeof(PadData) == 8, "UDP Request PadData struct has wrong size")
 static_assert(std::is_trivially_copyable_v<PadData>,
               "UDP Request PadData is not trivially copyable");
 
+/// Asks how many motors the controllers have. Servers without rumble don't answer.
+struct MotorInfo {
+    RegisterFlags flags{};
+    u8 port_id{};
+    MacAddress mac;
+};
+static_assert(sizeof(MotorInfo) == 8, "UDP Request MotorInfo struct has wrong size");
+static_assert(std::is_trivially_copyable_v<MotorInfo>,
+              "UDP Request MotorInfo is not trivially copyable");
+
+/// Sets the intensity of one motor. The server stops it if this isn't repeated for a few seconds.
+struct Rumble {
+    RegisterFlags flags{};
+    u8 port_id{};
+    MacAddress mac;
+    u8 motor_id{};
+    u8 intensity{};
+};
+static_assert(sizeof(Rumble) == 10, "UDP Request Rumble struct has wrong size");
+static_assert(std::is_trivially_copyable_v<Rumble>, "UDP Request Rumble is not trivially copyable");
+
 /**
  * Creates a message with the proper header data that can be sent to the server.
  * @param data Request body to send
@@ -175,6 +199,19 @@ struct PortInfo {
 static_assert(sizeof(PortInfo) == 12, "UDP Response PortInfo struct has wrong size");
 static_assert(std::is_trivially_copyable_v<PortInfo>,
               "UDP Response PortInfo is not trivially copyable");
+
+struct MotorInfo {
+    u8 id{};
+    State state{};
+    Model model{};
+    ConnectionType connection_type{};
+    MacAddress mac;
+    Battery battery{};
+    u8 motor_count{};
+};
+static_assert(sizeof(MotorInfo) == 12, "UDP Response MotorInfo struct has wrong size");
+static_assert(std::is_trivially_copyable_v<MotorInfo>,
+              "UDP Response MotorInfo is not trivially copyable");
 
 struct TouchPad {
     u8 is_active{};
@@ -288,6 +325,14 @@ constexpr Type GetMessageType<Request::PadData>() {
     return Type::PadData;
 }
 template <>
+constexpr Type GetMessageType<Request::MotorInfo>() {
+    return Type::MotorInfo;
+}
+template <>
+constexpr Type GetMessageType<Request::Rumble>() {
+    return Type::Rumble;
+}
+template <>
 constexpr Type GetMessageType<Response::Version>() {
     return Type::Version;
 }
@@ -298,5 +343,9 @@ constexpr Type GetMessageType<Response::PortInfo>() {
 template <>
 constexpr Type GetMessageType<Response::PadData>() {
     return Type::PadData;
+}
+template <>
+constexpr Type GetMessageType<Response::MotorInfo>() {
+    return Type::MotorInfo;
 }
 } // namespace InputCommon::CemuhookUDP

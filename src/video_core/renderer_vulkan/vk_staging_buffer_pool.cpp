@@ -149,12 +149,28 @@ bool StagingBufferPool::IsFree(u64 tick) const noexcept {
     return clock->IsFree(tick, [this](u64 real) { return scheduler.IsFree(real); });
 }
 
-StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
+std::optional<StagingBufferRef> StagingBufferPool::TryRequest(size_t size, MemoryUsage usage,
+                                                              bool deferred) {
+    // A staging buffer is rounded up to a power of two and cached under a 32-bit level. No device
+    // backs 4 GiB of one, and a larger request wrapped that level to a small buffer the caller
+    // then wrote its whole range into.
+    if (u64{size} >= (u64{1} << 32)) {
+        return std::nullopt;
+    }
     const auto lock = LockSharedPool();
     if (!deferred && usage == MemoryUsage::Upload && size <= stream_ring.RegionSize()) {
         return GetStreamBuffer(size);
     }
     return GetStagingBuffer(size, usage, deferred);
+}
+
+StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
+    if (std::optional<StagingBufferRef> ref = TryRequest(size, usage, deferred)) {
+        return *ref;
+    }
+    LOG_CRITICAL(Render_Vulkan, "No memory for a {} byte staging buffer (usage {})", size,
+                 static_cast<u32>(usage));
+    throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
 }
 
 void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) noexcept {
@@ -198,7 +214,7 @@ auto StagingBufferPool::WithRegionFree(F&& f) const {
     return f([this](u64 tick) { return IsFree(tick); });
 }
 
-StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
+std::optional<StagingBufferRef> StagingBufferPool::GetStreamBuffer(size_t size) {
     std::optional<size_t> offset = stream_ring.TryAllocateFast(size);
     if (!offset) [[unlikely]] {
         offset = WithRegionFree(
@@ -206,7 +222,7 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
     }
     if (!offset) {
         // Avoid waiting for the previous usages to be free
-        return GetStagingBuffer(size, MemoryUsage::Upload);
+        return GetStagingBuffer(size, MemoryUsage::Upload, false);
     }
     const auto [epoch0, epoch1] = stream_ring.RegionEpochs(*offset, size);
     return StagingBufferRef{
@@ -222,8 +238,8 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
     };
 }
 
-StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage usage,
-                                                     bool deferred) {
+std::optional<StagingBufferRef> StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage usage,
+                                                                   bool deferred) {
     if (const std::optional<StagingBufferRef> ref = TryGetReservedBuffer(size, usage, deferred)) {
         return *ref;
     }
@@ -264,9 +280,11 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
     return ref;
 }
 
-StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred) {
+std::optional<StagingBufferRef> StagingBufferPool::CreateStagingBuffer(size_t size,
+                                                                      MemoryUsage usage,
+                                                                      bool deferred) {
     const VideoCommon::StutterTrace::SiteScope site{VideoCommon::StutterTrace::Site::StagingCreate};
-    auto const log2_size = Common::Log2Ceil<u32>(u32(size));
+    const size_t log2_size = Common::Log2Ceil<size_t>(size);
     VkBufferCreateInfo buffer_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
@@ -311,9 +329,7 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
                       return stream_ring.TakeAtCursor(size, is_free);
                   });
         if (!offset) {
-            LOG_CRITICAL(Render_Vulkan, "No memory for a {} byte staging buffer (usage {})", size,
-                         static_cast<u32>(usage));
-            throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return std::nullopt;
         }
         if (failures < 32) {
             LOG_ERROR(Render_Vulkan,
@@ -344,7 +360,7 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
         .device_address = buffer_address,
         .mapped_span = mapped_span,
         .usage = usage,
-        .log2_level = log2_size,
+        .log2_level = static_cast<u32>(log2_size),
         .index = unique_ids++,
         .tick = Now(),
     };

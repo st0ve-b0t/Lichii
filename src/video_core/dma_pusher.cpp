@@ -318,6 +318,10 @@ namespace {
 static_assert(DmaPusher::DmaRegisterCount == Engines::MaxwellDMA::RegisterCount);
 static_assert(DmaPusher::InlineToMemoryRegisterCount == Engines::KeplerMemory::Regs::NUM_REGS);
 
+bool IsUnsupportedFermi2DMethod(Engines::EngineTypes type, u32 method) {
+    return type == Engines::EngineTypes::Fermi2D && method >= Engines::Fermi2D::Regs::NUM_REGS;
+}
+
 /// What the back writes running `method` of an engine the front sends methods to as they are
 /// (GpuSplit::Writes). A method the engine only keeps for later (its method sink) writes nothing
 /// yet. Copy launches write the caches where they read GPU-written memory; what they copy to and
@@ -997,6 +1001,8 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                         while (batch_count < available &&
                                (dma_state.method + batch_count) <
                                    subchannel->execution_mask.size() &&
+                               !IsUnsupportedFermi2DMethod(subchannel_type[dma_state.subchannel],
+                                                           dma_state.method + batch_count) &&
                                !subchannel->execution_mask[dma_state.method + batch_count]) {
                             ++batch_count;
                         }
@@ -1168,12 +1174,17 @@ void DmaPusher::ResolveSplitMethod(GPUVAddr entry_address, bool park) {
                                              &ParkedMethod::resume_address);
     const bool can_park =
         park || (continued != parked_methods.end() && dma_state.method < MacroRegistersStart);
+    // A matching parked method must not be removed while another method still owns
+    // the arguments. If that active method is parked here, the resume is safe.
+    const bool park_current =
+        can_park && dma_state.method_count != 0 && entry_address != split_method_end;
     std::optional<ParkedMethod> resume;
-    if (continued != parked_methods.end()) {
+    if (continued != parked_methods.end() &&
+        (dma_state.method_count == 0 || park_current)) {
         resume = *continued;
         parked_methods.erase(continued);
     }
-    if (can_park && dma_state.method_count != 0 && entry_address != split_method_end) {
+    if (park_current) {
         if (parked_methods.size() == MaxParkedMethods) {
             static std::atomic<u32> reported{};
             if (reported.fetch_add(1) < 8) {
@@ -1286,6 +1297,9 @@ void DmaPusher::CallMethod(u32 argument) {
             return;
         }
         const auto engine_type = subchannel_type[dma_state.subchannel];
+        if (IsUnsupportedFermi2DMethod(engine_type, dma_state.method)) {
+            return;
+        }
         if (engine_type == Engines::EngineTypes::Maxwell3D && split.Active() &&
             split.FrontMacros()) {
             auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
@@ -1354,6 +1368,9 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
             return;
         }
         const auto engine_type = subchannel_type[dma_state.subchannel];
+        if (IsUnsupportedFermi2DMethod(engine_type, dma_state.method)) {
+            return;
+        }
         if (engine_type == Engines::EngineTypes::Maxwell3D && split.Active() &&
             split.FrontMacros()) {
             auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
@@ -1763,6 +1780,9 @@ bool DmaPusher::FlushCachedCommands(GPUVAddr address, size_t size, bool live) {
     split.Run(
         [this, address, size, live, image_written = &image_written] {
             using VideoCommon::CacheType;
+            // An acquire before this list may have passed on a release still to land: the images
+            // and reports written before it land first.
+            VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer);
             *image_written = memory_manager.IsMemoryDirty(address, size, CacheType::TextureCache);
             if (*image_written) {
                 memory_manager.FlushRegion(address, size, CacheType::All);

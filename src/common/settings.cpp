@@ -254,7 +254,7 @@ bool IsNceEnabled() {
 
 static std::optional<u16> gdbstub_launch_port;
 
-void SetGdbStubLaunchPort(u16 port) {
+void SetGdbStubLaunchPort(std::optional<u16> port) {
     gdbstub_launch_port = port;
 }
 

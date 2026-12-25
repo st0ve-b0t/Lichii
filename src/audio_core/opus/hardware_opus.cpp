@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 
+#include "audio_core/adsp/apps/opus/opus_decode_object.h"
 #include "audio_core/audio_core.h"
 #include "audio_core/opus/hardware_opus.h"
 #include "audio_core/opus/opus_error.h"
@@ -154,7 +155,9 @@ Result HardwareOpus::DecodeInterleaved(u32& out_sample_count, void* output_data,
     shared_memory.host_send_data[1] = (u64)input_data;
     shared_memory.host_send_data[2] = input_data_size;
     shared_memory.host_send_data[3] = (u64)output_data;
-    shared_memory.host_send_data[4] = output_data_size;
+    // The DSP side hands this to libopus as the output capacity, which counts samples per channel.
+    shared_memory.host_send_data[4] =
+        ADSP::OpusDecoder::OutputFrameCapacity(output_data_size, channel_count);
     shared_memory.host_send_data[5] = 0;
     shared_memory.host_send_data[6] = reset;
 
@@ -184,7 +187,9 @@ Result HardwareOpus::DecodeInterleavedForMultiStream(u32& out_sample_count, void
     shared_memory.host_send_data[1] = (u64)input_data;
     shared_memory.host_send_data[2] = input_data_size;
     shared_memory.host_send_data[3] = (u64)output_data;
-    shared_memory.host_send_data[4] = output_data_size;
+    // The DSP side hands this to libopus as the output capacity, which counts samples per channel.
+    shared_memory.host_send_data[4] =
+        ADSP::OpusDecoder::OutputFrameCapacity(output_data_size, channel_count);
     shared_memory.host_send_data[5] = 0;
     shared_memory.host_send_data[6] = reset;
 

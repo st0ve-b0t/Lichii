@@ -262,6 +262,17 @@ void BlockOfCode::SwitchToNearCode() {
     SetCodePtr(near_code_ptr);
 }
 
+size_t BlockOfCode::CodeBytesUsed() const {
+    ASSERT(prelude_complete);
+    const u8* const near_end = in_far_code ? near_code_ptr : getCurr<const u8*>();
+    const size_t near_bytes = near_end - static_cast<const u8*>(code_begin);
+    if (!far_code_begin) {
+        return near_bytes;
+    }
+    const u8* const far_end = in_far_code ? getCurr<const u8*>() : far_code_ptr;
+    return near_bytes + static_cast<size_t>(far_end - far_code_begin);
+}
+
 size_t BlockOfCode::SpaceRemaining() const {
     ASSERT(prelude_complete);
     const u8* current_ptr = in_far_code ? near_code_ptr : getCurr<const u8*>();

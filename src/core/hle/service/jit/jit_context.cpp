@@ -134,7 +134,8 @@ public:
         T ret{};
         if (boost::icl::contains(mapped_ranges, vaddr)) {
             memory.ReadBlock(vaddr, &ret, sizeof(T));
-        } else if (vaddr + sizeof(T) > local_memory.size()) {
+        } else if (vaddr > local_memory.size() || sizeof(T) > local_memory.size() - vaddr) {
+            // Not `vaddr + sizeof(T) > size`: that addition wraps for addresses near 2^64.
             LOG_CRITICAL(Service_JIT, "plugin: unmapped read @ {:#016x}", vaddr);
         } else {
             std::memcpy(&ret, local_memory.data() + vaddr, sizeof(T));
@@ -146,7 +147,8 @@ public:
     bool WriteMemory(u64 vaddr, const T value) {
         if (boost::icl::contains(mapped_ranges, vaddr)) {
             memory.WriteBlock(vaddr, &value, sizeof(T));
-        } else if (vaddr + sizeof(T) > local_memory.size()) {
+        } else if (vaddr > local_memory.size() || sizeof(T) > local_memory.size() - vaddr) {
+            // Not `vaddr + sizeof(T) > size`: that addition wraps for addresses near 2^64.
             LOG_CRITICAL(Service_JIT, "plugin: unmapped write @ {:#016x}", vaddr);
         } else {
             std::memcpy(local_memory.data() + vaddr, &value, sizeof(T));

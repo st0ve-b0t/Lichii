@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -186,10 +187,27 @@ Function::Function(ObjectPool<Block>& block_pool, Location start_address)
     label.block->branch_false = nullptr;
 }
 
+// The instructions in this many bytes of code: every fourth 8-byte word is a scheduling word.
+static constexpr u32 NumInstructions(u32 bytes) {
+    return bytes / 32 * 3;
+}
+
+// The instructions the searches for a program's indirect branch tables may read. Each walks back
+// from its branch to the table's load, usually a few instructions, but many branches can share one
+// far above them: that takes more reads than the program has instructions.
+static constexpr u32 MaxTableReads(u32 program_size_limit) {
+    constexpr u64 factor = 4;
+    return static_cast<u32>((std::min)(NumInstructions(program_size_limit) * factor,
+                                       u64{(std::numeric_limits<u32>::max)()}));
+}
+
 CFG::CFG(Environment& env_, ObjectPool<Block>& block_pool_, Location start_address,
          bool exits_to_dispatcher_)
-    : env{env_}, block_pool{block_pool_}, program_start{start_address}, exits_to_dispatcher{
-                                                                            exits_to_dispatcher_} {
+    : env{env_}, block_pool{block_pool_}, program_start{start_address},
+      program_size_limit{env_.ProgramSizeLimit()},
+      instructions_left{NumInstructions(program_size_limit)},
+      table_reads_left{MaxTableReads(program_size_limit)},
+      exits_to_dispatcher{exits_to_dispatcher_} {
     if (exits_to_dispatcher) {
         dispatch_block = block_pool.Create(Block{});
         dispatch_block->begin = {};
@@ -273,6 +291,17 @@ bool CFG::InspectVisitedBlocks(FunctionId function_id, const Label& label) {
 }
 
 CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
+    // A program with no reachable exit would otherwise be analyzed on through memory without
+    // bound. The bound is on the instructions read in all functions, not on the distance: Mesa's
+    // nouveau compiler calls its division library with JCAL, up to 8 MiB past the program, and a
+    // distance from each function's entry would let garbage calls open one window after another.
+    if (instructions_left == 0) {
+        throw RuntimeError("Program analysis from {:#x} reached {:#x} after reading more than {} "
+                           "instructions",
+                           program_start.Offset(), pc.Offset(),
+                           NumInstructions(program_size_limit));
+    }
+    --instructions_left;
     const Instruction inst{env.ReadInstruction(pc.Offset())};
     const Opcode opcode{Decode(inst.raw)};
     switch (opcode) {
@@ -372,6 +401,8 @@ void CFG::AnalyzeCondInst(Block* block, FunctionId function_id, Location pc,
         block->cond = IR::Condition{true};
         block->branch_true = AddLabel(block, block->stack, pc, function_id);
         block->branch_false = nullptr;
+        // Counted when that label is analyzed
+        ++instructions_left;
         return;
     }
     // Create a virtual block and a conditional block
@@ -435,9 +466,15 @@ void CFG::AnalyzeBRA(Block* block, FunctionId function_id, Location pc, Instruct
 
 CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst, bool is_absolute,
                                    FunctionId function_id) {
-    const std::optional brx_table{TrackIndirectBranchTable(env, pc, program_start)};
+    const std::optional brx_table{
+        TrackIndirectBranchTable(env, pc, program_start, table_reads_left)};
     if (!brx_table) {
-        TrackIndirectBranchTable(env, pc, program_start);
+        if (table_reads_left == 0) {
+            throw RuntimeError("Program analysis from {:#x} read more than {} instructions looking "
+                               "for the tables of indirect branches, the last at {:#x}",
+                               program_start.Offset(), MaxTableReads(program_size_limit),
+                               pc.Offset());
+        }
         throw NotImplementedException("Failed to track indirect branch");
     }
     if (brx_table->cbuf_index >= 18) {

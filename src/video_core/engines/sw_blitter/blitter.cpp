@@ -4,6 +4,7 @@
 #include <set>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "common/alignment.h"
@@ -41,7 +42,7 @@ void NearestNeighbor(std::span<const u8> input, std::span<u8> output, u32 src_wi
         size_t src_x = 0;
         for (u32 x = 0; x < dst_width; x++) {
             const size_t read_from = ((src_y * src_width + src_x) >> 32) * bpp;
-            const size_t write_to = (y * dst_width + x) * bpp;
+            const size_t write_to = (size_t{y} * dst_width + x) * bpp;
 
             std::memcpy(&output[write_to], &input[read_from], bpp);
             src_x += dx_du;
@@ -59,7 +60,7 @@ void NearestNeighborFast(std::span<const f32> input, std::span<f32> output, u32 
         size_t src_x = 0;
         for (u32 x = 0; x < dst_width; x++) {
             const size_t read_from = ((src_y * src_width + src_x) >> 32) * ir_components;
-            const size_t write_to = (y * dst_width + x) * ir_components;
+            const size_t write_to = (size_t{y} * dst_width + x) * ir_components;
 
             std::memcpy(&output[write_to], &input[read_from], sizeof(f32) * ir_components);
             src_x += dx_du;
@@ -108,7 +109,7 @@ void Bilinear(std::span<const f32> input, std::span<f32> output, size_t src_widt
 
             const auto result = bilinear_sample(x0_y0, x1_y0, x0_y1, x1_y1, weight_x, weight_y);
 
-            const size_t write_to = (y * dst_width + x) * ir_components;
+            const size_t write_to = (size_t{y} * dst_width + x) * ir_components;
 
             std::memcpy(&output[write_to], &result, sizeof(f32) * ir_components);
         }
@@ -154,7 +155,7 @@ SubSurface CoveredRows(const Fermi2D::Surface& surface, u32 bytes_per_pixel, s32
         const u32 block_depth = surface.block_depth;
         const u32 lines_shift = GOB_SIZE_Y_SHIFT + block_height;
         const u64 row_size =
-            u64{Common::AlignUpLog2(surface.width * bytes_per_pixel, GOB_SIZE_X_SHIFT)}
+            Common::AlignUpLog2(u64{surface.width} * bytes_per_pixel, GOB_SIZE_X_SHIFT)
             << (lines_shift + block_depth);
         const u64 first_row = first_line >> lines_shift;
         const u64 rows = ((first_line + extent_y - 1) >> lines_shift) - first_row + 1;
@@ -215,14 +216,33 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
             return CalculateSize(true, bytes_per_pixel, surface.width, surface.height,
                                  surface.depth, surface.block_height, surface.block_depth);
         }
-        return static_cast<size_t>(surface.pitch * surface.height);
+        return size_t{surface.pitch} * surface.height;
     };
 
-    const u32 src_extent_x = config.src_x1 - config.src_x0;
-    const u32 src_extent_y = config.src_y1 - config.src_y0;
+    // Unsigned, as a signed difference can overflow.
+    const auto extent = [](s32 begin, s32 end) {
+        return static_cast<u32>(end) - static_cast<u32>(begin);
+    };
+    const u32 src_extent_x = extent(config.src_x0, config.src_x1);
+    const u32 src_extent_y = extent(config.src_y0, config.src_y1);
 
-    const u32 dst_extent_x = config.dst_x1 - config.dst_x0;
-    const u32 dst_extent_y = config.dst_y1 - config.dst_y0;
+    const u32 dst_extent_x = extent(config.dst_x0, config.dst_x1);
+    const u32 dst_extent_y = extent(config.dst_y0, config.dst_y1);
+    if (config.src_x1 < config.src_x0 || config.src_y1 < config.src_y0 ||
+        config.dst_x1 < config.dst_x0 || config.dst_y1 < config.dst_y0) {
+        // A mirrored blit, which only the accelerated path draws: its extents wrap to 4 billion
+        // pixels here. One past the surface's edge is not refused: pitch linear surfaces can have
+        // a width of 0, and the lines a block linear one has are still copied.
+        LOG_ERROR(HW_GPU,
+                  "SoftwareBlit: ({}, {})-({}, {}) to ({}, {})-({}, {}) is mirrored, skipping it",
+                  config.src_x0, config.src_y0, config.src_x1, config.src_y1, config.dst_x0,
+                  config.dst_y0, config.dst_x1, config.dst_y1);
+        return false;
+    }
+    if (src_extent_x == 0 || src_extent_y == 0 || dst_extent_x == 0 || dst_extent_y == 0) {
+        // Nothing to blit; the resamplers below would also divide by a zero extent.
+        return true;
+    }
     // Both sizes below drive the row arithmetic of this software copy, and the destination ones
     // are used for writes. Guessing four bytes per pixel for an undecodable format makes a copy
     // write past the end of the bounded span, so refuse the blit instead of guessing. The
@@ -249,6 +269,16 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     }
     const auto src_bytes_per_pixel = BytesPerBlock(*src_pixel_format);
     const auto dst_bytes_per_pixel = BytesPerBlock(*dst_pixel_format);
+    // A copy of 4 GiB or more never worked: its size used to wrap in 32 bits.
+    const auto fits = [](u32 extent_x, u32 extent_y, u32 bytes_per_pixel) {
+        return u64{extent_x} * extent_y <= std::numeric_limits<u32>::max() / bytes_per_pixel;
+    };
+    if (!fits(src_extent_x, src_extent_y, src_bytes_per_pixel) ||
+        !fits(dst_extent_x, dst_extent_y, dst_bytes_per_pixel)) {
+        LOG_ERROR(HW_GPU, "SoftwareBlit: {}x{} to {}x{} is 4 GiB or more, skipping it",
+                  src_extent_x, src_extent_y, dst_extent_x, dst_extent_y);
+        return false;
+    }
     const size_t src_size = get_surface_size(src, src_bytes_per_pixel);
     const SubSurface src_part = CoveredRows(src, src_bytes_per_pixel, config.src_x0, config.src_y0,
                                             src_extent_x, src_extent_y, src_size);
@@ -256,8 +286,8 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_buffer(
         memory_manager, src.Address() + src_part.offset, src_part.size, &impl->tmp_buffer);
 
-    const size_t src_copy_size = src_extent_x * src_extent_y * src_bytes_per_pixel;
-    const size_t dst_copy_size = dst_extent_x * dst_extent_y * dst_bytes_per_pixel;
+    const size_t src_copy_size = size_t{src_extent_x} * src_extent_y * src_bytes_per_pixel;
+    const size_t dst_copy_size = size_t{dst_extent_x} * dst_extent_y * dst_bytes_per_pixel;
 
     impl->src_buffer.resize_destructive(src_copy_size);
 

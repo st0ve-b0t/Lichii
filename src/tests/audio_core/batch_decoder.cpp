@@ -409,3 +409,68 @@ TEST_CASE("Shared libopus result mapping preserves the legacy error codes",
     CHECK(ResultCodeFromLibOpusErrorCode(OPUS_BUFFER_TOO_SMALL) == ResultBufferTooSmall);
     CHECK(ResultCodeFromLibOpusErrorCode(OPUS_BAD_ARG) == ResultLibOpusBadArg);
 }
+
+TEST_CASE("Hardware Opus decode capacity counts samples per channel, not bytes",
+          "[audio_core][hwacod][opus]") {
+    using namespace AudioCore::ADSP::OpusDecoder;
+    CHECK(OutputFrameCapacity(3840, 2) == 960);
+    CHECK(OutputFrameCapacity(1920, 1) == 960);
+    CHECK(OutputFrameCapacity(3840, 0) == 0);
+
+    constexpr u32 rate = 48000;
+    constexpr u32 channels = 2;
+    constexpr size_t region_size = 3840; // buffer_size of a 48 kHz stereo decoder
+    constexpr size_t guard_size = 64;
+    int error{};
+    std::unique_ptr<::OpusEncoder, decltype(&opus_encoder_destroy)> encoder{
+        opus_encoder_create(rate, channels, OPUS_APPLICATION_AUDIO, &error), opus_encoder_destroy};
+    REQUIRE(error == OPUS_OK);
+
+    std::vector<u8> work(OpusDecodeObject::GetWorkBufferSize(channels));
+    auto& object = OpusDecodeObject::Initialize(reinterpret_cast<u64>(work.data()),
+                                                reinterpret_cast<u64>(work.data()));
+    REQUIRE(object.InitializeDecoder(rate, channels) == OPUS_OK);
+
+    const auto encode = [&](int milliseconds) {
+        const int frame = static_cast<int>(rate) * milliseconds / 1000;
+        std::vector<opus_int16> pcm(static_cast<size_t>(frame) * channels);
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            pcm[i] = static_cast<opus_int16>((i % 97) * 300);
+        }
+        std::vector<u8> packet(4000);
+        const int size = opus_encode(encoder.get(), pcm.data(), frame, packet.data(),
+                                     static_cast<opus_int32>(packet.size()));
+        REQUIRE(size > 0);
+        packet.resize(static_cast<size_t>(size));
+        return packet;
+    };
+
+    // The region sits at the end of the guest-sized buffer, so anything written beyond it is lost
+    // memory. The guard bytes stand in for it.
+    std::vector<u8> memory(region_size + guard_size, 0xA5);
+    const auto guard_intact = [&] {
+        return std::all_of(memory.begin() + region_size, memory.end(),
+                           [](u8 byte) { return byte == 0xA5; });
+    };
+
+    SECTION("a packet that fits the region decodes") {
+        auto packet = encode(20);
+        u32 samples{};
+        REQUIRE(object.Decode(samples, reinterpret_cast<u64>(memory.data()),
+                              OutputFrameCapacity(region_size, channels),
+                              reinterpret_cast<u64>(packet.data()), packet.size()) == OPUS_OK);
+        CHECK(samples == 960);
+        CHECK(guard_intact());
+    }
+
+    SECTION("a longer packet is refused instead of overrunning the region") {
+        auto packet = encode(60);
+        u32 samples{};
+        CHECK(object.Decode(samples, reinterpret_cast<u64>(memory.data()),
+                            OutputFrameCapacity(region_size, channels),
+                            reinterpret_cast<u64>(packet.data()),
+                            packet.size()) == OPUS_BUFFER_TOO_SMALL);
+        CHECK(samples == 0);
+        CHECK(guard_intact());
+    }
+}

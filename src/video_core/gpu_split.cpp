@@ -22,6 +22,7 @@
 #endif
 #include <cstring>
 #include <string>
+#include <string_view>
 
 #include "common/assert.h"
 #include "common/dkb_cpu_trace.h"
@@ -188,11 +189,12 @@ void GpuSplit::MaybeStart(Core::System& system_) {
         return;
     }
     // Accurate GPU and safe DMA run on the split too: the back writes out what the caches hold
-    // of a command list before the front reads it (DmaPusher::FlushCachedCommands), and acquires
-    // drain while releases wait for fences (ReleasesLandAtOnce). The settings can change mid-game:
-    // the work sent under the old ones runs before the front decides anything under the new.
-    const u8 accuracy = static_cast<u8>(Settings::values.current_gpu_accuracy) |
-                        static_cast<u8>(static_cast<u8>(Settings::values.dma_accuracy.GetValue()) << 4);
+    // of a command list before the front reads it (DmaPusher::FlushCachedCommands), and the front
+    // tracks which releases wait for fences (Landing). The settings can change mid-game: the work
+    // sent under the old ones runs before the front decides anything under the new.
+    const u32 accuracy = static_cast<u32>(Settings::values.current_gpu_accuracy) |
+                         static_cast<u32>(Settings::values.dma_accuracy.GetValue()) << 8 |
+                         static_cast<u32>(Settings::values.gpu_fence_behavior.GetValue()) << 16;
     if (active) {
         if (accuracy != started_accuracy) {
             Drain();
@@ -242,6 +244,8 @@ void GpuSplit::MaybeStart(Core::System& system_) {
                                      : std::string{"setting"});
     if (render_requested && !render_follower_supported) {
         LOG_INFO(HW_GPU, "GPU render follower: unsupported on this renderer or driver");
+        ResetLendStats();
+        Nx2LendStats::SetEnabled(false);
     } else if (render_requested) {
         // EDEN_NX2_RENDER_SPIN_US: how long each side polls before it parks (0 parks at once).
         const char* const spin = std::getenv("EDEN_NX2_RENDER_SPIN_US");
@@ -456,6 +460,16 @@ void GpuSplit::MaybeStart(Core::System& system_) {
         last_stamp_page = ~u64{0};
         render_follower.emplace(spin_time, ahead, Nx2RenderFollower::DefaultBytes, render_spin);
         render_follower->BindRenderWake(&render_wake, &render_sleeping);
+        // EDEN_NX2_LEND_STATS=1: time the back's waits for GPURender. Off unless set. Reset
+        // every stats field first so a previous session cannot carry a report over.
+        ResetLendStats();
+        const char* const lend_stats_env = std::getenv("EDEN_NX2_LEND_STATS");
+        const bool lend_stats_on =
+            lend_stats_env != nullptr && lend_stats_env[0] != '\0' && lend_stats_env[0] != '0';
+        if (lend_stats_on) {
+            lend_stats_session_on = true;
+        }
+        Nx2LendStats::SetEnabled(lend_stats_on);
         render_thread = std::jthread([this] { RenderLoop(); });
         LOG_INFO(HW_GPU,
                  "GPU render follower: enabled, polls {} us (render {} us) before parking, "
@@ -467,6 +481,9 @@ void GpuSplit::MaybeStart(Core::System& system_) {
                  render_unlend ? ", owns the renderer state (warm direct draws unlent)"
                  : render_owns ? ", owns the renderer state (the back lends every call)"
                                : "");
+    } else {
+        ResetLendStats();
+        Nx2LendStats::SetEnabled(false);
     }
     back_thread = std::jthread([this](std::stop_token stop_token) { BackLoop(stop_token); });
     active = true;
@@ -487,6 +504,16 @@ void GpuSplit::Stop() {
     if (render_follower) {
         render_follower->Stop();
         render_thread.join();
+        Nx2LendStats::SetEnabled(false);
+        if (lend_stats_session_on) {
+            // Drain a published report first, then snapshot any overdue window.
+            ReportLendStats();
+            if (lend_stats_frames >= 600) {
+                PublishLendStatsSnapshot();
+                ReportLendStats();
+            }
+        }
+        ResetLendStats();
         render_follower.reset();
         late_reads.reset();
         hot_stream_written_pages.reset();
@@ -522,6 +549,9 @@ void GpuSplit::Stop() {
         soft_release_e = false;
         payload_e = false;
         query_sync_e = false;
+    } else {
+        ResetLendStats();
+        Nx2LendStats::SetEnabled(false);
     }
     active = false;
     // The split is static and outlives the emulation session. The next session's back thread
@@ -575,6 +605,8 @@ void GpuSplit::Stop() {
     coarse_sets.fill({});
     semaphore_sets.fill({});
     unnoted_releases_landed = 0;
+    acquired_release.store(0, std::memory_order_relaxed);
+    report_without_fence = false;
     published_local = 0;
     consumed_cache = 0;
     publish_every = PublishEvery;
@@ -778,7 +810,7 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedSemaphoreWriteAt(
         return std::nullopt;
     }
     return QueuedSemaphoreWrite{it->second.payload, it->second.known, it->second.at_least,
-                                it->second.fenced, it->second.position};
+                                it->second.fenced, it->second.position, it->second.entry};
 }
 
 std::optional<GpuSplit::StreamWord> GpuSplit::StreamWordAt(const Tegra::MemoryManager& memory,
@@ -1456,6 +1488,52 @@ bool GpuSplit::WaitForWrites(const Tegra::MemoryManager& memory, GPUVAddr addres
                    DrainSite::MacroDmaWrites);
 }
 
+void GpuSplit::NoteFencedWrite(DAddr device_address, u64 size) {
+    if (!on_back_thread || size == 0) {
+        return;
+    }
+    const u64 tag = EntryTag(back_entry_start) + 1;
+    const auto note = [&](FencedSlots& slots, u64 bits) {
+        for (u64 i = device_address >> bits; i <= (device_address + size - 1) >> bits; ++i) {
+            slots[i % slots.size()].store(tag, std::memory_order_relaxed);
+        }
+    };
+    note(fenced_granules, FencedGranuleBits);
+    note(fenced_pages, FencedPageBits);
+}
+
+bool GpuSplit::AcquiredReleaseMayLandOn(const Tegra::MemoryManager& memory, GPUVAddr address,
+                                        u64 size) const {
+    if (size == 0) {
+        return false;
+    }
+    const u64 landed = fenced_landed.load(std::memory_order_acquire);
+    const u64 acquired = acquired_release.load(std::memory_order_relaxed);
+    const auto pending = [&](const FencedSlots& slots, u64 i) {
+        // A later write in the slot hides one the acquires passed on: count it too.
+        return slots[i % slots.size()].load(std::memory_order_relaxed) > landed;
+    };
+    if (landed >= acquired) {
+        return false;
+    }
+    bool found = false;
+    ForEachDeviceRange(memory, address, size, [&](DAddr device, u64 bytes) {
+        const DAddr last = device + bytes - 1;
+        for (u64 page = device >> FencedPageBits; !found && page <= last >> FencedPageBits;
+             ++page) {
+            if (!pending(fenced_pages, page)) {
+                continue;
+            }
+            const DAddr begin = std::max<DAddr>(device, page << FencedPageBits);
+            const DAddr end = std::min<DAddr>(last, ((page + 1) << FencedPageBits) - 1);
+            for (u64 i = begin >> FencedGranuleBits; !found && i <= end >> FencedGranuleBits; ++i) {
+                found = pending(fenced_granules, i);
+            }
+        }
+    });
+    return found;
+}
+
 void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size, ListWriter why, u64 code) {
     if (size == 0) {
         return;
@@ -2068,7 +2146,19 @@ void GpuSplit::LendRenderCall(const std::source_location& site, void (*call)(voi
     CriticalPath::WaitScope waiting{CriticalPath::Site::BackLend, 0,
                                     CriticalPath::Recording() ? CriticalPath::CodeSite(site)
                                                               : u16{}};
-    const bool parked = render_follower->Lend(back_entry_start, call, argument);
+    bool parked;
+    if (Nx2LendStats::Enabled()) [[unlikely]] {
+        Nx2RenderFollower::WaitSample sample;
+        SCOPE_EXIT {
+            if (sample.waited) {
+                NoteLendWait(site, Nx2LendStats::WaitKind::Lend, sample.ns,
+                             sample.called_atomic_wait);
+            }
+        };
+        parked = render_follower->Lend(back_entry_start, call, argument, sample);
+    } else {
+        parked = render_follower->Lend(back_entry_start, call, argument);
+    }
     waiting.Pause();
     render_parks += parked ? 1 : 0;
     lend_sites.Note(site, parked);
@@ -2160,7 +2250,7 @@ void GpuSplit::CheckRenderLocks() {
     }
 }
 
-void GpuSplit::WaitRender(std::source_location site) {
+void GpuSplit::WaitRender(std::source_location site, Nx2LendStats::WaitKind kind) {
     if (on_back_thread && RenderPending()) {
         CheckRenderLocks();
         ++render_joins;
@@ -2169,11 +2259,118 @@ void GpuSplit::WaitRender(std::source_location site) {
         CriticalPath::WaitScope waiting{CriticalPath::Site::BackJoin, 0,
                                         CriticalPath::Recording() ? CriticalPath::CodeSite(site)
                                                                   : u16{}};
-        const bool parked = render_follower->Wait();
+        bool parked;
+        if (Nx2LendStats::Enabled()) [[unlikely]] {
+            Nx2RenderFollower::WaitSample sample;
+            parked = render_follower->Wait(sample);
+            if (sample.waited) {
+                NoteLendWait(site, kind, sample.ns, sample.called_atomic_wait);
+            }
+        } else {
+            parked = render_follower->Wait();
+        }
         waiting.Pause();
         render_parks += parked ? 1 : 0;
         join_sites.Note(site, parked);
     }
+}
+
+void GpuSplit::NoteLendWait(const std::source_location& site, Nx2LendStats::WaitKind kind, u64 ns,
+                            bool called_atomic_wait) {
+    lend_stats.Note(site.file_name(), site.function_name(), site.line(), kind, ns,
+                    called_atomic_wait);
+}
+
+void GpuSplit::ResetLendStats() noexcept {
+    lend_stats.Reset();
+    lend_stats_frames = 0;
+    lend_stats_session_on = false;
+    lend_stats_report = {};
+    lend_stats_report_ready.store(false, std::memory_order_relaxed);
+}
+
+void GpuSplit::PublishLendStatsSnapshot() noexcept {
+    lend_stats_report.rows = lend_stats.Take(lend_stats_report.deltas);
+    lend_stats_report.frames = lend_stats_frames;
+    lend_stats_report.delayed = lend_stats_frames > 600;
+    lend_stats_frames = 0;
+    lend_stats_report_ready.store(true, std::memory_order_release);
+}
+
+void GpuSplit::LogLendStats(const LendStatsReport& report) {
+    u64 count = 0;
+    u64 called_atomic_wait = 0;
+    u64 ns = 0;
+    u64 longest_ns = 0;
+    std::string text;
+    const double frames_d = report.frames != 0 ? static_cast<double>(report.frames) : 1.0;
+    for (std::size_t i = 0; i < report.rows; ++i) {
+        const Nx2LendStats::WaitDelta& delta = report.deltas[i];
+        const Nx2LendStats::WaitRow& row = *delta.row;
+        count += delta.count;
+        called_atomic_wait += delta.called_atomic_wait;
+        ns += delta.ns;
+        longest_ns = (std::max)(longest_ns, delta.longest_ns);
+        if (lend_stats.IsRest(&row)) {
+            text += fmt::format("{}other sites {}, {}, {:.2f}, {:.4f}, {:.0f}",
+                                text.empty() ? "" : "; ", delta.count, delta.called_atomic_wait,
+                                static_cast<double>(delta.ns) / 1e6,
+                                static_cast<double>(delta.ns) / 1e6 / frames_d,
+                                static_cast<double>(delta.longest_ns) / 1e3);
+            continue;
+        }
+        const char* const function_name = row.function.load(std::memory_order_relaxed);
+        const char* const file_name = row.file.load(std::memory_order_relaxed);
+        const std::string_view function{function_name == nullptr ? "?" : function_name};
+        std::string_view file{file_name == nullptr ? "?" : file_name};
+        file = file.substr(file.find_last_of("/\\") + 1);
+        const auto kind =
+            static_cast<Nx2LendStats::WaitKind>(row.kind.load(std::memory_order_relaxed));
+        text += fmt::format("{}{} ({}:{}) {} {}, {}, {:.2f}, {:.4f}, {:.0f}",
+                            text.empty() ? "" : "; ", function, file, row.line.load(),
+                            Nx2LendStats::KindName(kind), delta.count, delta.called_atomic_wait,
+                            static_cast<double>(delta.ns) / 1e6,
+                            static_cast<double>(delta.ns) / 1e6 / frames_d,
+                            static_cast<double>(delta.longest_ns) / 1e3);
+    }
+    LOG_INFO(HW_GPU,
+             "GPU render lend stats (EDEN_NX2_LEND_STATS=1) last {} guest composite ticks: "
+             "{} waits, {} reached atomic wait, {:.1f} ms total, "
+             "{:.3f} ms per tick, longest {:.0f} us; "
+             "by site (waits, reached atomic wait, ms, ms per tick, longest us): {}{}",
+             report.frames, count, called_atomic_wait,
+             static_cast<double>(ns) / 1e6, static_cast<double>(ns) / 1e6 / frames_d,
+             static_cast<double>(longest_ns) / 1e3, text.empty() ? "none" : text,
+             report.delayed ? "; a 600-tick report was delayed" : "");
+}
+
+void GpuSplit::NoteLendStatsFrameEnabled() {
+    constexpr u64 FramesPerLine = 600;
+    if (++lend_stats_frames < FramesPerLine) {
+        return;
+    }
+    // Copy raw counters only. No clock, no conversion, no sort, no format.
+    if (lend_stats_report_ready.load(std::memory_order_acquire)) {
+        // Slot still holds the previous report: keep counting; do not drop or merge.
+        return;
+    }
+    PublishLendStatsSnapshot();
+}
+
+void GpuSplit::ReportLendStats() {
+    if (!lend_stats_session_on) {
+        return;
+    }
+    if (!lend_stats_report_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    try {
+        Nx2LendStats::WaitTable::SortByTime(lend_stats_report.deltas, lend_stats_report.rows);
+        LogLendStats(lend_stats_report);
+    } catch (...) {
+        // Drop a line if formatting failed.
+    }
+    lend_stats_report_ready.store(false, std::memory_order_release);
 }
 
 void GpuSplit::SiteCounts::Note(const std::source_location& site, bool parked) {
@@ -2493,9 +2690,20 @@ void GpuSplit::GuardPools(GPUVAddr gpu_addr, u64 size) {
         if (range.packet > done && gpu_addr < range.end && range.begin < end) {
             ++unlend.stream_drains;
             CheckRenderLocks();
-            const bool parked = render_follower->Wait();
+            const auto site = std::source_location::current();
+            bool parked;
+            if (Nx2LendStats::Enabled()) [[unlikely]] {
+                Nx2RenderFollower::WaitSample sample;
+                parked = render_follower->Wait(sample);
+                if (sample.waited) {
+                    NoteLendWait(site, Nx2LendStats::WaitKind::Guard, sample.ns,
+                                 sample.called_atomic_wait);
+                }
+            } else {
+                parked = render_follower->Wait();
+            }
             render_parks += parked ? 1 : 0;
-            join_sites.Note(std::source_location::current(), parked);
+            join_sites.Note(site, parked);
             return;
         }
     }
@@ -2605,7 +2813,7 @@ void GpuSplit::GuardPendingPayloadSlow(DAddr device_addr, u64 size) {
     const u64 first = device_addr >> 12;
     const u64 last = (device_addr + size - 1) >> 12;
     if (last - first >= DeferredReadSlots) {
-        WaitRender();
+        WaitRender(std::source_location::current(), Nx2LendStats::WaitKind::Guard);
         cached_played_pkt = render_follower->Played();
         return;
     }
@@ -2620,7 +2828,7 @@ void GpuSplit::GuardPendingPayloadSlow(DAddr device_addr, u64 size) {
     if (max_req <= cached_played_pkt) [[likely]] {
         return;
     }
-    WaitRender();
+    WaitRender(std::source_location::current(), Nx2LendStats::WaitKind::Guard);
     cached_played_pkt = render_follower->Played();
 }
 
@@ -2633,7 +2841,7 @@ void GpuSplit::GuardLargeDeferredSlow(DAddr device_addr, u64 size) {
     for (const auto& r : large_deferred_ranges) {
         if (r.packet > cached_played_pkt && device_addr < r.end && end > r.begin) {
             if (Guarding()) {
-                WaitRender();
+                WaitRender(std::source_location::current(), Nx2LendStats::WaitKind::Guard);
             }
             cached_played_pkt = render_follower->Played();
             if (hot_stream_written_pages) {

@@ -428,7 +428,7 @@ TEST_CASE("Query resolve packs only the reported prefixes and the post-reset tai
             bool scan) {
             CHECK(start == results.size());
             CHECK(scan);
-            CHECK(range.size() == (start == 0 ? 1 : 0));
+            CHECK(range.size() == (start == 0 ? 1U : 0U));
             carry = read_carry ? carry : 0;
             for (const auto value : coverage.samples.first(coverage.size_slots)) {
                 carry += value;

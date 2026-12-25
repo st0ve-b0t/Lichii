@@ -252,3 +252,18 @@ TEST_CASE("Games can draw every language with the shared fonts when there is no 
     // console's own (0x10ac658 bytes on firmware 2.2).
     CHECK(request(2000, SharedFontType::JapanUSEuropeStandard) <= 0x10ac658);
 }
+
+TEST_CASE("DecryptSharedFontToTTF rejects undersized inputs without reading them", "[font]") {
+    // A font file shorter than the two-word header must not be read past its
+    // end. The magic assert used to run before the size check and read
+    // input[0] of an empty vector.
+    std::vector<u8> out;
+
+    std::vector<u32> empty;
+    Service::NS::DecryptSharedFontToTTF(empty, out);
+    CHECK(out.empty());
+
+    std::vector<u32> one{0x12345678u};
+    Service::NS::DecryptSharedFontToTTF(one, out);
+    CHECK(out.empty());
+}

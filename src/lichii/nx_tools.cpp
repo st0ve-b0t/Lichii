@@ -283,6 +283,9 @@ struct NxTools::Job {
     QString display_title;
     QPixmap display_icon;
     QString done_message;
+    // The job rewrites its archive in place: the frontend released the game list's scan
+    // readers for it and takes them back when it emits InPlaceWriteFinished.
+    bool in_place_write = false;
     // Converted games or dumps the user may send to the Recycle Bin at the end.
     std::vector<std::filesystem::path> originals;
     std::vector<std::string> args;
@@ -542,15 +545,18 @@ void NxTools::ConvertToNx(const std::string& game_path) {
     Start(std::move(job));
 }
 
-void NxTools::AddToNx(const std::string& archive_path) {
-    ManageNx(archive_path);
+void NxTools::AddToNx(const std::string& archive_path,
+                      const std::function<bool()>& prepare_write) {
+    ManageNx(archive_path, prepare_write);
 }
 
-void NxTools::RemoveFromNx(const std::string& archive_path) {
-    ManageNx(archive_path);
+void NxTools::RemoveFromNx(const std::string& archive_path,
+                           const std::function<bool()>& prepare_write) {
+    ManageNx(archive_path, prepare_write);
 }
 
-void NxTools::ManageNx(const std::string& archive_path) {
+void NxTools::ManageNx(const std::string& archive_path,
+                       const std::function<bool()>& prepare_write) {
     if (running || !Loaded()) {
         return;
     }
@@ -693,9 +699,11 @@ void NxTools::ManageNx(const std::string& archive_path) {
     }
     }
     // The game list's content provider keeps the archive open with a shared lock, which the
-    // job's edit lock waits on. Drop it (the refresh after the job fills it again).
-    if (QtCommon::provider != nullptr && !QtCommon::system->IsPoweredOn()) {
-        QtCommon::provider->ClearAllEntries();
+    // job's edit lock waits on. The frontend drops it and holds off new scans until the job
+    // ends (the refresh after the job fills it again).
+    job->in_place_write = true;
+    if (!prepare_write()) {
+        return;
     }
     Start(std::move(job));
 }
@@ -983,6 +991,8 @@ void NxTools::Finished(std::shared_ptr<Job> job, int code, QString error) {
     if (metadata_write) {
         emit MetadataWriteFinished(code == NXFORMAT_OK);
     }
+    const bool in_place_write = job->in_place_write;
+    bool retried = false;
 
     // add keeps the content it committed before a failure or a cancel, also across a retry:
     // report it and refresh.
@@ -1036,6 +1046,7 @@ void NxTools::Finished(std::shared_ptr<Job> job, int code, QString error) {
             retry.AddButton(tr("Try again"), QStringLiteral("arrow-counter-clockwise"), true);
             if (retry.exec() == QDialog::Accepted) {
                 // The retry refreshes the archives when it ends.
+                retried = true;
                 job->PrepareRetryWithoutRecipe();
                 Start(std::move(job));
                 break;
@@ -1049,5 +1060,11 @@ void NxTools::Finished(std::shared_ptr<Job> job, int code, QString error) {
         }
         break;
     }
+    }
+
+    if (in_place_write && !retried) {
+        // The reader release holds until the archive is settled: an accepted retry keeps it
+        // and emits this when the retried job ends.
+        emit InPlaceWriteFinished();
     }
 }

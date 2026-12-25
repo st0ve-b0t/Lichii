@@ -285,6 +285,11 @@ public:
         }
         return code.at((address - low) / 8);
     }
+    u32 ProgramSizeLimit() const override {
+        // Only the capture is read (ReadInstruction throws outside it), and a lowered native
+        // program may be longer than a Maxwell program's limit, as in the emulator.
+        return std::numeric_limits<u32>::max();
+    }
     u32 TranslateProgramAddress(u32 address) const override {
         if (!IsNativeProgram())
             return address;

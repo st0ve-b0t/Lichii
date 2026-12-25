@@ -16,6 +16,7 @@ import base64
 import json
 import math
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -26,6 +27,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 BUTTONS = ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Plus", "Minus", "Up", "Down", "Left", "Right",
            "StickL", "StickR"]
+BUTTON_LIST = {"type": ["array", "null"], "items": {"type": "string", "enum": BUTTONS}}
+# Never sent twice: the game may have had the input although the answer got lost.
+INPUT_METHODS = ("input", "input_sequence", "input_replay")
 STICK = {"type": "array", "items": {"type": "number", "minimum": -1, "maximum": 1},
          "minItems": 2, "maxItems": 2, "description": "[x, y], up is +y"}
 
@@ -33,8 +37,8 @@ TOOLS = [
     {
         "name": "status",
         "description": "Game title, program id, build, renderer, paused state, presented frame "
-                       "count and fps (measured over fps_window_ms), dump directory, live log "
-                       "filter and the shader hashes rejected at runtime.",
+                       "count with its game session, fps (measured over fps_window_ms), dump "
+                       "directory, live log filter and the shader hashes rejected at runtime.",
         "inputSchema": {
             "type": "object",
             "properties": {"fps_window_ms": {"type": "integer", "minimum": 0, "maximum": 5000}},
@@ -50,6 +54,22 @@ TOOLS = [
             "properties": {
                 "seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 60, "default": 5},
                 "refresh_hz": {"type": "number", "exclusiveMinimum": 0, "default": 60},
+            },
+        },
+    },
+    {
+        "name": "frame_history",
+        "description": "The exact time of each guest present, in steady-clock nanoseconds, from "
+                       "first_present to last_present (default: all that are kept, about the last "
+                       "4000). Answers at once, so it can time a stretch that already ran, such as "
+                       "an input_replay. Reports missing presents as truncated. With the "
+                       "session of an earlier answer it fails if another game started since.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "first_present": {"type": "integer", "minimum": 1},
+                "last_present": {"type": "integer", "minimum": 1},
+                "session": {"type": "integer", "minimum": 1},
             },
         },
     },
@@ -232,7 +252,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {**{
-                "buttons": {"type": "array", "items": {"type": "string", "enum": BUTTONS}},
+                "buttons": BUTTON_LIST,
                 "left_stick": STICK,
                 "right_stick": STICK,
                 "frames": {"type": "integer", "minimum": 1, "maximum": 36000},
@@ -252,13 +272,36 @@ TOOLS = [
             "properties": {
                 "steps": {"type": "array", "minItems": 1, "maxItems": 1000,
                           "items": {"type": "object", "properties": {
-                "buttons": {"type": "array", "items": {"type": "string", "enum": BUTTONS}},
+                "buttons": BUTTON_LIST,
                 "left_stick": STICK,
                 "right_stick": STICK,
                 "frames": {"type": "integer", "minimum": 1, "maximum": 36000},
             },
                                     "required": ["frames"]}},
                 "timeout_s": {"type": "integer", "minimum": 1, "maximum": 900},
+            },
+            "required": ["steps"],
+        },
+    },
+    {
+        "name": "input_replay",
+        "description": "Runs input steps back to back like input_sequence, but each for its "
+                       "'seconds' by the clock instead of a number of frames, so a route takes the "
+                       "same time at any frame rate. Returns the presents, session and clock times "
+                       "it covered, for frame_history. The clock does not stop while the game is "
+                       "paused or loading. Fails when no frame comes within 10 s after the end. "
+                       "At most 1000 steps and 600 seconds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {"type": "array", "minItems": 1, "maxItems": 1000,
+                          "items": {"type": "object", "properties": {
+                "buttons": BUTTON_LIST,
+                "left_stick": STICK,
+                "right_stick": STICK,
+                "seconds": {"type": "number", "minimum": 0.001, "maximum": 600},
+            },
+                                    "required": ["seconds"]}},
             },
             "required": ["steps"],
         },
@@ -330,13 +373,19 @@ class Emulator:
 
     def call(self, method, params, timeout):
         for attempt in (0, 1):
+            sent = False
             try:
+                # Nothing is due between two requests, so a readable socket is one that the
+                # emulator closed.
+                if self.sock is not None and select.select([self.sock], [], [], 0)[0]:
+                    self.close()
                 if self.sock is None:
                     self.sock = socket.create_connection((self.host, self.port), timeout=5)
                 self.sock.settimeout(timeout)
                 request_id = self.next_id
                 self.next_id += 1
                 line = json.dumps({"id": request_id, "method": method, "params": params})
+                sent = True
                 self.sock.sendall(line.encode() + b"\n")
                 while b"\n" not in self.buffer:
                     chunk = self.sock.recv(1 << 20)
@@ -356,6 +405,10 @@ class Emulator:
             except OSError as error:
                 # A stale connection from an earlier boot: reconnect once.
                 self.close()
+                if sent and method in INPUT_METHODS:
+                    raise EmulatorError(
+                        f"the connection broke after {method} was sent, so it is unknown whether "
+                        f"the input was played; it was not sent again ({error})") from error
                 if attempt == 1:
                     raise EmulatorError(str(error)) from error
         if "error" in response:
@@ -376,6 +429,8 @@ def default_timeout(name, params):
     if name in ("input", "input_sequence"):
         steps = params.get("steps", []) if name == "input_sequence" else [params]
         return sum(int(step.get("frames", 0)) for step in steps) // 20 + 10
+    if name == "input_replay":
+        return math.ceil(sum(step.get("seconds", 0) for step in params.get("steps", []))) + 10
     return 5
 
 
@@ -465,7 +520,8 @@ class Adapter:
             try:
                 content = self.call_tool(params.get("name"), params.get("arguments") or {})
                 reply["result"] = {"content": content, "isError": False}
-            except (EmulatorError, KeyError, ValueError, TypeError) as error:
+            except (EmulatorError, KeyError, ValueError, TypeError, AttributeError,
+                    OverflowError) as error:
                 message_text = f"missing argument {error}" if isinstance(error, KeyError) else str(error)
                 reply["result"] = {"content": [text(message_text)], "isError": True}
         else:
@@ -494,7 +550,8 @@ def call_once(adapter, request_text, out, stdout):
     try:
         request = json.loads(request_text)
         result, png = adapter.run(request["method"], request.get("params") or {})
-    except (EmulatorError, KeyError, ValueError, TypeError, AttributeError) as error:
+    except (EmulatorError, KeyError, ValueError, TypeError, AttributeError,
+            OverflowError) as error:
         message = f"missing {error} in the request" if isinstance(error, KeyError) else str(error)
         stdout.write(json.dumps({"error": message}) + "\n")
         return 1

@@ -12,6 +12,7 @@
 #include "core/core.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/lm/lm.h"
+#include "core/hle/service/lm/lm_log_reader.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
 
@@ -123,6 +124,17 @@ private:
         };
 
         if (True(header.flags & LogPacketFlags::Head)) {
+            if (data.size() - sizeof(LogPacketHeader) > MaxEntrySize) {
+                LOG_ERROR(Service_LM, "Log entry is too large, dropping it");
+                entries.erase(entry);
+                return;
+            }
+            // A complete message is parsed and removed below, so only others count.
+            if (False(header.flags & LogPacketFlags::Tail) &&
+                entries.size() >= MaxPendingEntries && !entries.contains(entry)) {
+                LOG_ERROR(Service_LM, "Too many unfinished log entries, dropping this one");
+                return;
+            }
             std::vector<u8> tmp(data.size() - sizeof(LogPacketHeader));
             std::memcpy(tmp.data(), data.data() + offset, tmp.size());
             entries.insert_or_assign(entry, std::move(tmp));
@@ -137,6 +149,11 @@ private:
 
             auto& existing_entry = entry_iter->second;
             const auto base = existing_entry.size();
+            if (data.size() - sizeof(LogPacketHeader) > MaxEntrySize - (std::min)(base, MaxEntrySize)) {
+                LOG_ERROR(Service_LM, "Log entry is too large, dropping it");
+                entries.erase(entry_iter);
+                return;
+            }
             existing_entry.resize(base + (data.size() - sizeof(LogPacketHeader)));
             std::memcpy(existing_entry.data() + base, data.data() + offset,
                         (data.size() - sizeof(LogPacketHeader)));
@@ -164,51 +181,6 @@ private:
         rb.Push(ResultSuccess);
     }
 
-    u64 ReadLeb128(std::span<const u8> data, std::size_t& offset) {
-        u64 result{};
-        u32 shift{};
-
-        for (std::size_t i = 0; i < sizeof(u64); i++) {
-            const auto v = data[offset];
-            result |= (static_cast<u64>(v & 0x7f) << shift);
-            shift += 7;
-            offset++;
-            if (offset >= data.size() || ((v & 0x80) == 0)) {
-                break;
-            }
-        }
-        return result;
-    }
-
-    std::optional<std::string> ReadString(std::span<const u8> data, std::size_t& offset,
-                                          std::size_t length) {
-        if (length == 0) {
-            return std::nullopt;
-        }
-        const auto length_to_read = (std::min)(length, data.size() - offset);
-
-        std::string output(length_to_read, '\0');
-        std::memcpy(output.data(), data.data() + offset, length_to_read);
-        offset += length_to_read;
-        return output;
-    }
-
-    u32_le ReadAsU32(std::span<const u8> data, std::size_t& offset, std::size_t length) {
-        ASSERT(length == sizeof(u32));
-        u32_le output{};
-        std::memcpy(&output, data.data() + offset, sizeof(u32));
-        offset += length;
-        return output;
-    }
-
-    u64_le ReadAsU64(std::span<const u8> data, std::size_t& offset, std::size_t length) {
-        ASSERT(length == sizeof(u64));
-        u64_le output{};
-        std::memcpy(&output, data.data() + offset, sizeof(u64));
-        offset += length;
-        return output;
-    }
-
     void ParseLog(const LogPacketHeaderEntry entry, std::span<const u8> log_data) {
         // Possible entries
         std::optional<std::string> text_log;
@@ -222,40 +194,65 @@ private:
         std::optional<std::string> process_name;
 
         std::size_t offset{};
+        // Stop at the first chunk that does not fit in the data; keep what was read before it.
         while (offset < log_data.size()) {
-            const auto key = static_cast<LogDataChunkKey>(ReadLeb128(log_data, offset));
-            const auto chunk_size = ReadLeb128(log_data, offset);
+            const auto key_value = LogReader::ReadLeb128(log_data, offset);
+            if (!key_value) {
+                break;
+            }
+            const auto chunk_size_value = LogReader::ReadLeb128(log_data, offset);
+            if (!chunk_size_value) {
+                break;
+            }
+            const auto key = static_cast<LogDataChunkKey>(*key_value);
+            const u64 chunk_size = *chunk_size_value;
 
+            bool fits = true;
             switch (key) {
             case LogDataChunkKey::LogSessionBegin:
             case LogDataChunkKey::LogSessionEnd:
                 break;
             case LogDataChunkKey::TextLog:
-                text_log = ReadString(log_data, offset, chunk_size);
+                text_log = LogReader::ReadString(log_data, offset, chunk_size);
                 break;
             case LogDataChunkKey::LineNumber:
-                line_number = ReadAsU32(log_data, offset, chunk_size);
+                if (const auto line = LogReader::ReadInteger<u32>(log_data, offset, chunk_size)) {
+                    line_number = *line;
+                } else {
+                    fits = false;
+                }
                 break;
             case LogDataChunkKey::FileName:
-                file_name = ReadString(log_data, offset, chunk_size);
+                file_name = LogReader::ReadString(log_data, offset, chunk_size);
                 break;
             case LogDataChunkKey::FunctionName:
-                function_name = ReadString(log_data, offset, chunk_size);
+                function_name = LogReader::ReadString(log_data, offset, chunk_size);
                 break;
             case LogDataChunkKey::ModuleName:
-                module_name = ReadString(log_data, offset, chunk_size);
+                module_name = LogReader::ReadString(log_data, offset, chunk_size);
                 break;
             case LogDataChunkKey::ThreadName:
-                thread_name = ReadString(log_data, offset, chunk_size);
+                thread_name = LogReader::ReadString(log_data, offset, chunk_size);
                 break;
             case LogDataChunkKey::LogPacketDropCount:
-                log_pack_drop_count = ReadAsU64(log_data, offset, chunk_size);
+                if (const auto count = LogReader::ReadInteger<u64>(log_data, offset, chunk_size)) {
+                    log_pack_drop_count = *count;
+                } else {
+                    fits = false;
+                }
                 break;
             case LogDataChunkKey::UserSystemClock:
-                user_system_clock = ReadAsU64(log_data, offset, chunk_size);
+                if (const auto clock = LogReader::ReadInteger<u64>(log_data, offset, chunk_size)) {
+                    user_system_clock = static_cast<s64>(*clock);
+                } else {
+                    fits = false;
+                }
                 break;
             case LogDataChunkKey::ProcessName:
-                process_name = ReadString(log_data, offset, chunk_size);
+                process_name = LogReader::ReadString(log_data, offset, chunk_size);
+                break;
+            }
+            if (!fits) {
                 break;
             }
         }
@@ -330,6 +327,10 @@ private:
         u32_le payload_size{};
     };
     static_assert(sizeof(LogPacketHeader) == 0x18, "LogPacketHeader is an invalid size");
+
+    // A guest that never sends a tail packet must not be able to grow these without end.
+    static constexpr std::size_t MaxPendingEntries = 256;
+    static constexpr std::size_t MaxEntrySize = 0x100000;
 
     ::Common::unordered_map<LogPacketHeaderEntry, std::vector<u8>> entries{};
     LogDestination destination{LogDestination::All};

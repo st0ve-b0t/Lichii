@@ -239,13 +239,42 @@ void IntToFloat64To32(IR::Block& block, IR::Inst& inst, bool is_signed, size_t d
 
 void FloatToInt64To32(IR::Block& block, IR::Inst& inst, bool is_signed, size_t src_bitsize) {
     IR::IREmitter ir(block, IR::Block::InstructionList::s_iterator_to(inst));
+    if (src_bitsize == 64) {
+        // Split in float64, where both halves are exact and in range. Narrowing to float32 first
+        // rounds to nearest, so the largest doubles below 2^64 and 2^63 became the limit and gave
+        // a high half of 2^32 or 2^31. A double source only remains here when the host has
+        // float64: LowerFp64ToFp32 runs first otherwise. The value is assumed integral, as F2I
+        // rounds before converting: a negative fraction would take the floor's high half.
+        const IR::F64 value{inst.Arg(0)};
+        const IR::F64 high_f{ir.FPFloor(ir.FPMul(value, ir.Imm64(1.0 / 4294967296.0)))};
+        const IR::F64 low_f{ir.FPFma(high_f, ir.Imm64(-4294967296.0), value)};
+        const IR::U32 hi{is_signed ? IR::U32{ir.ConvertFToS(32, high_f)}
+                                   : IR::U32{ir.ConvertFToU(32, high_f)}};
+        const IR::U32 lo{ir.ConvertFToU(32, low_f)};
+        inst.ReplaceUsesWith(ir.CompositeConstruct(lo, hi));
+        return;
+    }
     const IR::F32 value{src_bitsize == 32 ? IR::F32{inst.Arg(0)}
                                           : IR::F32{ir.FPConvert(32, IR::F16F32F64{inst.Arg(0)})}};
-    const IR::F32 high_f{ir.FPFloor(ir.FPMul(value, ir.Imm32(1.0f / 4294967296.0f)))};
-    const IR::U32 hi{is_signed ? IR::U32{ir.ConvertFToS(32, high_f)}
-                               : IR::U32{ir.ConvertFToU(32, high_f)}};
-    const IR::F32 low_f{ir.FPFma(high_f, ir.FPNeg(ir.Imm32(4294967296.0f)), value)};
-    const IR::U32 lo{IR::U32{ir.ConvertFToU(32, low_f)}};
+    // Split the magnitude, which float32 holds exactly in each half, and negate the pair as an
+    // integer. A negative value's low half 2^32 + value needs up to 32 bits, so float32 rounded
+    // it: -1.0 gave 2^32, out of the conversion's range.
+    const IR::F32 magnitude{is_signed ? IR::F32{ir.FPAbs(value)} : value};
+    const IR::F32 high_f{ir.FPFloor(ir.FPMul(magnitude, ir.Imm32(1.0f / 4294967296.0f)))};
+    const IR::F32 low_f{ir.FPFma(high_f, ir.FPNeg(ir.Imm32(4294967296.0f)), magnitude)};
+    const IR::U32 high_magnitude{ir.ConvertFToU(32, high_f)};
+    const IR::U32 low_magnitude{ir.ConvertFToU(32, low_f)};
+    if (!is_signed) {
+        inst.ReplaceUsesWith(ir.CompositeConstruct(low_magnitude, high_magnitude));
+        return;
+    }
+    const IR::U32 zero{ir.Imm32(0u)};
+    const IR::U32 negated_lo{ir.ISub(zero, low_magnitude)};
+    const IR::U32 borrow{ir.Select(ir.INotEqual(low_magnitude, zero), ir.Imm32(1u), zero)};
+    const IR::U32 negated_hi{ir.ISub(ir.ISub(zero, high_magnitude), borrow)};
+    const IR::U1 negative{ir.FPLessThan(value, ir.Imm32(0.0f))};
+    const IR::U32 lo{ir.Select(negative, negated_lo, low_magnitude)};
+    const IR::U32 hi{ir.Select(negative, negated_hi, high_magnitude)};
     inst.ReplaceUsesWith(ir.CompositeConstruct(lo, hi));
 }
 

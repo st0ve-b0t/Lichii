@@ -20,30 +20,30 @@ void DownMix6chTo2chCommand::Dump(
 
 void DownMix6chTo2chCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
     auto in_front_left{
-        processor.mix_buffers.subspan(inputs[0] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(inputs[0])};
     auto in_front_right{
-        processor.mix_buffers.subspan(inputs[1] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(inputs[1])};
     auto in_center{
-        processor.mix_buffers.subspan(inputs[2] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(inputs[2])};
     auto in_lfe{
-        processor.mix_buffers.subspan(inputs[3] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(inputs[3])};
     auto in_back_left{
-        processor.mix_buffers.subspan(inputs[4] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(inputs[4])};
     auto in_back_right{
-        processor.mix_buffers.subspan(inputs[5] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(inputs[5])};
 
     auto out_front_left{
-        processor.mix_buffers.subspan(outputs[0] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(outputs[0])};
     auto out_front_right{
-        processor.mix_buffers.subspan(outputs[1] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(outputs[1])};
     auto out_center{
-        processor.mix_buffers.subspan(outputs[2] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(outputs[2])};
     auto out_lfe{
-        processor.mix_buffers.subspan(outputs[3] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(outputs[3])};
     auto out_back_left{
-        processor.mix_buffers.subspan(outputs[4] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(outputs[4])};
     auto out_back_right{
-        processor.mix_buffers.subspan(outputs[5] * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(outputs[5])};
 
     for (u32 i = 0; i < processor.sample_count; i++) {
         const auto left_sample{(in_front_left[i] * down_mix_coeff[0] +

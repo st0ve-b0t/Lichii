@@ -362,17 +362,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
             case IR::Opcode::A64ReadMemory16:
             case IR::Opcode::A64ReadMemory32:
             case IR::Opcode::A64ReadMemory64:
+            case IR::Opcode::A64ReadMemory128:
             case IR::Opcode::A64WriteMemory8:
             case IR::Opcode::A64WriteMemory16:
             case IR::Opcode::A64WriteMemory32:
             case IR::Opcode::A64WriteMemory64:
-                break;
-            case IR::Opcode::A64ReadMemory128:
             case IR::Opcode::A64WriteMemory128:
-                // From Lichii #3677 by Headchii.
-                if (!conf.lean_scalar_fp) {
-                    continue;
-                }
                 break;
             default:
                 continue;

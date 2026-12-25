@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Calls the recompiler can't inline are refused, as a program it cannot handle, instead of running
-// out of stack or escaping the caches: a call cycle, calls nested past the limit, and a return
-// from the entry function. The programs are written by hand from the instruction encodings.
+// out of stack or memory or escaping the caches: a call cycle, calls nested past the limit, calls
+// whose inlining copies the program past its budget, and a return from the entry function. The
+// programs are written by hand from the instruction encodings.
 
 #include <array>
 #include <cstddef>
@@ -16,6 +17,7 @@
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
+#include "shader_recompiler/frontend/maxwell/structured_control_flow.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/object_pool.h"
@@ -32,6 +34,9 @@ constexpr u64 Call(u32 pc, u32 target) {
                      0xFFFFFF};
     return 0xE260000000070000ULL | (offset << 20) | 0xF;
 }
+// A call to the next instruction, and one to itself, as an assembler encodes them.
+static_assert(Call(0x8, 0x10) == 0xE26000000007000FULL);
+static_assert(Call(0x8, 0x8) == 0xE2600FFFFF87000FULL);
 
 /// A compute program from instructions that know their own address and the addresses of the
 /// others: `make(addresses, index)` encodes instruction `index`.
@@ -138,6 +143,68 @@ Program CallChain(std::size_t functions) {
     }};
 }
 
+/// Each of `calls` instructions calls the next one, then an exit. Function i is the program from
+/// instruction i on, so its copies double with each call before it: 2^(calls + 1) - 1 blocks in
+/// all, from (calls + 1) * (calls + 2) / 2.
+Program CallsToNext(std::size_t calls) {
+    return Program{calls + 1, [&](const std::vector<u32>& at, std::size_t index) -> u64 {
+        return index < calls ? Call(at[index], at[index + 1]) : Exit;
+    }};
+}
+
+/// The entry calls a helper from `sites` places; helper i calls helper i + 1 and returns, the last
+/// of `depth` helpers returns.
+Program HelperFromSites(std::size_t sites, std::size_t depth) {
+    const std::size_t count{sites + 1 + depth * 2 - 1};
+    return Program{count, [&](const std::vector<u32>& at, std::size_t index) -> u64 {
+        const auto helper_start = [&](std::size_t helper) { return at[sites + 1 + helper * 2]; };
+        if (index < sites) {
+            return Call(at[index], helper_start(0));
+        }
+        if (index == sites) {
+            return Exit;
+        }
+        const std::size_t helper{(index - sites - 1) / 2};
+        const bool is_call{(index - sites - 1) % 2 == 0 && helper + 1 < depth};
+        return is_call ? Call(at[index], helper_start(helper + 1)) : Ret;
+    }};
+}
+
+/// The entry calls a leaf, then a chain of `functions` whose last calls the leaf again,
+/// `functions` + 1 calls deep. The leaf is a chain of `leaf_calls` + 1 functions, each calling the
+/// next, so calls nest `leaf_calls` deeper in it.
+Program LeafCalledShallowThenDeep(std::size_t functions, std::size_t leaf_calls) {
+    // Entry: call the leaf, call the chain, exit. Each function but the leaf's last: call, return.
+    const std::size_t leaf_start{3 + functions * 2};
+    const std::size_t count{leaf_start + leaf_calls * 2 + 1};
+    return Program{count, [&](const std::vector<u32>& at, std::size_t index) -> u64 {
+        switch (index) {
+        case 0:
+            return Call(at[0], at[leaf_start]);
+        case 1:
+            return Call(at[1], at[3]);
+        case 2:
+            return Exit;
+        default:
+            break;
+        }
+        if (index == count - 1 || (index - 3) % 2 == 1) {
+            return Ret;
+        }
+        // The chain's last calls the leaf; every other function calls the one after it.
+        return Call(at[index], index + 2 == leaf_start ? at[leaf_start] : at[index + 2]);
+    }};
+}
+
+/// Translates the program and checks that the blocks counted before inlining are those inlined.
+bool TranslatesAsCounted(const Program& program) {
+    if (!Translate(program).empty()) {
+        return false;
+    }
+    const auto [checked, built] = Shader::Maxwell::LastStructuredBlocks();
+    return checked == built && built > 0;
+}
+
 } // Anonymous namespace
 
 TEST_CASE("A chain of calls translates", "[shader][recursion]") {
@@ -179,4 +246,48 @@ TEST_CASE("Calls nested past the limit are refused", "[shader][recursion]") {
 TEST_CASE("A return from the entry function is refused", "[shader][recursion]") {
     const Program program{1, [](const std::vector<u32>&, std::size_t) -> u64 { return Ret; }};
     CHECK(Translate(program).find("A return outside a called function") != std::string::npos);
+}
+
+TEST_CASE("A program refused while its tree is built counts no blocks", "[shader][recursion]") {
+    // The return is refused after the calls were checked and the entry's blocks were counted.
+    REQUIRE(TranslatesAsCounted(CallChain(3)));
+    const Program program{1, [](const std::vector<u32>&, std::size_t) -> u64 { return Ret; }};
+    REQUIRE(Translate(program).find("A return outside a called function") != std::string::npos);
+    const auto [checked, built] = Shader::Maxwell::LastStructuredBlocks();
+    CHECK(checked == 0);
+    CHECK(built == 0);
+}
+
+TEST_CASE("A function called shallow, then past the limit, is refused", "[shader][recursion]") {
+    // Inlining builds each function's copies separately, so a function seen once must still be
+    // checked where it is called deeper, with the calls nested in it.
+    CHECK(TranslatesAsCounted(LeafCalledShallowThenDeep(63, 0)));
+    CHECK(Translate(LeafCalledShallowThenDeep(64, 0)).find("A call nested deeper than 64") !=
+          std::string::npos);
+    CHECK(TranslatesAsCounted(LeafCalledShallowThenDeep(61, 2)));
+    CHECK(Translate(LeafCalledShallowThenDeep(62, 2)).find("A call nested deeper than 64") !=
+          std::string::npos);
+}
+
+TEST_CASE("Calls that copy the program past the budget are refused before inlining",
+          "[shader][recursion]") {
+    // 17 calls nest only 17 deep, but inlining them copies 2^18 - 1 blocks from a program of 171:
+    // over the budget of 2^17. None is inlined.
+    REQUIRE(TranslatesAsCounted(CallsToNext(11)));
+    CHECK(Shader::Maxwell::LastStructuredBlocks().built == 4095);
+    CHECK(Translate(CallsToNext(17)).find("Inlining the calls into more than 131072 blocks") !=
+          std::string::npos);
+    const auto [checked, built] = Shader::Maxwell::LastStructuredBlocks();
+    CHECK(checked == 0);
+    CHECK(built == 0);
+}
+
+TEST_CASE("A helper called from many places translates up to the budget",
+          "[shader][recursion]") {
+    // Calls to a chain of 32 helpers: the entry's blocks (one per call and the exit) and 63 per
+    // call. 2,000 calls: 2,001 + 2,000 * 63 = 128,001 blocks, under 2^17. 2,100 calls: 134,401.
+    CHECK(TranslatesAsCounted(HelperFromSites(2000, 32)));
+    CHECK(Shader::Maxwell::LastStructuredBlocks().built == 2001 + 2000 * 63);
+    CHECK(Translate(HelperFromSites(2100, 32)).find("Inlining the calls into more than 131072") !=
+          std::string::npos);
 }

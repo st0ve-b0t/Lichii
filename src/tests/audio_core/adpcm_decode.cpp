@@ -20,6 +20,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#include "tests/common/committed_guest_memory.h"
 #include "tests/core/system_test_context.h"
 
 namespace {
@@ -108,6 +109,7 @@ TEST_CASE("ADPCM wave buffers decode to the reference decoder's samples", "[audi
     };
     auto& table = process.GetPageTable().GetImpl();
     table.Resize(20, 12);
+    Tests::CommitFixtureMemory(system.DeviceMemory());
     auto* page = system.DeviceMemory().buffer.BackingBasePointer() + 0x10000;
     std::memset(page, 0, 0x1000);
     table.entries.GetAndFault(Base >> 12)
@@ -124,6 +126,7 @@ TEST_CASE("ADPCM wave buffers decode to the reference decoder's samples", "[audi
 
     AudioCore::Renderer::VoiceState voice{};
     std::array<AudioCore::WaveBufferVersion2, AudioCore::MaxWaveBuffers> wave_buffers{};
+    u64 coefficient_size = sizeof(Coefficients);
     // 40 samples a call: calls end inside frames, so whole frames and single samples both decode.
     const auto render = [&](u32 total) {
         std::vector<s32> output(total);
@@ -143,7 +146,7 @@ TEST_CASE("ADPCM wave buffers decode to the reference decoder's samples", "[audi
                             .target_sample_rate = 48000,
                             .sample_count = count,
                             .data_address = CoefficientAddress,
-                            .data_size = sizeof(Coefficients),
+                            .data_size = coefficient_size,
                             .IsVoicePlayedSampleCountResetAtLoopPointSupported = false,
                             .IsVoicePitchAndSrcSkippedSupported = true,
                         });
@@ -181,6 +184,23 @@ TEST_CASE("ADPCM wave buffers decode to the reference decoder's samples", "[audi
         voice.wave_buffer_valid[0] = true;
         REQUIRE(FirstDifference(render(SampleCount - MidFrame),
                                 Reference(frames, MidFrame, SampleCount, context)) == "none");
+    }
+
+    SECTION("sizes past the context and the coefficients read no further than them") {
+        const AdpcmContext context{.header = 0x39, .yn0 = -12345, .yn1 = 6789};
+        std::memset(page + (ContextAddress - Base), 0xa5, 0x100);
+        place_context(context);
+        wave_buffers[0] = whole;
+        wave_buffers[0].context = ContextAddress;
+        wave_buffers[0].context_size = sizeof(context) + sizeof(voice.biquad_states);
+        wave_buffers[0].start_offset = MidFrame;
+        voice.wave_buffer_valid[0] = true;
+        coefficient_size = sizeof(Coefficients) + 0x40;
+        const auto decoded = render(SampleCount - MidFrame);
+        CHECK(FirstDifference(decoded, Reference(frames, MidFrame, SampleCount, context)) ==
+              "none");
+        const decltype(voice.biquad_states) untouched{};
+        CHECK(std::memcmp(&voice.biquad_states, &untouched, sizeof(untouched)) == 0);
     }
 
     SECTION("a loop continues from its loop context at every pass") {

@@ -354,6 +354,9 @@ void SinkStream::WaitFreeSpace(std::stop_token stop_token, bool pace_bursts) {
     release_cv.wait_for(lk, std::chrono::milliseconds(7), can_continue);
 
     if (queued_buffers >= limit + extra_blocks) {
+        if (!can_continue()) {
+            WaitingForSpace();
+        }
         release_cv.wait(lk, stop_token, can_continue);
     }
 

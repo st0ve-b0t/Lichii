@@ -124,6 +124,9 @@ export function openMenu(anchor, items) {
   (menu.querySelector("[aria-checked=true]") ?? menu.querySelector("button"))?.focus();
 }
 
+/** One line of a summary list, with smaller lines below its value. */
+export const row = (name, value, ...below) => value && h("div", {}, h("dt", {}, name), h("dd", {}, h("span", { class: "untrusted" }, value), below.filter(Boolean).map((line) => h("span", { class: "small soft untrusted" }, line))));
+
 /** Opens a modal dialog. `build(close)` returns its contents; the dialog is gone once closed. */
 export function openDialog(title, build, kind = "") {
   const heading = h("h2", { id: "dialog-title" }, title);

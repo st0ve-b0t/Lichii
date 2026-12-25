@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -206,6 +207,33 @@ TEST_CASE("A capture keeps its frame when the game stops presenting", "[frame_du
     CHECK(summary(temp / "closing").find(R"("draws":1,)") != std::string::npos);
     CHECK(summary(temp / "whole").find(R"("draws":17,)") != std::string::npos);
     CHECK(summary(temp / "frozen").find(R"("draws":1,)") != std::string::npos);
+}
+
+TEST_CASE("A capture that waits for more draws keeps its frame when the game closes",
+          "[frame_dump_schedule]") {
+    VideoCore::Tests::VulkanTestDevice test;
+    Vulkan::MemoryAllocator allocator(*test.device);
+    Vulkan::StateTracker tracker;
+    Vulkan::Scheduler scheduler(*test.device, tracker);
+    const Tests::TempDir temp{"frame-dump-closing"};
+    {
+        Vulkan::FrameDump dump{*test.device, allocator, scheduler};
+        dump.Arm({.id = 1, .directory = temp / "closing", .sampled = true});
+        dump.TickFrame();
+        dump.NoteDraw({});
+        dump.TickFrame();
+        REQUIRE(dump.Capturing());
+        // Time for the writer to take the summary and wait for more. The summary has to be there
+        // however far the writer got.
+        std::this_thread::sleep_for(50ms);
+    }
+    std::ifstream manifest{temp / "closing" / "manifest.jsonl"};
+    size_t summaries = 0;
+    for (std::string line; std::getline(manifest, line);) {
+        summaries += line.find(R"("kind":"summary","images":0,"passes":0,"draws":1,)") !=
+                     std::string::npos;
+    }
+    CHECK(summaries == 1);
 }
 
 TEST_CASE("Frame dump schedule records buffers independently of sampled textures",

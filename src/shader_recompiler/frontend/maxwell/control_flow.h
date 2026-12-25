@@ -165,6 +165,12 @@ private:
     ObjectPool<Block>& block_pool;
     boost::container::small_vector<Function, 1> functions;
     Location program_start;
+    u32 program_size_limit{};
+    /// How many more instructions the analysis may count. A predicated one can be read twice and
+    /// counts once, so up to twice as many are read.
+    u32 instructions_left{};
+    /// How many more instructions the searches for indirect branch tables may read, in all
+    u32 table_reads_left{};
     bool exits_to_dispatcher{};
     bool has_local_memory_accesses{};
     Block* dispatch_block{};

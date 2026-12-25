@@ -99,15 +99,34 @@ void ConfigureAudio::Setup(const ConfigurationShared::Builder& builder) {
                 widget->layout()->addWidget(restore_sink_button);
                 connect(restore_sink_button, &QAbstractButton::clicked, [this](bool) {
                     Settings::values.sink_id.SetGlobal(true);
-                    const int sink_index = static_cast<int>(Settings::values.sink_id.GetValue());
-                    sink_combo_box->setCurrentIndex(sink_index);
+                    const auto sink_name =
+                        Settings::CanonicalizeEnum(Settings::values.sink_id.GetValue());
+                    const int sink_index =
+                        qMax(0, sink_combo_box->findText(
+                                    QString::fromStdString(std::string{sink_name})));
+                    {
+                        // Restoring the global sink is not a user edit: the
+                        // per-game handler below ignores it, so it cannot
+                        // re-pin the three values. The signals are not blocked,
+                        // so the Spotlight proxy combo still follows the change.
+                        restoring_sink = true;
+                        sink_combo_box->setCurrentIndex(sink_index);
+                        restoring_sink = false;
+                    }
                     ConfigureAudio::UpdateAudioDevices(sink_index);
                     Settings::values.audio_output_device_id.SetGlobal(true);
                     Settings::values.audio_input_device_id.SetGlobal(true);
+                    SetOutputDevicesFromDeviceID();
+                    SetInputDevicesFromDeviceID();
                     restore_sink_button->setVisible(false);
+                    restore_output_device_button->setVisible(false);
+                    restore_input_device_button->setVisible(false);
                 });
                 connect(sink_combo_box, qOverload<int>(&QComboBox::currentIndexChanged),
                         [this, global_sink_match](const int slot) {
+                            if (restoring_sink) {
+                                return;
+                            }
                             Settings::values.sink_id.SetGlobal(false);
                             Settings::values.audio_output_device_id.SetGlobal(false);
                             Settings::values.audio_input_device_id.SetGlobal(false);
@@ -280,12 +299,19 @@ void ConfigureAudio::ApplyConfiguration() {
         return u32(0);
     }();
 
-    Settings::values.sink_id.SetValue(Settings::AudioEngine(new_sink_id));
-    Settings::values.audio_output_device_id.SetValue(
-        output_device_combo_box->itemText(output_device_combo_box->currentIndex()).toStdString());
+    // A game that uses the global value has none of its own to save. The list may not even hold
+    // the global one, for example when the device is unplugged.
+    const auto save = [](auto& setting, const auto& value) {
+        if (Settings::IsConfiguringGlobal() || !setting.UsingGlobal()) {
+            setting.SetValue(value);
+        }
+    };
+    save(Settings::values.sink_id, Settings::AudioEngine(new_sink_id));
+    save(Settings::values.audio_output_device_id,
+         output_device_combo_box->itemText(output_device_combo_box->currentIndex()).toStdString());
     if (input_device_combo_box) {
-        Settings::values.audio_input_device_id.SetValue(
-            input_device_combo_box->itemText(input_device_combo_box->currentIndex()).toStdString());
+        save(Settings::values.audio_input_device_id,
+             input_device_combo_box->itemText(input_device_combo_box->currentIndex()).toStdString());
     }
 }
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <QAbstractButton>
 #include <QAction>
 #include <QLinearGradient>
@@ -14,6 +15,8 @@
 #include "common/settings.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/loader/loader.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/big_picture_nav.h"
 #include "lichii/spotlight/dither.h"
 #include "lichii/spotlight/game_overlay_scale.h"
 #include "lichii/spotlight/hero_art.h"
@@ -48,6 +51,13 @@ public:
         update();
     }
 
+    /// The controller button that presses this one in Big Picture, painted instead of the key.
+    void SetGlyph(ControllerGlyph button) {
+        glyph = button;
+        connect(&ControllerHints::Instance(), &ControllerHints::Changed, this,
+                qOverload<>(&QWidget::update));
+    }
+
     void SetLayout(qreal factor, bool compact) {
         scale = factor;
         phone = compact;
@@ -59,9 +69,10 @@ public:
         const int pad = IsBigPictureActive() && !phone ? 16 : 18;
         int width =
             pad * 2 + 16 + 8 + QFontMetrics(Font(phone ? 15 : 14, 600)).horizontalAdvance(text());
-        if (!phone && !hint.isEmpty()) {
-            width += 8 + QFontMetrics(Font(12)).horizontalAdvance(hint) +
-                     (IsBigPictureActive() ? 12 : 0);
+        if (glyph && IsBigPictureActive()) {
+            width += 8 + GlyphSize;
+        } else if (!phone && !hint.isEmpty()) {
+            width += 8 + QFontMetrics(Font(12)).horizontalAdvance(hint);
         }
         return {qRound(width * scale), height()};
     }
@@ -93,18 +104,13 @@ protected:
         painter.setPen(ink);
         const int label = painter.fontMetrics().horizontalAdvance(text());
         painter.drawText(QRect{pad + 24, 0, label + 1, bounds.height()}, Qt::AlignVCenter, text());
-        if (!phone && !hint.isEmpty()) {
+        if (glyph && bp) {
+            PaintControllerGlyph(
+                painter,
+                QRect{pad + 32 + label, (bounds.height() - GlyphSize) / 2, GlyphSize, GlyphSize},
+                *glyph, Color::Text(), Color::InverseInk());
+        } else if (!phone && !hint.isEmpty()) {
             painter.setFont(Font(12));
-            if (bp) {
-                const QRect key{pad + 32 + label, (bounds.height() - 22) / 2,
-                                painter.fontMetrics().horizontalAdvance(hint) + 12, 22};
-                painter.setBrush(Color::Fill());
-                painter.setPen(Color::Stroke());
-                painter.drawRoundedRect(key, 5, 5);
-                painter.setPen(Secondary());
-                painter.drawText(key, Qt::AlignCenter, hint);
-                return;
-            }
             painter.setPen(Secondary());
             painter.drawText(QRect{50 + label, 0, width() - 50 - label, height()}, Qt::AlignVCenter,
                              hint);
@@ -119,8 +125,11 @@ protected:
     }
 
 private:
+    static constexpr int GlyphSize = 20;
+
     QString icon_name;
     QString hint;
+    std::optional<ControllerGlyph> glyph;
     bool accent;
     qreal scale = 1.0;
     bool phone = false;
@@ -171,8 +180,12 @@ LoadingScreen::LoadingScreen(QWidget* parent) : QWidget(parent), stage(LoadCallb
         skip_button->setEnabled(false);
     });
 
-    cancel_button = new LoadingButton(tr("Cancel"), QStringLiteral("x"), false, this);
-    cancel_button->hide();
+    auto* cancel = new LoadingButton(tr("Cancel"), QStringLiteral("x"), false, this);
+    // BigPictureNav presses it for Back and Guide.
+    cancel->setObjectName(QStringLiteral("spotlightLoadingCancel"));
+    cancel->SetGlyph(ControllerGlyph::B);
+    cancel->hide();
+    cancel_button = cancel;
 }
 
 LoadingScreen::~LoadingScreen() = default;
@@ -205,6 +218,7 @@ void LoadingScreen::SetCancelAction(QAction* action) {
 
 void LoadingScreen::Prepare(Loader::AppLoader& loader, QString game_title, QString game_version) {
     fade.stop();
+    BigPictureNav::IgnoreHeldUpPresses(cancel_button);
     icon = {};
     precompile_requested = false;
     u64 title_id = 0;

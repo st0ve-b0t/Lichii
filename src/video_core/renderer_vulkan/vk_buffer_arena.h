@@ -104,6 +104,12 @@ public:
         return enabled ? &clock : nullptr;
     }
 
+    /// The host GPU completes the buffer write stamped `stamp` before what is recorded next. The
+    /// back can't submit the write while it collects for GPURender: the packet waits for it.
+    void WaitForWrite(u64 stamp);
+    /// GPURender, before it records a packet: the wait its commands ask for (TakeWriteWait).
+    void PlayWriteWait(u64 stamp);
+
     /// Plays the queued commands. Scheduler entry points call PlayPending.
     void Play();
 

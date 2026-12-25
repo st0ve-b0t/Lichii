@@ -107,7 +107,7 @@ TEST_CASE("Only promoted Maxwell half pairs correct both lanes towards zero", "[
                     const u64 insn = HalfPair | addend | (promoted ? FloatA : 0);
                     const auto code = EmitHalf(op, insn, native, fp16);
                     CHECK(Count(code, spv::Op::OpFOrdGreaterThan) ==
-                          (!native && fp16 && promoted ? 2 : 0));
+                          (!native && fp16 && promoted ? 2U : 0U));
                     if (!fp16) {
                         CHECK(Count(code, spv::Op::OpFConvert) == 0);
                     }
@@ -125,9 +125,9 @@ TEST_CASE("F2F.F16.F32 uses the instruction's rounding mode", "[shader][spirv]")
         CAPTURE(mode);
         const u64 insn = F2F | (static_cast<u64>(mode) << 39);
         const auto code = EmitHalf(&Visitor::F2F_reg, insn, false, true);
-        CHECK(Count(code, spv::Op::OpFConvert) == (mode == RN ? 2 : 3));
-        CHECK(Count(code, spv::Op::OpFOrdGreaterThan) == (mode == RM || mode == RZ ? 1 : 0));
-        CHECK(Count(code, spv::Op::OpFOrdLessThan) == (mode == RP ? 2 : mode == RM ? 1 : 0));
+        CHECK(Count(code, spv::Op::OpFConvert) == (mode == RN ? 2U : 3U));
+        CHECK(Count(code, spv::Op::OpFOrdGreaterThan) == (mode == RM || mode == RZ ? 1U : 0U));
+        CHECK(Count(code, spv::Op::OpFOrdLessThan) == (mode == RP ? 2U : mode == RM ? 1U : 0U));
         CHECK(EmitHalf(&Visitor::F2F_reg, insn, false, false) == fallback);
     }
 }

@@ -12,6 +12,9 @@
 #include <thread>
 #include <tuple>
 #include <vector>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -23,6 +26,8 @@
 #include "core/frontend/graphics_context.h"
 #include "core/hle/ipc.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_readable_event.h"
+#include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/service/hle_ipc.h"
@@ -31,6 +36,7 @@
 #include "core/hle/service/nx2_gsv.h"
 #include "core/hle/service/server_manager.h"
 #include "tests/core/system_test_context.h"
+#include "video_core/gpu.h"
 #include "video_core/nx2.h"
 
 namespace {
@@ -247,6 +253,118 @@ TEST_CASE("nx2:gpu 214 again on the same start does not make the GPU back wait f
     }
     back.emplace([&] { Tegra::Nx2BackSparseWrite(Start, sizeof(data), &data); });
     REQUIRE(space.WaitBacked(Start, 2, std::chrono::seconds{2}));
+}
+
+TEST_CASE("nx2:gpu signals an unmap job whose session the game closed meanwhile",
+          "[core][nx2_gsv]") {
+    ScopedSystemTestContext environment;
+    const auto previous_backend = Settings::values.renderer_backend.GetValue();
+    const auto previous_async = Settings::values.use_asynchronous_gpu_emulation.GetValue();
+    SCOPE_EXIT {
+        Settings::values.renderer_backend.SetValue(previous_backend);
+        Settings::values.use_asynchronous_gpu_emulation.SetValue(previous_async);
+    };
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+    Settings::values.use_asynchronous_gpu_emulation.SetValue(true);
+
+    Core::System system;
+    REQUIRE(system.Initialize());
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    HeadlessWindow window;
+    REQUIRE(system.InitializeForGpuReplay(window, 0) == Core::SystemResultStatus::Success);
+    SCOPE_EXIT {
+        system.ShutdownMainProcess();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+
+    Kernel::KProcess process{kernel};
+    Kernel::KAutoObject::Create(&process);
+    REQUIRE(process.GetPageTable()
+                .Initialize(Kernel::Svc::CreateProcessFlag::AddressSpace64Bit, false, false, false,
+                            Kernel::KMemoryManager::Pool::Application, 0x8000000, 0x1000,
+                            &kernel.GetSystemSystemResource(), kernel.GetSystemResourceLimit(),
+                            process.GetMemory(), 0)
+                .IsSuccess());
+    Kernel::Svc::CreateProcessParameter parameters{};
+    parameters.flags = Kernel::Svc::CreateProcessFlag::AddressSpace64Bit;
+    REQUIRE(
+        process.Initialize(kernel, parameters, kernel.GetSystemResourceLimit(), false).IsSuccess());
+    process.GetMemory().SetCurrentPageTable(process);
+    auto& handles = process.GetHandleTable();
+    REQUIRE(handles.Initialize(kernel, 8).IsSuccess());
+    Kernel::KThread client{kernel};
+    Kernel::KAutoObject::Create(&client);
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &client, &process).IsSuccess());
+    kernel.SetCurrentEmuThread(&client);
+    SCOPE_EXIT {
+        handles.Finalize(kernel);
+        process.UnregisterThread(kernel, &client);
+        process.Close(kernel);
+        kernel.SetCurrentEmuThread(&bootstrap);
+        kernel.UnregisterKernelObject(&client);
+        process.GetResourceLimit()->Close(kernel);
+        process.GetPageTable().Finalize();
+        kernel.UnregisterKernelObject(&process);
+    };
+
+    std::optional<std::jthread> server_thread;
+    Service::ServerManager server{system};
+    server_thread.emplace(
+        kernel.RunOnHostCoreProcess("nx2-gpu-213-test", [&] { server.LoopProcess(); }));
+    auto manager = std::make_shared<Service::SessionRequestManager>(kernel, server);
+    auto session = std::make_shared<Service::INx2GpuSession>(system);
+    const auto call = [&](Service::HLERequestContext& ctx, u32 command, u32 first_word) {
+        std::array<u32, IPC::COMMAND_BUFFER_LENGTH> words{};
+        IPC::CommandHeader header{};
+        header.type.Assign(static_cast<IPC::CommandType>(
+            static_cast<u32>(IPC::CommandType::TIPC_CommandRegion) + command));
+        header.data_size.Assign(7);
+        std::memcpy(words.data(), &header, sizeof(header));
+        words[2] = first_word;
+        words[8] = first_word; // 213's job slot
+        ctx.SetSessionRequestManager(manager);
+        REQUIRE(ctx.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+        session->InvokeRequestTipc(ctx);
+    };
+
+    constexpr u32 Slot = 3;
+    Service::HLERequestContext get_event{kernel, process.GetMemory(), nullptr, &client};
+    call(get_event, 12, Slot);
+    Kernel::KReadableEvent* event{};
+    {
+        // The game's own handle to the event.
+        REQUIRE(get_event.WriteToOutgoingCommandBuffer().IsSuccess());
+        const Kernel::Handle handle = get_event.CommandBuffer()[3];
+        auto object = handles.GetObject<Kernel::KReadableEvent>(kernel, handle);
+        REQUIRE(object.IsNotNull());
+        event = object.GetPointerUnsafe();
+    }
+    Service::HLERequestContext unmap{kernel, process.GetMemory(), nullptr, &client};
+    call(unmap, 213, Slot);
+#ifdef __GLIBC__
+    // Overwrite freed memory, so a job that still uses the session crashes here.
+    mallopt(M_PERTURB, 0xa5);
+#endif
+    session.reset();
+#ifdef __GLIBC__
+    mallopt(M_PERTURB, 0);
+#endif
+    const auto signaled = [&] {
+        Kernel::KScopedSchedulerLock lk{kernel};
+        return event->IsSignaled(kernel);
+    };
+    CHECK_FALSE(signaled());
+
+    system.GPU().Start();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (!signaled() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    CHECK(signaled());
 }
 
 namespace {

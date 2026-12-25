@@ -84,6 +84,7 @@ Various graphical filters exist - each of them aimed at a specific target/image 
 - **FSR**: Uses AMD FidelityFX Super Resolution to enhance image quality.
   - **Pros**: Great for upscaling, and offers sharper visual quality.
   - **Cons**: Somewhat slow, and may be offputtingly sharp.
+  - FSR only enlarges. A picture with more columns or rows than its place in the window (such as 2x resolution in a small window) is drawn with a wide bicubic filter instead, without FSR's sharpening. The setting stays on FSR, and the log says `FSR 1 left out`.
 - **Area**: Area interpolation (high kernel count).
   - **Pros**: Best for downscaling (internal resolution > display resolution).
   - **Cons**: Costly and slow.

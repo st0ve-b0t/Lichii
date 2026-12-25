@@ -71,6 +71,8 @@ enum class ImageFlagBits : u32 {
     /// has nowhere else to put it): its layers are uploaded as they are written like the sparse
     /// ones, where a full upload of it is over a gigabyte.
     StreamedLayers = 1 << 27,
+    /// Some refused_layers are due: the next refresh uploads them, unless the GPU writes first.
+    RefusedLayersDue = 1 << 28,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
@@ -137,6 +139,10 @@ struct ImageBase {
     /// Large layered images uploaded by layer: one bit per layer written since the last upload
     /// while CpuModified. Empty while CpuModified means the whole image.
     std::vector<u64> dirty_layers;
+    /// SparseLayers images: written layers that got no device memory, or whose upload failed
+    /// (RetryRefusedLayers), one bit each. Cleared by a GPU write, which they must not be
+    /// uploaded over.
+    std::vector<u64> refused_layers;
     /// SparseTiles images: the guest byte ranges (offset, size) written since the last upload while
     /// CpuModified. Empty while CpuModified means all of it that can hold data.
     std::vector<std::pair<u64, u64>> dirty_ranges;
@@ -147,6 +153,8 @@ struct ImageBase {
     std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
     u64 scale_tick = 0;
     bool has_scaled = false;
+    /// Its scaled copy got no memory: the image stays at its own size and never asks again.
+    bool scale_refused = false;
 
     /// The channel and GPU address space whose page table RegisterImage put the image in.
     size_t channel = 0;
@@ -172,7 +180,8 @@ struct ImageBase {
     /// after it are bytes it holds older copies of, unless it rendered over them itself (which the
     /// cache can't tell from a render elsewhere in it).
     u64 load_tick = 0;
-    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
+    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it since the guest
+    /// last did, or 0.
     u64 first_written_frame = 0;
     bool xenoblade_gob_view = false;
     /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest

@@ -166,12 +166,13 @@ static_assert(sizeof(TextureHandle) == 4, "TextureHandle has wrong size");
 
 /// Titles whose block-linear surfaces all have the Tegra X1's GOB order, what the GPU draws and
 /// copies as well as the textures the game uploads: NVN2 device flag 0x10000 selects it, and sets
-/// load_store_hint in every texture header. Monolith's Switch 2 Editions (XC2, DE, X and XC3) and
-/// Skyrim Anniversary Edition.
+/// load_store_hint in every texture header. Monolith's Switch 2 Editions (XC2, DE, X and XC3),
+/// Skyrim Anniversary Edition, Animal Crossing: New Horizons' Switch 2 Edition and ARMS (Switch 2).
 [[nodiscard]] constexpr bool UsesMaxwellGobOrder(u64 program_id) {
     return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL ||
            program_id == 0x0400453019AA8001ULL || program_id == 0x040074F013262001ULL ||
-           program_id == 0x04008C6024BB4000ULL;
+           program_id == 0x04008C6024BB4000ULL || program_id == 0x04006F8002326000ULL ||
+           program_id == 0x04009B500007C000ULL;
 }
 
 [[nodiscard]] constexpr bool UsesHeaderByteOffsetHandles(bool native_tiling, u64 program_id) {

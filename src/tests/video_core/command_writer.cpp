@@ -14,6 +14,7 @@
 #include "tests/core/system_test_context.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dma_pusher.h"
+#include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu_split.h"
@@ -36,6 +37,35 @@ struct DmaPusherTestAccess {
 
     static bool Step(DmaPusher& pusher) {
         return pusher.Step();
+    }
+
+    static void CheckParkedResumeWhileMacroBusy(DmaPusher& pusher) {
+        // The register write was parked for a later entry at 0x1008.
+        pusher.parked_methods.push_back({
+            .method = 0x4c7,
+            .subchannel = 0,
+            .method_count = 2,
+            .non_incrementing = false,
+            .increment_once = false,
+            .resume_address = 0x1008,
+        });
+        // A macro currently owns the parser's remaining words. A matching address
+        // cannot restore the parked register method until the macro finishes.
+        pusher.dma_state.method = 0xe00;
+        pusher.dma_state.method_count = 2;
+        pusher.split_method_end = 0x3000;
+        pusher.ResolveSplitMethod(0x1008, false);
+        CHECK(pusher.dma_state.method == 0xe00);
+        CHECK(pusher.dma_state.method_count == 2);
+        REQUIRE(pusher.parked_methods.size() == 1);
+        CHECK(pusher.parked_methods.front().resume_address == 0x1008);
+
+        // A later entry can revisit the address after the macro has finished.
+        pusher.dma_state.method_count = 0;
+        pusher.ResolveSplitMethod(0x1008, false);
+        CHECK(pusher.dma_state.method == 0x4c7);
+        CHECK(pusher.dma_state.method_count == 2);
+        CHECK(pusher.parked_methods.empty());
     }
 };
 
@@ -106,6 +136,18 @@ public:
 
 } // namespace
 
+TEST_CASE("GPFIFO retains a parked register write while a macro owns pending words",
+          "[video_core][dma_pusher]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31};
+    Tegra::Control::ChannelState channel{0};
+    Tegra::DmaPusher pusher{system, memory, channel};
+    Tegra::DmaPusherTestAccess::CheckParkedResumeWhileMacroBusy(pusher);
+}
+
 TEST_CASE("GPFIFO returns to a parked register write even when word counts match",
           "[video_core][dma_pusher]") {
     REQUIRE_FALSE(VideoCommon::GpuSplit::Get().Active());
@@ -120,7 +162,8 @@ TEST_CASE("GPFIFO returns to a parked register write even when word counts match
     SCOPE_EXIT { Tegra::g_nx2_ampere.store(ampere); };
     SerialEngine engine;
     engine.execution_mask.set();
-    pusher.BindSubchannel(&engine, 0, Tegra::Engines::EngineTypes::Fermi2D);
+    // The methods below are Maxwell3D-scale; a Fermi2D binding would drop >= 0x258.
+    pusher.BindSubchannel(&engine, 0, Tegra::Engines::EngineTypes::Maxwell3D);
 
     const auto write = [](u32 method, u32 count) {
         return Tegra::BuildCommandHeader(static_cast<Tegra::BufferMethods>(method), count,
@@ -216,4 +259,37 @@ TEST_CASE("Unsplit command parser invalidates reuse before other engine state an
     process(increasing, true);
     process(execute, true);
     process(multi, true);
+}
+
+
+TEST_CASE("Fermi2D dispatch drops methods outside the register range",
+          "[video_core][command_writer]") {
+    REQUIRE_FALSE(VideoCommon::GpuSplit::Get().Active());
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31};
+    Tegra::Control::ChannelState channel{0};
+    Tegra::DmaPusher pusher{system, memory, channel};
+    SerialEngine engine;
+    pusher.BindSubchannel(&engine, 0, Tegra::Engines::EngineTypes::Fermi2D);
+
+    constexpr u32 limit = Tegra::Engines::Fermi2D::Regs::NUM_REGS;
+    const auto header = [](u32 method, u32 count, Tegra::SubmissionMode mode) {
+        return Tegra::BuildCommandHeader(static_cast<Tegra::BufferMethods>(method), count, mode);
+    };
+    const std::array words{header(limit - 2, 3, Tegra::SubmissionMode::Increasing),
+                           Tegra::CommandHeader{.argument = 1},
+                           Tegra::CommandHeader{.argument = 2},
+                           Tegra::CommandHeader{.argument = 3},
+                           header(limit, 4, Tegra::SubmissionMode::Inline),
+                           header(limit, 2, Tegra::SubmissionMode::NonIncreasing),
+                           Tegra::CommandHeader{.argument = 5},
+                           Tegra::CommandHeader{.argument = 6},
+                           header(limit - 1, 7, Tegra::SubmissionMode::Inline)};
+    REQUIRE(Tegra::DmaPusherTestAccess::Process(pusher, words) == words.size());
+    REQUIRE(engine.received.empty());
+    REQUIRE(engine.method_sink == std::vector<std::pair<u32, u32>>{
+                                      {limit - 2, 1}, {limit - 1, 2}, {limit - 1, 7}});
 }

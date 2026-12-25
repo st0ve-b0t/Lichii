@@ -321,11 +321,17 @@ bool MsgPack::Reader::SkipValue() {
 }
 
 bool MsgPack::Reader::SkipContainer(size_t count, bool /*map_mode*/) {
+    if (skip_depth >= MaxSkipDepth) {
+        return Fail("container nesting too deep");
+    }
+    ++skip_depth;
     for (size_t i = 0; i < count; ++i) {
         if (!SkipValue()) {
+            --skip_depth;
             return false;
         }
     }
+    --skip_depth;
     return true;
 }
 

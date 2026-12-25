@@ -120,6 +120,9 @@ void CDmaPusher::ExecuteCommand(u32 method, u32 arg, const std::stop_token& stop
         host_processor.ProcessMethod(host1x, Host1x::Control::Method(method), arg, stop_token);
         break;
     default:
+        if (method >= ThiRegisters::NUM_REGS) {
+            return;
+        }
         thi_regs.reg_array[method] = arg;
         switch (static_cast<ThiMethod>(method)) {
         case ThiMethod::IncSyncpt: {

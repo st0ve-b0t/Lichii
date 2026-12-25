@@ -885,6 +885,8 @@ void Maxwell3D::CallConstBufferWords(Core::System& system, const u32* methods,
             dirty.flags[dirty.tables[1][m]] = true;
         }
     }
+    VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer, memory_manager, address + offset,
+                                                      bytes);
     if (!WriteBoundConstantBuffer(offset, src_values, static_cast<u32>(bytes))) {
         if (VideoCommon::Nx2FastDraw::UniformDeltaEnabled()) {
             NoteFastDrawConstantData(address + offset, address + offset + bytes);
@@ -1439,6 +1441,9 @@ void Maxwell3D::ProcessQueryGet() {
 }
 
 void Maxwell3D::ProcessQueryCondition() {
+    VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer, memory_manager,
+                                                      regs.render_enable.Address(),
+                                                      sizeof(Regs::ReportSemaphore::Compare));
     if (rasterizer->AccelerateConditionalRendering()) {
         execute_on = true;
         return;
@@ -1529,6 +1534,7 @@ void Maxwell3D::ProcessSyncPoint() {
     }
     const u32 sync_point = regs.sync_info.sync_point.Value();
     [[maybe_unused]] const u32 cache_flush = regs.sync_info.clean_l2.Value();
+    VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer);
     const VideoCore::OrderedFenceScope order{
         VideoCommon::GpuSplit::Get().OrderOnBack(VideoCommon::OrderedWrite::Syncpoint)};
     rasterizer->SignalSyncPoint(sync_point);
@@ -1818,6 +1824,8 @@ void Maxwell3D::ProcessCBMultiData(const u32* start_base, u32 amount) {
     const size_t write_size = std::min(copy_size, room / sizeof(u32) * sizeof(u32));
     if (write_size != 0) {
         const GPUVAddr address{buffer_address + regs.const_buffer.offset};
+        VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer, memory_manager, address,
+                                                          write_size);
         if (!WriteBoundConstantBuffer(regs.const_buffer.offset, start_base,
                                       static_cast<u32>(write_size))) {
             if (VideoCommon::Nx2FastDraw::UniformDeltaEnabled()) {
@@ -2545,6 +2553,7 @@ void Maxwell3D::FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& 
     const auto landing =
         payload ? split.OrderedLanding(VideoCommon::GpuSplit::ReportLanding(fence_flagged))
                 : VideoCommon::GpuSplit::Landing::Fenced;
+    split.NoteReport(fence_flagged);
     split.NoteSemaphoreWrite(*device, report.payload, payload, false, landing);
     if (report.query.short_query == 0) {
         // 64 bits (a timestamp follows).
@@ -3366,6 +3375,7 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
     // GpuSplit::WaitForWrites). Past it no entry can make them GPU-written or add reports there,
     // so the caches have nothing to write out unless they already hold it now.
     const bool waited = split.WaitForWrites(memory_manager, source, read_bytes);
+    split.LandAcquiredReleases(*rasterizer, memory_manager, source, read_bytes);
     const bool drained =
         memory_manager.IsMemoryDirty(source, read_bytes, VideoCommon::CacheType::BufferCache) ||
         VideoCommon::QueryDma::HoldsReports(memory_manager, *rasterizer, source, read_bytes);
@@ -3429,6 +3439,7 @@ void Maxwell3D::FrontDmaWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 
     }
     const size_t write_bytes = size_t{words} * sizeof(u32);
     split.WaitForWrites(memory_manager, dest, write_bytes);
+    split.LandAcquiredReleases(*rasterizer, memory_manager, dest, write_bytes);
     if (memory_manager.IsMemoryDirty(dest, write_bytes, VideoCommon::CacheType::BufferCache)) {
         split.Run(
             [memory = &memory_manager, dest, write_bytes] {
@@ -3456,6 +3467,7 @@ void Maxwell3D::FrontDmaReduction(VideoCommon::GpuSplit& split, FrontState& fs, 
     const bool is_64 = ((control >> 8) & 1) != 0;
     const size_t bytes = is_64 ? sizeof(u64) : sizeof(u32);
     split.WaitForWrites(memory_manager, dest, bytes);
+    split.LandAcquiredReleases(*rasterizer, memory_manager, dest, bytes);
     if (memory_manager.IsMemoryDirty(dest, bytes, VideoCommon::CacheType::BufferCache) ||
         VideoCommon::QueryDma::HoldsReports(memory_manager, *rasterizer, dest, bytes)) {
         split.Drain(VideoCommon::DrainSite::MacroDmaRead);

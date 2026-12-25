@@ -75,6 +75,48 @@ TEST_CASE("Ampere register-handle surface atomics and reductions", "[video_core]
     }
 }
 
+TEST_CASE("Ampere formatted surface stores take their handle from a uniform register",
+          "[video_core][ampere]") {
+    struct Case {
+        Instruction instruction;
+        u64 expected;
+    };
+    // Stellar Blade compute; UR6 is R222 and UR10 is R226.
+    for (const auto& test : std::array{
+             // @P0 SUST.P.3D.IGN [R0], R4, UR10
+             Case{{{0x00000f9b, 0xa0000a04, 0x08100f00, 0x0001e200}},
+                  0xeb20000a00f00004ULL | (u64{226} << 39)},
+             // SUST.P.1D_BUFFER.IGN [R10], R4, UR6
+             Case{{{0x0a007f9b, 0x20000604, 0x08100f00, 0x0041e200}},
+                  0xeb20000200f70a04ULL | (u64{222} << 39)},
+             // SUST.P.1D_BUFFER.IGN [R18], R12, UR6
+             Case{{{0x12007f9b, 0x2000060c, 0x08100f00, 0x004fe200}},
+                  0xeb20000200f7120cULL | (u64{222} << 39)},
+         }) {
+        const auto lowered = LowerToMaxwell(std::array{test.instruction, Exit});
+        INFO(lowered.error);
+        REQUIRE(lowered);
+        REQUIRE(lowered.instructions.size() == 2);
+        REQUIRE(lowered.instructions.front() == test.expected);
+        REQUIRE(lowered.required_texture_buffer == ~0U);
+
+        for (const auto& [word, bit] : std::array{
+                 std::pair{0U, 16U}, std::pair{1U, 14U}, std::pair{1U, 28U}, std::pair{2U, 0U},
+                 std::pair{2U, 12U}, std::pair{2U, 20U}, std::pair{2U, 27U}}) {
+            CAPTURE(word, bit);
+            auto invalid = test.instruction;
+            invalid.words[word] ^= 1U << bit;
+            CHECK_FALSE(LowerToMaxwell(std::array{invalid, Exit}));
+        }
+        auto no_channels = test.instruction;
+        no_channels.words[2] &= ~0xf00U;
+        CHECK_FALSE(LowerToMaxwell(std::array{no_channels, Exit}));
+        auto data_in_uniforms = test.instruction;
+        data_in_uniforms.words[1] = (data_in_uniforms.words[1] & ~0xffU) | 214U;
+        CHECK_FALSE(LowerToMaxwell(std::array{data_in_uniforms, Exit}));
+    }
+}
+
 TEST_CASE("Ampere bindless surfaces preserve predicates", "[video_core][ampere]") {
     for (const Instruction original : {Load, Store}) {
         auto guarded = original;

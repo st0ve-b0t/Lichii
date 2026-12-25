@@ -136,6 +136,7 @@ Everything from the list, plus:
 | `three_hour_bars` | 24 of `{"from", "reports"}`, from midnight two days ago. Bars in the future are 0 |
 | `screenshot` | `{"report_id", "description"}` of the newest report with one, or `null` |
 | `failure` | The newest failure line, or `null` |
+| `numbers` | `{"report_id", "memory", "graphics_start"}` of the newest automatic report that has any, or `null`. See [the upload API](UPLOAD-API.md#2b-post-v1auto-reports-an-automatic-report) |
 
 `failure` is `{"report_id", "build", "os", "session", "kind", "title", "key", "line", "line_number", "thread", "frames"}`.
 `build` and `os` say which symbols the offsets need. `build` is empty when a previous session's log doesn't name its build. `session` is `current` or `previous`: which log the line is in, or `automatic` for an automatic report, which has no log. Only that one has `build_id`, for `symbolize.py --id`. `frames` is `[{"module": "lichii.exe", "offset": "0x1c4e7a2"}]`, only for
@@ -248,6 +249,7 @@ The list has everything above the empty line. The rest is only in this call.
 | `log`, `previous_log` | `lines`, `warnings`, `errors`, `criticals`, `program_id`, `release`, `build` (`tag`, `commit` and `channel`, or `null` when the log doesn't say), `failure` and the `last_lines` (up to 100) |
 | `settings` | Changed settings: `category`, `name`, `value`, `global` and `default`. `global` is set when this game overrides it. `default` is `null` until bundles include defaults |
 | `mods` | `mods.json` as it is |
+| `automatic` | Only in an automatic report: `failure`, `build_id`, `code`, `cpu`, `memory_gib`, `settings`, and `memory` and `graphics_start` when the report has them |
 
 ### Change a report
 

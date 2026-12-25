@@ -244,11 +244,191 @@ TEST_CASE("Restoring the backup brings back the previous version and can be undo
     REQUIRE(UpdateInstaller::Install(install / ".update-backup", install, ec));
     CHECK(Read(install / "lichii.exe") == "v2");
     CHECK(Read(install / "new.dll") == "v2 only");
-    CHECK_FALSE(fs::exists(install / "gone.dll"));
+    // No update installed gone.dll, so it can be the player's.
+    CHECK(Read(install / "gone.dll") == "v1 only");
     CHECK(Read(install / "user/data.bin") == "mine");
 }
 
-#ifndef _WIN32
+TEST_CASE("An update works whatever the player's files are called", "[updater]") {
+    // Japanese, Cyrillic and an emoji: no single Windows code page has all three.
+    const fs::path name{u8"\u30bc\u30eb\u30c0 \u0416 \U0001f3ae.nsp"};
+    TempDir dir;
+    const auto install = dir.path / "app";
+    Put(install, "lichii.exe", "v1");
+    Put(install, "plugins/a.dll", "v1");
+    fs::create_directories(install / "Games" / name.stem());
+    Write(install / name, "mine");
+    Write(install / "Games" / name.stem() / name, "mine");
+    Write(install / "plugins" / name, "mine");
+    std::error_code ec;
+
+    for (const auto* version : {"v2", "v3"}) {
+        Put(install, ".update-staging/lichii.exe", version);
+        Put(install, ".update-staging/plugins/a.dll", version);
+        REQUIRE_NOTHROW(UpdateInstaller::Install(install / ".update-staging", install, ec));
+        CHECK_FALSE(ec);
+        CHECK(Read(install / "lichii.exe") == version);
+        CHECK(Read(install / "plugins/a.dll") == version);
+        CHECK(Read(install / "install-manifest.txt") == "lichii.exe\nplugins/a.dll\n");
+    }
+    CHECK(Read(install / name) == "mine");
+    CHECK(Read(install / "Games" / name.stem() / name) == "mine");
+    CHECK(Read(install / "plugins" / name) == "mine");
+}
+
+TEST_CASE("Updates after a restore leave the player's own files alone", "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    const auto check_player_files = [&] {
+        CHECK(Read(install / "loose.nsp") == "mine");
+        CHECK(Read(install / "dxgi.dll") == "mine");
+        CHECK(Read(install / "Games/game.nsp") == "mine");
+        CHECK(Read(install / "plugins/mine.txt") == "mine");
+    };
+    Put(install, "lichii.exe", "v1");
+    Put(install, "plugins/a.dll", "v1");
+    Put(install, "loose.nsp", "mine");
+    Put(install, "dxgi.dll", "mine");
+    Put(install, "Games/game.nsp", "mine");
+    Put(install, "plugins/mine.txt", "mine");
+    const auto update = [&](const std::string& version) {
+        Put(install, ".update-staging/lichii.exe", version);
+        Put(install, ".update-staging/plugins/a.dll", version);
+        std::error_code ec;
+        REQUIRE(UpdateInstaller::Install(install / ".update-staging", install, ec));
+        CHECK(Read(install / "lichii.exe") == version);
+        check_player_files();
+    };
+
+    update("v2");
+    std::error_code ec;
+    REQUIRE(UpdateInstaller::Install(install / ".update-backup", install, ec));
+    CHECK(Read(install / "lichii.exe") == "v1");
+    check_player_files();
+    update("v3");
+    update("v4");
+}
+
+TEST_CASE("Games an older version listed or moved as its own are kept", "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    Put(install, "lichii.exe", "v2");
+    Put(install, "old.dll", "v2");
+    Put(install, "Games/listed.NSP", "mine");
+    // The last name is Latin-1, not UTF-8: a list written in the code page of the PC.
+    Put(install, "install-manifest.txt",
+        "lichii.exe\nold.dll\nGames/listed.NSP\nGames/Pok\xe9mon.nsp\n");
+    Put(install, ".update-backup/lichii.exe", "v1");
+    Put(install, ".update-backup/Games/moved.xci", "mine");
+    Put(install, ".update-staging/lichii.exe", "v3");
+
+    std::error_code ec;
+    REQUIRE(UpdateInstaller::Install(install / ".update-staging", install, ec));
+    CHECK(Read(install / "lichii.exe") == "v3");
+    CHECK_FALSE(fs::exists(install / "old.dll"));
+    CHECK(Read(install / "Games/listed.NSP") == "mine");
+    CHECK(Read(install / "Games/moved.xci") == "mine");
+    CHECK(Files(install / ".update-backup") ==
+          std::set<std::string>{"lichii.exe", "old.dll", "install-manifest.txt"});
+}
+
+TEST_CASE("Restoring a backup never replaces a game", "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    Put(install, "lichii.exe", "v2");
+    Put(install, "Games/both.nsp", "newer");
+    Put(install, ".update-backup/lichii.exe", "v1");
+    Put(install, ".update-backup/Games/both.nsp", "older");
+    Put(install, ".update-backup/Games/moved.nsp", "mine");
+
+    std::error_code ec;
+    REQUIRE(UpdateInstaller::Install(install / ".update-backup", install, ec));
+    CHECK(Read(install / "lichii.exe") == "v1");
+    CHECK(Read(install / "Games/both.nsp") == "newer");
+    CHECK(Read(install / "Games/moved.nsp") == "mine");
+    CHECK(Files(install / ".update-backup") ==
+          std::set<std::string>{"lichii.exe", "install-manifest.txt"});
+}
+
+TEST_CASE("The next install puts back what a cut off one left behind", "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    Put(install, "lichii.exe", "v1");
+    Put(install, ".update-backup.tmp/install-manifest.txt", "Games/game.nsp\n");
+    Put(install, ".update-backup.tmp/lichii.exe", "older");
+    Put(install, ".update-backup.tmp/a.dll", "only copy");
+    Put(install, ".update-staging/lichii.exe", "v2");
+
+    std::error_code ec;
+    REQUIRE(UpdateInstaller::Install(install / ".update-staging", install, ec));
+    CHECK(Read(install / "lichii.exe") == "v2");
+    // The new version has no a.dll, so it belongs in the backup of the old one.
+    CHECK_FALSE(fs::exists(install / "a.dll"));
+    CHECK(Read(install / ".update-backup/a.dll") == "only copy");
+    CHECK(Read(install / ".update-backup/lichii.exe") == "v1");
+    CHECK_FALSE(fs::exists(install / ".update-backup.tmp"));
+}
+
+#ifdef _WIN32
+TEST_CASE("A program file that is in use fails the update and leaves the old version",
+          "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    Put(install, "a.dll", "old a");
+    Put(install, "b.dll", "old b");
+    Put(install, ".update-staging/a.dll", "new a");
+    Put(install, ".update-staging/b.dll", "new b");
+    std::error_code ec;
+    {
+        const std::ifstream in_use{install / "b.dll"};
+        REQUIRE(in_use.is_open());
+        CHECK_FALSE(UpdateInstaller::Install(install / ".update-staging", install, ec));
+    }
+    CHECK(ec);
+    CHECK(Read(install / "a.dll") == "old a");
+    CHECK(Read(install / "b.dll") == "old b");
+    CHECK_FALSE(fs::exists(install / ".update-backup.tmp"));
+}
+#else
+TEST_CASE("A folder of the player that cannot be read does not stop an update", "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    Put(install, "lichii.exe", "v1");
+    Put(install, "Games/game.nsp", "mine");
+    Put(install, ".update-staging/lichii.exe", "v2");
+    if (geteuid() == 0) {
+        SKIP("root ignores directory permissions");
+    }
+    fs::permissions(install / "Games", fs::perms::none);
+
+    std::error_code ec;
+    CHECK(UpdateInstaller::Install(install / ".update-staging", install, ec));
+    CHECK(Read(install / "lichii.exe") == "v2");
+    fs::permissions(install / "Games", fs::perms::owner_all);
+    CHECK(Read(install / "Games/game.nsp") == "mine");
+}
+
+TEST_CASE("A copy is kept when its place cannot be read", "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    const auto kept = install / GENERATE(".update-backup", ".update-backup.tmp");
+    Put(install, "lichii.exe", "v1");
+    Put(install, ".update-staging/lichii.exe", "v2");
+    Put(kept, "Games/game.nsp", "only copy");
+    fs::create_directories(install / "Games");
+    if (geteuid() == 0) {
+        SKIP("root ignores directory permissions");
+    }
+    fs::permissions(install / "Games", fs::perms::none);
+
+    std::error_code ec;
+    const bool installed = UpdateInstaller::Install(install / ".update-staging", install, ec);
+    CHECK(installed == !ec);
+    CHECK(Read(install / "lichii.exe") == (installed ? "v2" : "v1"));
+    fs::permissions(install / "Games", fs::perms::owner_all);
+    CHECK(Read(kept / "Games/game.nsp") == "only copy");
+}
+
 TEST_CASE("A failed install puts every file back", "[updater]") {
     TempDir dir;
     const auto install = dir.path / "app";

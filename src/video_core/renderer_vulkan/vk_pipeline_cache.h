@@ -525,6 +525,9 @@ private:
     u64 graphics_lookups{};
     bool last_lookup_kept{};
 
+    /// See RoomForUnusedPipeline. Called from the workers.
+    bool HasRoomForUnusedPipeline() const;
+
     /// Destroys graphics pipelines unused for a while, once the GPU is done with them.
     void EvictUnusedPipelines();
     u64 frame_count{};

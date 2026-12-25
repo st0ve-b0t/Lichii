@@ -176,6 +176,107 @@ func TestAutomaticRefusesFreeText(t *testing.T) {
 	}
 }
 
+func TestAutomaticNumbers(t *testing.T) {
+	s := startServer(t, testConfig(t.TempDir()))
+	outOfMemory := func(b map[string]any) {
+		b["kind"] = "out_of_memory"
+		b["memory"] = map[string]any{"pc_limit_mib": 46080, "pc_left_mib": 0, "pc_lichii_mib": 26973, "graphics_used_mib": 7801,
+			"graphics_available_mib": 8064, "refused_graphics_kib": 65536}
+	}
+	noGraphics := func(b map[string]any) {
+		b["kind"], b["state"] = "launch_failed", "loading"
+		b["failure"] = map[string]any{"code": "video_core", "where": "", "thread": "", "frames": []frame{}}
+		b["graphics_start"] = map[string]any{"error": "VK_ERROR_INITIALIZATION_FAILED", "cards": 0}
+	}
+	for name, test := range map[string]struct {
+		change func(map[string]any)
+		want   string
+	}{
+		"out of memory": {outOfMemory, `{"memory":{"graphics_available_mib":8064,"graphics_used_mib":7801,"pc_left_mib":0,"pc_lichii_mib":26973,"pc_limit_mib":46080,"refused_graphics_kib":65536}}`},
+		"no graphics":   {noGraphics, `{"graphics_start":{"cards":0,"error":"VK_ERROR_INITIALIZATION_FAILED"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s.t = t
+			numbers := func(from map[string]any) string {
+				kept := map[string]any{}
+				for _, key := range []string{"memory", "graphics_start"} {
+					if value, found := from[key]; found {
+						kept[key] = value
+					}
+				}
+				raw, _ := json.Marshal(kept)
+				return string(raw)
+			}
+			c := s.automatic(test.change)
+			c.report().want(201, "")
+			detail := s.api("GET", "/reports/"+c.id, "").want(200, "").json()
+			if got := numbers(part(part(detail, "summary"), "automatic")); got != test.want {
+				t.Fatalf("the report has %s, want %s", got, test.want)
+			}
+			// A newer report from an older build joins the same problem, and doesn't hide the numbers.
+			s.advance(time.Minute)
+			older := s.automatic(func(b map[string]any) {
+				test.change(b)
+				delete(b, "memory")
+				delete(b, "graphics_start")
+			})
+			older.report().want(201, "")
+			problem := s.api("GET", fmt.Sprintf("/problems/%v", detail["problem_id"]), "").want(200, "").json()
+			if part(problem, "failure")["report_id"] != older.id {
+				t.Fatalf("the older build's report is not in the problem: %v", problem["failure"])
+			}
+			if got := part(problem, "numbers"); got["report_id"] != c.id || numbers(got) != test.want {
+				t.Fatalf("the problem has %v, want %s from %s", got, test.want, c.id)
+			}
+		})
+	}
+	c := s.automatic(nil)
+	c.report().want(201, "")
+	detail := s.api("GET", "/reports/"+c.id, "").json()
+	if problem := s.api("GET", fmt.Sprintf("/problems/%v", detail["problem_id"]), "").json(); problem["numbers"] != nil {
+		t.Fatalf("a problem without numbers has %v", problem["numbers"])
+	}
+}
+
+func TestAutomaticRefusesWrongNumbers(t *testing.T) {
+	s := startServer(t, testConfig(t.TempDir()))
+	memory := func(key string, value any) func(map[string]any) {
+		return func(b map[string]any) { b["memory"] = map[string]any{key: value} }
+	}
+	start := func(key string, value any) func(map[string]any) {
+		return func(b map[string]any) {
+			b["kind"], b["failure"] = "launch_failed", map[string]any{"code": "video_core", "where": "", "thread": "", "frames": []frame{}}
+			b["graphics_start"] = map[string]any{key: value}
+		}
+	}
+	for name, change := range map[string]func(map[string]any){
+		"unknown number":    memory("page_file_mib", 1),
+		"text":              memory("pc_left_mib", "1"),
+		"fraction":          memory("pc_left_mib", 1.5),
+		"negative":          memory("pc_left_mib", -1),
+		"too much":          memory("pc_lichii_mib", maxMemoryMiB+1),
+		"huge request":      memory("refused_pc_kib", json.Number("9223372036854775807")),
+		"exact limit":       memory("pc_limit_mib", 46185),
+		"exact budget":      memory("graphics_available_mib", 8100),
+		"list":              func(b map[string]any) { b["memory"] = []int{1} },
+		"path as error":     start("error", "C:/Users/smith"),
+		"text as error":     start("error", "VK_ERROR_ by Smith"),
+		"no error":          start("error", "VK_SUCCESS"),
+		"long error":        start("error", "VK_ERROR_"+strings.Repeat("A", 80)),
+		"too many cards":    start("cards", maxCards+1),
+		"card name":         start("cards", "NVIDIA GeForce RTX 3060"),
+		"unknown start key": start("card", 1),
+		"crash with a start error": func(b map[string]any) {
+			b["graphics_start"] = map[string]any{"cards": 1}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s.t = t
+			s.automatic(change).report().want(400, "invalid_request")
+		})
+	}
+}
+
 func TestAutomaticTitles(t *testing.T) {
 	s := startServer(t, testConfig(t.TempDir()))
 	linux := func(frames ...frame) func(map[string]any) {

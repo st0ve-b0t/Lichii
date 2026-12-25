@@ -30,4 +30,7 @@ struct RealTimeClock {
     [[nodiscard]] static time_point Now() noexcept;
 };
 
+/// @returns How long the host has been asleep since it booted. Always zero where that isn't known.
+[[nodiscard]] std::chrono::nanoseconds HostSuspendedTime() noexcept;
+
 } // namespace Common

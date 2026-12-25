@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <span>
 #include <string>
 #include "common/container/unordered_map.h"
 #include <utility>
@@ -25,6 +26,12 @@
 
 namespace Shader::Maxwell {
 namespace {
+
+/// The blocks the last tree built on this thread holds, with every call inlined, as counted
+/// before inlining and as inlined.
+thread_local u64 g_checked_blocks{};
+thread_local u64 g_structured_blocks{};
+
 struct Statement;
 
 // Use normal_link because we are not guaranteed to destroy the tree in order
@@ -391,6 +398,9 @@ private:
     }
 
     std::vector<Node> BuildTree(Flow::CFG& cfg) {
+        g_checked_blocks = 0;
+        g_structured_blocks = 0;
+        CheckCalls(cfg);
         u32 label_id{0};
         std::vector<Node> gotos;
         Flow::Function& first_function{cfg.Functions().front()};
@@ -411,25 +421,8 @@ private:
     void BuildTree(Flow::CFG& cfg, Flow::Function& function, u32& label_id,
                    std::vector<Node>& gotos, Node function_insert_point,
                    std::optional<Node> return_label) {
-        // A call is built by inlining the function it calls. A function that calls itself,
-        // directly or through others, would be inlined without end; it can't be represented
-        // this way and is refused. Calls nested deeper than any program needs are refused too,
-        // before the inlining runs out of stack.
-        if (std::ranges::find(active_calls, &function) != active_calls.end()) {
-            throw NotImplementedException("Recursive call to the function at {:#x}",
-                                          function.entrypoint.Offset());
-        }
-        // The entry function is the first of active_calls: the calls nested in it follow.
-        if (active_calls.size() > MaxCallDepth) {
-            throw NotImplementedException("A call nested deeper than {}", MaxCallDepth);
-        }
-        active_calls.push_back(&function);
-        struct PopCall {
-            std::vector<const Flow::Function*>& calls;
-            ~PopCall() {
-                calls.pop_back();
-            }
-        } const pop_call{active_calls};
+        // A call is built by inlining the function it calls: CheckCalls has bounded them.
+        g_structured_blocks += function.blocks.size();
         Statement* const false_stmt{pool.Create(Identity{}, IR::Condition{false}, &root_stmt)};
         Tree& root{root_stmt.children};
         ::Common::unordered_map<Flow::Block*, Node> local_labels;
@@ -520,6 +513,73 @@ private:
                 break;
             }
         }
+    }
+
+    /// What inlining every call of a function puts in the tree.
+    struct Inlined {
+        u64 blocks{};   ///< Its blocks and those of the calls in it, at most the budget plus one.
+        size_t depth{}; ///< How deep calls nest in it.
+        bool done{};
+    };
+
+    /// Checks the calls before any is inlined. A call is built by inlining the function it calls,
+    /// at each call, so the tree has a copy of a function for every path of calls that reaches it.
+    /// Refused, as programs inlining can't build:
+    /// - A function that calls itself, directly or through others: it would be inlined without
+    ///   end.
+    /// - Calls nested deeper than MaxCallDepth: the inlining recurses once per level.
+    /// - More blocks than MaxInlinedBlocks: functions calling the same functions from several
+    ///   places multiply the copies with each level, so a short program can make an exponential
+    ///   tree. A program inlined into no more blocks than it has, as one without calls, is never
+    ///   refused for its size.
+    void CheckCalls(Flow::CFG& cfg) {
+        const std::span<Flow::Function> functions{cfg.Functions()};
+        u64 program_blocks{};
+        for (const Flow::Function& function : functions) {
+            program_blocks += function.blocks.size();
+        }
+        const u64 budget{std::max(program_blocks, MaxInlinedBlocks)};
+        std::vector<Inlined> inlined(functions.size());
+        std::vector<size_t> active;
+        const u64 blocks{CheckCalls(functions, 0, budget, inlined, active)};
+        if (blocks > budget) {
+            throw NotImplementedException("Inlining the calls into more than {} blocks", budget);
+        }
+        g_checked_blocks = blocks;
+    }
+
+    /// Walks the calls of functions[id] as BuildTree inlines them, each function once. active
+    /// holds the functions being walked, the entry function first. Returns the blocks of the
+    /// function with its calls inlined, at most budget + 1.
+    u64 CheckCalls(std::span<Flow::Function> functions, size_t id, u64 budget,
+                   std::vector<Inlined>& inlined, std::vector<size_t>& active) {
+        const Flow::Function& function{functions[id]};
+        if (std::ranges::find(active, id) != active.end()) {
+            throw NotImplementedException("Recursive call to the function at {:#x}",
+                                          function.entrypoint.Offset());
+        }
+        // The entry function is at depth 0: the calls nested in it follow.
+        if (active.size() + inlined[id].depth > MaxCallDepth) {
+            throw NotImplementedException("A call nested deeper than {}", MaxCallDepth);
+        }
+        if (inlined[id].done) {
+            return inlined[id].blocks;
+        }
+        active.push_back(id);
+        u64 blocks{function.blocks.size()};
+        size_t depth{0};
+        for (const Flow::Block& block : function.blocks) {
+            if (block.end_class != Flow::EndClass::Call) {
+                continue;
+            }
+            const size_t call{block.function_call};
+            blocks =
+                std::min(blocks + CheckCalls(functions, call, budget, inlined, active), budget + 1);
+            depth = std::max(depth, inlined[call].depth + 1);
+        }
+        active.pop_back();
+        inlined[id] = Inlined{.blocks = blocks, .depth = depth, .done = true};
+        return blocks;
     }
 
     void UpdateTreeUp(Statement* tree) {
@@ -673,9 +733,13 @@ private:
     Statement root_stmt{FunctionTag{}};
     bool converge_exits{};
     std::optional<Node> exit_label;
-    /// The functions being inlined, outermost first.
-    std::vector<const Flow::Function*> active_calls;
     static constexpr size_t MaxCallDepth{64};
+    /// The most blocks inlining may give the tree, unless the program has more blocks of its own.
+    /// Measured on a release build, an inlined block costs about 13 to 14 KB to translate, on
+    /// three shapes of calls, so this caps one translation's inlining at about 1.8 GB, which a
+    /// machine with 8 to 16 GB and several translation threads can still afford. It is a size
+    /// chosen for memory, not taken from real programs.
+    static constexpr u64 MaxInlinedBlocks{u64{1} << 17};
 };
 
 [[nodiscard]] Statement* TryFindForwardBlock(Statement& stmt) {
@@ -1046,14 +1110,25 @@ private:
 IR::AbstractSyntaxList BuildASL(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
                                 Environment& env, Flow::CFG& cfg,
                                 const HostTranslateInfo& host_info) {
-    ObjectPool<Statement> stmt_pool{64};
-    const Stage stage{env.ShaderStage()};
-    GotoPass goto_pass{cfg, stmt_pool, stage == Stage::Task || stage == Stage::Mesh};
-    Statement& root{goto_pass.RootStatement()};
-    IR::AbstractSyntaxList syntax_list;
-    TranslatePass{inst_pool, block_pool, stmt_pool, env, root, syntax_list, host_info};
-    stmt_pool.ReleaseContents();
-    return syntax_list;
+    try {
+        ObjectPool<Statement> stmt_pool{64};
+        const Stage stage{env.ShaderStage()};
+        GotoPass goto_pass{cfg, stmt_pool, stage == Stage::Task || stage == Stage::Mesh};
+        Statement& root{goto_pass.RootStatement()};
+        IR::AbstractSyntaxList syntax_list;
+        TranslatePass{inst_pool, block_pool, stmt_pool, env, root, syntax_list, host_info};
+        stmt_pool.ReleaseContents();
+        return syntax_list;
+    } catch (...) {
+        // A refused program has no tree, wherever building it stopped.
+        g_checked_blocks = 0;
+        g_structured_blocks = 0;
+        throw;
+    }
+}
+
+StructuredBlocks LastStructuredBlocks() {
+    return StructuredBlocks{.checked = g_checked_blocks, .built = g_structured_blocks};
 }
 
 } // namespace Shader::Maxwell

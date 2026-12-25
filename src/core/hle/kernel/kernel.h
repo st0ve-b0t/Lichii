@@ -105,11 +105,17 @@ public:
     /// Sets if emulation is multicore or single core, must be set before Initialize
     void SetMulticore(bool is_multicore);
 
-    /// Resets the kernel to a clean slate for use.
+    /// Resets the kernel to a clean slate for use. Fails, with the kernel left as before it, when
+    /// the host can't commit the memory the kernel writes itself (Windows out of commit) or a
+    /// system memory allocation fails.
     Result Initialize();
 
-    /// Clears all resources in use by the kernel instance.
-    void Shutdown();
+    /// Clears all resources in use by the kernel instance. If a thread that exited doesn't finish
+    /// within 5 seconds, it returns false and clears nothing, as that thread still uses it all.
+    bool Shutdown();
+
+    /// Shuts down now if the last Shutdown returned false. Returns false if it still can't.
+    bool FinishShutdown();
 
     /// Close all active services in use by the kernel instance.
     void CloseServices();

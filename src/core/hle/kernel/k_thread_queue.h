@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
 
@@ -24,6 +26,11 @@ public:
     virtual void NotifyAvailable(KernelCore& kernel, KThread* waiting_thread, KSynchronizationObject* signaled_object, Result wait_result);
     virtual void EndWait(KernelCore& kernel, KThread* waiting_thread, Result wait_result);
     virtual void CancelWait(KernelCore& kernel, KThread* waiting_thread, Result wait_result, bool cancel_timer_task);
+
+    /// The objects a thread in this queue waits for the first of, for a debugger.
+    virtual std::span<KSynchronizationObject* const> GetObjectsForDebugging() const {
+        return {};
+    }
 
 private:
     KHardwareTimer* m_hardware_timer{};

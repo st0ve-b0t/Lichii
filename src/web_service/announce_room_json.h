@@ -16,6 +16,12 @@
 namespace WebService {
 
 /**
+ * Parses a /lobby reply into a room list. A reply that is not the expected JSON (a proxy or
+ * error page, a truncated body) logs and yields an empty list instead of throwing.
+ */
+AnnounceMultiplayerRoom::RoomList ParseRoomListReply(const std::string& reply);
+
+/**
  * Implementation of AnnounceMultiplayerRoom::Backend that (de)serializes room information into/from
  * JSON, and submits/gets it to/from the Lichii web service
  */

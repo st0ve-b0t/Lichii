@@ -40,6 +40,9 @@ const float MOTION_COST = 0.002;
 // In the refinement, prefer the motion the coarser level predicted for this pixel, so flat areas
 // (sky) follow their surroundings instead of matching noise.
 const float PREDICTOR_COST = 0.01;
+// Pixels up to which that preference grows against small motion. Without a limit, a coarser level
+// that matched the next step of a staircase or menu grid outweighs the true, smaller motion.
+const float PREDICTOR_LIMIT = 4.0;
 // Per-tap difference cap, so a few mismatched taps (a static HUD edge in the block) cannot
 // outweigh the rest of the block.
 const float TAP_LIMIT = 0.1;
@@ -122,7 +125,7 @@ void main() {
         const ivec2 coarse = p / 2;
         coarse_cell = texelFetch(CoarseMotion, clamp(coarse, ivec2(0), coarse_last), 0);
         const ivec2 own = ivec2(round(coarse_cell.rg * 2.0));
-        best_cost += PREDICTOR_COST * length(vec2(own));
+        best_cost += PREDICTOR_COST * min(length(vec2(own)), PREDICTOR_LIMIT);
         const ivec2 neighbours[6] = ivec2[](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1),
                                             ivec2(0, 1), ivec2(0, 0));
         for (int n = 0; n < 6; ++n) {
@@ -138,7 +141,9 @@ void main() {
                 for (int x = -radius; x <= radius; ++x) {
                     const ivec2 d = predictor + ivec2(x, y);
                     const float raw = Cost(p, d, last);
-                    const float cost = raw + PREDICTOR_COST * length(vec2(d - own));
+                    const float from_own =
+                        min(length(vec2(d - own)), PREDICTOR_LIMIT + length(vec2(d)));
+                    const float cost = raw + PREDICTOR_COST * from_own;
                     if (cost < best_cost) {
                         best_cost = cost;
                         best_raw = raw;

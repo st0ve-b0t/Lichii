@@ -322,8 +322,7 @@ void EmitX64::EmitVectorSetElement32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
-    // From Lichii #3673 by Headchii.
-    if (code.lean_scalar_fp && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {
+    if (code.HasHostFeature(HostFeature::AVX) && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {
         auto const vec = ctx.reg_alloc.UseXmm(code, args[0]);
         auto const elem = ctx.reg_alloc.UseXmm(code, args[2]);
         auto const result = ctx.reg_alloc.ScratchXmm(code);
@@ -354,8 +353,7 @@ void EmitX64::EmitVectorSetElement64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
-    // From Lichii #3673 by Headchii.
-    if (code.lean_scalar_fp && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {
+    if (code.HasHostFeature(HostFeature::AVX) && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {
         auto const vec = ctx.reg_alloc.UseXmm(code, args[0]);
         auto const elem = ctx.reg_alloc.UseXmm(code, args[2]);
         auto const result = ctx.reg_alloc.ScratchXmm(code);

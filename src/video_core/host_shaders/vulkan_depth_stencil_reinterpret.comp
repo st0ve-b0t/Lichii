@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// ReinterpretImage staging for D32_FLOAT_S8_UINT aliases.
+//
+// VkBufferImageCopy addresses the depth aspect of D32_FLOAT_S8_UINT as a tightly packed 4-byte
+// plane, while the format's texel block (and every colour alias of it) is 8 bytes: [depth,
+// stencil, padding]. Expand the staged depth plane into 8-byte texels [depth, 0] (expand != 0),
+// or extract the depth words back out of the 8-byte texels (expand == 0).
+
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer InputWords {
+    uint input_words[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutputWords {
+    uint output_words[];
+};
+
+layout(push_constant) uniform Parameters {
+    uint texels;
+    uint expand;
+} params;
+
+void main() {
+    uint first = 4u * gl_GlobalInvocationID.x;
+    if (first >= params.texels) {
+        return;
+    }
+    uint count = min(4u, params.texels - first);
+    if (params.expand != 0u) {
+        for (uint lane = 0u; lane < count; ++lane) {
+            output_words[2u * (first + lane) + 0u] = input_words[first + lane];
+            output_words[2u * (first + lane) + 1u] = 0u;
+        }
+    } else {
+        for (uint lane = 0u; lane < count; ++lane) {
+            output_words[first + lane] = input_words[2u * (first + lane)];
+        }
+    }
+}

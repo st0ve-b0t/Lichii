@@ -129,7 +129,7 @@ void CaptureCommand::Dump([[maybe_unused]] const AudioRenderer::CommandListProce
 void CaptureCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
     if (effect_enabled) {
         auto input_buffer{
-            processor.mix_buffers.subspan(input * processor.sample_count, processor.sample_count)};
+            processor.GetMixBuffer(input)};
         WriteAuxBufferDsp(*processor.memory, send_buffer_info, send_buffer, count_max, input_buffer,
                           processor.sample_count, write_offset, update_count);
     } else {

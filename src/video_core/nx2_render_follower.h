@@ -79,10 +79,24 @@ public:
         return pushed != played.load(std::memory_order_acquire);
     }
 
+    /// Sample of the waits inside one Wait or Lend (EDEN_NX2_LEND_STATS). `ns` is time spent
+    /// after the first readiness check failed. `called_atomic_wait` is whether any of those
+    /// waits reached `atomic::wait`.
+    struct WaitSample {
+        u64 ns{};
+        bool waited{};
+        bool called_atomic_wait{};
+    };
+
     /// Waits until R played every packet. Returns whether E parked.
     bool Wait() {
-        return EngineWait([&] { return played.load(std::memory_order_acquire) == pushed; }) ==
-               Waited::Parked;
+        return WaitImpl<false>(nullptr);
+    }
+
+    /// As Wait(), and fills `sample` with the waits that did not end at once.
+    bool Wait(WaitSample& sample) {
+        sample = {};
+        return WaitImpl<true>(&sample);
     }
 
     /// Posts a packet for the ring position "position": R calls it once, then destroys it.
@@ -123,20 +137,14 @@ public:
     /// Runs call(argument) on R once R played every earlier packet, E waiting meanwhile. An
     /// exception the call throws is rethrown here. Returns whether E parked.
     bool Lend(u64 position, void (*call)(void*), void* argument) {
-        constexpr u32 bytes = static_cast<u32>(PacketBytes(sizeof(void*)));
-        std::byte* at;
-        Reserve(bytes, at);
-        std::memcpy(at + sizeof(Header), &argument, sizeof(argument));
-        Commit(at, bytes, Kind::Lent, call, position);
-        const u64 number = pushed;
-        const bool parked = EngineWait([&] {
-                                return played.load(std::memory_order_acquire) >= number;
-                            }) == Waited::Parked;
-        if (lent_error) {
-            Common::CrashRecord::SetOutOfMemory(lent_out_of_memory);
-            std::rethrow_exception(std::exchange(lent_error, nullptr));
-        }
-        return parked;
+        return LendImpl<false>(position, call, argument, nullptr);
+    }
+
+    /// As Lend(), and fills `sample` with reservation and completion waits that did not end at
+    /// once, including the completion wait of a callback that throws.
+    bool Lend(u64 position, void (*call)(void*), void* argument, WaitSample& sample) {
+        sample = {};
+        return LendImpl<true>(position, call, argument, &sample);
     }
 
     /// The last packet: PlayNext returns Kind::Stop for it. It holds no position (Floor).
@@ -268,18 +276,46 @@ private:
                                   : static_cast<size_t>(index % capacity);
     }
 
+    template <bool Measure>
+    bool WaitImpl(WaitSample* sample) {
+        return EngineWait<Measure>(
+                   [&] { return played.load(std::memory_order_acquire) == pushed; }, sample) ==
+               Waited::Parked;
+    }
+
+    template <bool Measure>
+    bool LendImpl(u64 position, void (*call)(void*), void* argument, WaitSample* sample) {
+        constexpr u32 bytes = static_cast<u32>(PacketBytes(sizeof(void*)));
+        std::byte* at;
+        Reserve<Measure>(bytes, at, sample);
+        std::memcpy(at + sizeof(Header), &argument, sizeof(argument));
+        Commit(at, bytes, Kind::Lent, call, position);
+        const u64 number = pushed;
+        const bool parked = EngineWait<Measure>(
+                                [&] { return played.load(std::memory_order_acquire) >= number; },
+                                sample) == Waited::Parked;
+        if (lent_error) {
+            Common::CrashRecord::SetOutOfMemory(lent_out_of_memory);
+            std::rethrow_exception(std::exchange(lent_error, nullptr));
+        }
+        return parked;
+    }
+
     /// E: room for a packet of "bytes" at the write position, after a pad when the tail is short.
-    bool Reserve(u32 bytes, std::byte*& at) {
+    template <bool Measure = false>
+    bool Reserve(u32 bytes, std::byte*& at, WaitSample* sample = nullptr) {
         ASSERT(bytes <= capacity);
         bool waited = false;
         const u64 offset = RingOffset(write);
         if (offset + bytes > capacity) {
             const u64 pad = capacity - offset;
             if (write + pad - freed_cache > capacity) {
-                waited |= RoomWait([&] {
-                    freed_cache = freed.load(std::memory_order_acquire);
-                    return write + pad - freed_cache <= capacity;
-                });
+                waited |= RoomWait<Measure>(
+                    [&] {
+                        freed_cache = freed.load(std::memory_order_acquire);
+                        return write + pad - freed_cache <= capacity;
+                    },
+                    sample);
             }
             const Header header{static_cast<u32>(pad), Kind::Pad, 0, 0, nullptr};
             std::memcpy(Base() + offset, &header, sizeof(header));
@@ -289,15 +325,17 @@ private:
             ++wraps;
         }
         if (!ahead) {
-            waited |= EngineWait([&] {
-                          return played.load(std::memory_order_acquire) == pushed;
-                      }) != Waited::No;
+            waited |= EngineWait<Measure>(
+                          [&] { return played.load(std::memory_order_acquire) == pushed; },
+                          sample) != Waited::No;
         }
         if (write + bytes - freed_cache > capacity) [[unlikely]] {
-            waited |= RoomWait([&] {
-                freed_cache = freed.load(std::memory_order_acquire);
-                return write + bytes - freed_cache <= capacity;
-            });
+            waited |= RoomWait<Measure>(
+                [&] {
+                    freed_cache = freed.load(std::memory_order_acquire);
+                    return write + bytes - freed_cache <= capacity;
+                },
+                sample);
         }
         at = Base() + RingOffset(write);
         return waited;
@@ -322,19 +360,8 @@ private:
         WakeRender();
     }
 
-    template <typename Ready>
-    bool RoomWait(Ready&& ready) {
-        const CriticalPath::WaitScope waiting{CriticalPath::Site::BackRoom};
-        const bool waited = EngineWait(ready) != Waited::No;
-        room_waits += waited ? 1 : 0;
-        return waited;
-    }
-
-    template <typename Ready>
-    Waited EngineWait(Ready&& ready) {
-        if (ready()) {
-            return Waited::No;
-        }
+    template <bool Measure, typename Ready>
+    Waited EngineWaitPending(Ready& ready, [[maybe_unused]] WaitSample* sample) {
         if (Poll(ready, engine_spin)) {
             return Waited::Polled;
         }
@@ -345,10 +372,40 @@ private:
             if (ready()) {
                 break;
             }
+            if constexpr (Measure) {
+                sample->called_atomic_wait = true;
+            }
             e_wake.wait(seen, std::memory_order_seq_cst);
         }
         e_waiting.store(false, std::memory_order_relaxed);
         return Waited::Parked;
+    }
+
+    template <bool Measure = false, typename Ready>
+    Waited EngineWait(Ready&& ready, WaitSample* sample = nullptr) {
+        if (ready()) {
+            return Waited::No;
+        }
+        if constexpr (Measure) {
+            const auto begin = std::chrono::steady_clock::now();
+            const auto result = EngineWaitPending<true>(ready, sample);
+            sample->waited = true;
+            sample->ns += static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - begin)
+                    .count());
+            return result;
+        } else {
+            return EngineWaitPending<false>(ready, nullptr);
+        }
+    }
+
+    template <bool Measure, typename Ready>
+    bool RoomWait(Ready&& ready, WaitSample* sample) {
+        const CriticalPath::WaitScope waiting{CriticalPath::Site::BackRoom};
+        const bool waited = EngineWait<Measure>(ready, sample) != Waited::No;
+        room_waits += waited ? 1 : 0;
+        return waited;
     }
 
     bool RenderWait(std::atomic<bool>* wake_flag, void (*before_sleep)(void*),

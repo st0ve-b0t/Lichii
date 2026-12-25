@@ -5,13 +5,17 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 #include "common/intrusive_list.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
@@ -35,6 +39,37 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
 
 class RealVfsFile;
 class RealVfsDirectory;
+
+// State shared between a RealVfsFilesystem and every file it hands out. The
+// filesystem owns one reference and each RealVfsFile holds another, so the
+// block stays valid until the last file using it is gone, even when a file
+// outlives its filesystem (see Lichii #1673). `alive` flips to false when the
+// filesystem is destroyed; afterwards files keep using already-open handles
+// but stop mutating the reference lists, cache and observer list, and
+// operations that need the filesystem itself fail cleanly.
+struct RealVfsSharedState {
+    explicit RealVfsSharedState(std::size_t max_open_files_) : max_open_files(max_open_files_) {}
+
+    using ReferenceListType = Common::IntrusiveListBaseTraits<FileReference>::ListType;
+    struct CacheEntry {
+        std::weak_ptr<VfsFile> file;
+        FileReference* reference;
+    };
+    using FileCache = std::map<std::string, CacheEntry, std::less<>>;
+    FileCache cache;
+    struct WritebackObserver {
+        std::string path;
+        std::weak_ptr<std::atomic_bool> failed;
+    };
+    std::vector<WritebackObserver> writeback_observers;
+    ReferenceListType open_references;
+    ReferenceListType closed_references;
+    std::mutex list_lock;
+    std::condition_variable reads_cv;
+    const std::size_t max_open_files;
+    std::size_t num_open_files{};
+    std::atomic_bool alive{true};
+};
 
 class RealVfsFilesystem : public VfsFilesystem {
 public:
@@ -62,31 +97,13 @@ public:
     bool DeleteDirectory(std::string_view path) override;
 
 private:
-    using ReferenceListType = Common::IntrusiveListBaseTraits<FileReference>::ListType;
-    struct CacheEntry {
-        std::weak_ptr<VfsFile> file;
-        FileReference* reference;
-    };
-    using FileCache = std::map<std::string, CacheEntry, std::less<>>;
-    FileCache cache;
-    struct WritebackObserver {
-        std::string path;
-        std::weak_ptr<std::atomic_bool> failed;
-    };
-    std::vector<WritebackObserver> writeback_observers;
-    ReferenceListType open_references;
-    ReferenceListType closed_references;
-    std::mutex list_lock;
-    std::condition_variable reads_cv;
-    const std::size_t max_open_files;
-    size_t num_open_files{};
-    // TODO: Workaround for improper dtor() ordering on clang + FreeBSD
-    bool in_dtor = false;
+    std::shared_ptr<RealVfsSharedState> state;
 
 private:
     friend class RealVfsFile;
-    void RefreshReferenceLocked(FileReference& reference, OpenMode perms);
-    void DropReference(FileReference& reference);
+    static void RefreshReferenceLocked(RealVfsSharedState& state, FileReference& reference,
+                                       OpenMode perms);
+    static void DropReference(RealVfsSharedState& state, FileReference& reference);
 
 private:
     friend class RealVfsDirectory;
@@ -95,16 +112,19 @@ private:
 
 private:
     VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms);
-    bool RenameFileLocked(std::unique_lock<std::mutex>& lk, const std::string& old_path,
-                          const std::string& new_path);
+    static bool RenameFileLocked(RealVfsSharedState& state, std::unique_lock<std::mutex>& lk,
+                                 const std::string& old_path, const std::string& new_path);
     Result DeleteFileWithResult(std::string_view path);
-    void DetachReferenceLocked(FileCache::iterator entry);
-    void CloseCachedReferenceLocked(std::unique_lock<std::mutex>& lk, const std::string& path);
-    void CloseReferenceLocked(FileReference& reference);
-    void CloseFileLocked(FileReference& reference);
-    void EvictSingleReferenceLocked();
-    void InsertReferenceIntoListLocked(FileReference& reference);
-    void RemoveReferenceFromListLocked(FileReference& reference);
+    static void DetachReferenceLocked(RealVfsSharedState& state,
+                                      RealVfsSharedState::FileCache::iterator entry);
+    static void CloseCachedReferenceLocked(RealVfsSharedState& state,
+                                           std::unique_lock<std::mutex>& lk,
+                                           const std::string& path);
+    static void CloseReferenceLocked(RealVfsSharedState& state, FileReference& reference);
+    static void CloseFileLocked(RealVfsSharedState& state, FileReference& reference);
+    static void EvictSingleReferenceLocked(RealVfsSharedState& state);
+    static void InsertReferenceIntoListLocked(RealVfsSharedState& state, FileReference& reference);
+    static void RemoveReferenceFromListLocked(RealVfsSharedState& state, FileReference& reference);
 };
 
 // An implementation of VfsFile that represents a file on the user's computer.
@@ -113,7 +133,8 @@ class RealVfsFile : public VfsFile {
     friend class RealVfsFilesystem;
 
 public:
-    RealVfsFile(RealVfsFilesystem& base, std::unique_ptr<FileReference> reference, OpenMode perms);
+    RealVfsFile(RealVfsFilesystem& base, std::shared_ptr<RealVfsSharedState> state,
+                std::unique_ptr<FileReference> reference, OpenMode perms);
     ~RealVfsFile() override;
 
     std::string GetName() const override;
@@ -130,6 +151,7 @@ public:
 private:
 
     RealVfsFilesystem& base;
+    std::shared_ptr<RealVfsSharedState> state;
     std::unique_ptr<FileReference> reference;
     OpenMode perms;
 };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -139,12 +140,13 @@ Profile MakeProfile() {
 std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
                              Profile profile = MakeProfile(), bool lane_id = false,
                              bool culled = false, const MeshInfo& mesh = TriangleMesh(),
-                             u32 task_payload_stride = 0) {
+                             u32 task_payload_stride = 0, u32 shared_memory_size = 0) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::Program program;
     program.stage = stage;
     program.workgroup_size = {32, 1, 1};
+    program.shared_memory_size = shared_memory_size;
     program.blocks = {&block};
     program.post_order_blocks = {&block};
     program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
@@ -188,6 +190,36 @@ std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
     }
     Backend::Bindings bindings;
     return SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
+}
+
+struct WorkgroupVariables {
+    std::size_t block{};
+    std::size_t plain{};
+};
+
+/// How many Workgroup variables point to a struct decorated with Block, and how many do not
+WorkgroupVariables CountWorkgroupVariables(const std::vector<u32>& code) {
+    const std::vector<Instruction> instructions{Instructions(code)};
+    std::unordered_set<u32> blocks;
+    std::unordered_map<u32, u32> workgroup_pointees;
+    for (const Instruction& inst : instructions) {
+        if (inst.op == spv::Op::OpDecorate &&
+            inst.operands[1] == static_cast<u32>(spv::Decoration::Block)) {
+            blocks.insert(inst.operands[0]);
+        } else if (inst.op == spv::Op::OpTypePointer &&
+                   inst.operands[1] == static_cast<u32>(spv::StorageClass::Workgroup)) {
+            workgroup_pointees.emplace(inst.operands[0], inst.operands[2]);
+        }
+    }
+    WorkgroupVariables result;
+    for (const Instruction& inst : instructions) {
+        if (inst.op == spv::Op::OpVariable &&
+            inst.operands[2] == static_cast<u32>(spv::StorageClass::Workgroup)) {
+            ++(blocks.contains(workgroup_pointees.at(inst.operands[0])) ? result.block
+                                                                        : result.plain);
+        }
+    }
+    return result;
 }
 
 void RequireNoMeshShading(const std::vector<u32>& code) {
@@ -809,4 +841,37 @@ TEST_CASE("Mesh fallback initialization preserves entry-block phi predecessors",
     }
     CHECK(entry_branches_to_merge);
     CHECK(phi_uses_entry);
+}
+
+TEST_CASE("Mesh stages with shared memory keep every Workgroup variable plain or every one a Block",
+          "[video_core][spirv][mesh_fallback][mesh_workgroup_block]") {
+    // With WorkgroupMemoryExplicitLayoutKHR, every Workgroup variable must point to a Block struct,
+    // or none may. Mesh programs keep their output regions in plain Workgroup arrays, natively and
+    // as compute, and a task program run as compute keeps its payload in one; their 64 bytes of
+    // shared memory must stay plain too.
+    Profile profile{MakeProfile()};
+    profile.support_explicit_workgroup_layout = true;
+    const std::vector<std::pair<Stage, bool>> programs{
+        {Stage::Mesh, false}, {Stage::Mesh, true}, {Stage::Task, true}};
+    for (const auto& [stage, as_compute] : programs) {
+        CAPTURE(static_cast<u32>(stage), as_compute);
+        const std::vector<u32> code{EmitProgram(stage, as_compute, as_compute, profile, false,
+                                                false, TriangleMesh(), 0, 64)};
+        const WorkgroupVariables variables{CountWorkgroupVariables(code)};
+        const bool explicit_layout{
+            HasCapability(code, spv::Capability::WorkgroupMemoryExplicitLayoutKHR)};
+        CAPTURE(explicit_layout, variables.block, variables.plain);
+        REQUIRE(variables.block + variables.plain > 1);
+        if (explicit_layout) {
+            CHECK((variables.block == 0 || variables.plain == 0));
+        }
+    }
+    // A native task program has no plain Workgroup variable (its payload is in
+    // TaskPayloadWorkgroupEXT) and keeps the explicit layout.
+    const std::vector<u32> task{
+        EmitProgram(Stage::Task, false, false, profile, false, false, TriangleMesh(), 0, 64)};
+    const WorkgroupVariables variables{CountWorkgroupVariables(task)};
+    CHECK(HasCapability(task, spv::Capability::WorkgroupMemoryExplicitLayoutKHR));
+    CHECK(variables.block > 0);
+    CHECK(variables.plain == 0);
 }

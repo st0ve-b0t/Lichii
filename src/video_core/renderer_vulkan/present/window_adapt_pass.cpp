@@ -17,15 +17,19 @@
 
 namespace Vulkan {
 
-WindowAdaptPass::WindowAdaptPass(const Device& device, VkFormat frame_format, vk::Sampler&& sampler_, vk::ShaderModule&& fragment_shader_)
+WindowAdaptPass::WindowAdaptPass(const Device& device, VkFormat frame_format, vk::Sampler&& sampler_, vk::ShaderModule&& fragment_shader_, vk::ShaderModule&& reduce_shader_)
     : sampler(std::move(sampler_))
     , fragment_shader(std::move(fragment_shader_))
+    , reduce_shader(std::move(reduce_shader_))
 {
     CreateDescriptorSetLayout(device);
     CreatePipelineLayout(device);
     CreateVertexShader(device);
     CreateRenderPass(device, frame_format);
-    CreatePipelines(device);
+    pipelines = CreatePipelines(device, fragment_shader);
+    if (reduce_shader) {
+        reduce_pipelines = CreatePipelines(device, reduce_shader);
+    }
 }
 
 WindowAdaptPass::~WindowAdaptPass() = default;
@@ -49,22 +53,24 @@ void WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, S
 
     auto layer_it = layers.begin();
     for (size_t i = 0; i < layer_count; i++) {
+        const bool reduce =
+            layer_it->ConfigureDraw(device, &push_constants[i], &descriptor_sets[i], rasterizer,
+                                    *sampler, image_index, configs[i], layout, output);
+        layer_it++;
+
+        const Pipelines& layer_pipelines = reduce && reduce_shader ? reduce_pipelines : pipelines;
         switch (configs[i].blending) {
         case Tegra::BlendMode::Opaque:
         default:
-            graphics_pipelines[i] = *opaque_pipeline;
+            graphics_pipelines[i] = *layer_pipelines.opaque;
             break;
         case Tegra::BlendMode::Premultiplied:
-            graphics_pipelines[i] = *premultiplied_pipeline;
+            graphics_pipelines[i] = *layer_pipelines.premultiplied;
             break;
         case Tegra::BlendMode::Coverage:
-            graphics_pipelines[i] = *coverage_pipeline;
+            graphics_pipelines[i] = *layer_pipelines.coverage;
             break;
         }
-
-        layer_it->ConfigureDraw(device, &push_constants[i], &descriptor_sets[i], rasterizer, *sampler,
-                                image_index, configs[i], layout, output);
-        layer_it++;
     }
 
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -94,7 +100,8 @@ void WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, S
 
         for (size_t i = 0; i < layer_count; i++) {
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipelines[i]);
-            cmdbuf.PushConstants(graphics_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
+            cmdbuf.PushConstants(graphics_pipeline_layout,
+                                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                  push_constants[i]);
             cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipeline_layout, 0,
                                       descriptor_sets[i], {});
@@ -120,7 +127,7 @@ void WindowAdaptPass::CreateDescriptorSetLayout(const Device& device) {
 
 void WindowAdaptPass::CreatePipelineLayout(const Device& device) {
     const VkPushConstantRange range{
-        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         .offset = 0,
         .size = sizeof(PresentPushConstants),
     };
@@ -144,13 +151,16 @@ void WindowAdaptPass::CreateRenderPass(const Device& device, VkFormat frame_form
     render_pass = CreateWrappedRenderPass(device, frame_format, VK_IMAGE_LAYOUT_UNDEFINED);
 }
 
-void WindowAdaptPass::CreatePipelines(const Device& device) {
-    opaque_pipeline = CreateWrappedPipeline(device, render_pass, pipeline_layout,
-                                            std::tie(vertex_shader, fragment_shader));
-    premultiplied_pipeline = CreateWrappedPremultipliedBlendingPipeline(
-        device, render_pass, pipeline_layout, std::tie(vertex_shader, fragment_shader));
-    coverage_pipeline = CreateWrappedCoverageBlendingPipeline(
-        device, render_pass, pipeline_layout, std::tie(vertex_shader, fragment_shader));
+WindowAdaptPass::Pipelines WindowAdaptPass::CreatePipelines(const Device& device,
+                                                            vk::ShaderModule& shader) {
+    return {
+        .opaque = CreateWrappedPipeline(device, render_pass, pipeline_layout,
+                                        std::tie(vertex_shader, shader)),
+        .premultiplied = CreateWrappedPremultipliedBlendingPipeline(
+            device, render_pass, pipeline_layout, std::tie(vertex_shader, shader)),
+        .coverage = CreateWrappedCoverageBlendingPipeline(device, render_pass, pipeline_layout,
+                                                          std::tie(vertex_shader, shader)),
+    };
 }
 
 } // namespace Vulkan

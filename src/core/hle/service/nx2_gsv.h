@@ -104,24 +104,16 @@
 
 namespace Service {
 
-// Creates a session served by `iface` and returns its client end. Unlike PushIpcInterface this
-// works from a domain too, for callers that want a raw session handle.
+// Creates a session served by `iface`. Unlike PushIpcInterface this works from a domain too, for
+// callers that want a raw session handle.
 template <class T>
-inline Kernel::KClientSession* CreateRawSession(Core::System& system, HLERequestContext& ctx,
-                                                std::shared_ptr<T> iface) {
+inline Result CreateRawSession(Kernel::KClientSession** out_client, Core::System& system,
+                               HLERequestContext& ctx, std::shared_ptr<T> iface) {
     auto& kernel = system.Kernel();
-    ASSERT(Kernel::GetCurrentProcess(kernel).GetResourceLimit()->Reserve(
-        kernel, Kernel::LimitableResource::SessionCountMax, 1));
-
-    auto* session = Kernel::KSession::Create(kernel);
-    session->Initialize(kernel, nullptr, 0);
-    Kernel::KSession::Register(kernel, session);
-
-    auto manager =
-        std::make_shared<SessionRequestManager>(kernel, ctx.GetManager()->GetServerManager());
+    auto& server_manager = ctx.GetManager()->GetServerManager();
+    auto manager = std::make_shared<SessionRequestManager>(kernel, server_manager);
     manager->SetSessionHandler(std::move(iface));
-    ctx.GetManager()->GetServerManager().RegisterSession(&session->GetServerSession(), manager);
-    return &session->GetClientSession();
+    R_RETURN(CreateSession(out_client, kernel, server_manager, std::move(manager)));
 }
 
 // Replies to a TIPC request with success and raw u32 data words. ResponseBuilder::Push(Result)
@@ -153,13 +145,17 @@ inline void TipcHandshake(HLERequestContext& ctx, std::string_view session) {
     TipcReplyWords(ctx, {w[2], w[3]});
 }
 
-// Replies with success and a copied handle to a new session served by `iface`.
+// Replies with a copied handle to a new session served by `iface`, or with the kernel's error and
+// no handle.
 template <class T>
 inline void ReturnRawSession(Core::System& system, HLERequestContext& ctx, std::shared_ptr<T> iface) {
-    auto* client = CreateRawSession(system, ctx, std::move(iface));
+    Kernel::KClientSession* client{};
+    const Result result = CreateRawSession(&client, system, ctx, std::move(iface));
     IPC::ResponseBuilder rb{ctx, 2, 1, 0};
-    rb.Push(ResultSuccess);
-    rb.PushCopyObjects(ctx, *client);
+    rb.Push(result);
+    // Moved, though the reply calls the handle copied: a copy keeps our reference, and the kernel
+    // session then stays in use after the game closes its handle.
+    ctx.AddMoveObject(client);
 }
 
 // Placeholder for the Switch 2 NVIDIA driver server (nn::nvsrv). It has no handlers, so every
@@ -632,8 +628,13 @@ private:
     // Signals a job slot's event once the GPU thread has run everything queued so far, as the
     // console's graphics server completes unmap jobs behind the submitted work.
     void SignalAfterGpu(u32 slot) {
+        // The session may be closed before the GPU thread gets there: the job keeps the event.
+        auto& kernel = system.Kernel();
         auto* const event = EventFor(slot);
-        system.GPU().RunInOrder([this, event] { event->Signal(system.Kernel()); });
+        event->Open(kernel);
+        const std::shared_ptr<Kernel::KEvent> kept{
+            event, [&kernel](Kernel::KEvent* e) { e->Close(kernel); }};
+        system.GPU().RunInOrder([&kernel, kept] { kept->Signal(kernel); });
     }
 
     // Sub 102: word 2 is the memory handle 101 returned, word 3 the job slot. The game frees the

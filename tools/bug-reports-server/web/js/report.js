@@ -3,7 +3,8 @@ import { filePath, get, readText, zipPath } from "./api.js";
 import { clean, h, icon } from "./dom.js";
 import { bytes, count, dayTime, plural } from "./format.js";
 import { logViewer } from "./log.js";
-import { button, buttonLink, copy, happened, iconButton, meter, openMenu, tile, time } from "./parts.js";
+import { numberRows } from "./numbers.js";
+import { button, buttonLink, copy, happened, iconButton, meter, openMenu, row, tile, time } from "./parts.js";
 import { uploadState } from "./reports.js";
 import { buildDetail, buildName, findBuild, gameName, gpuName, quote, reportKind } from "./words.js";
 
@@ -31,8 +32,6 @@ function modsText(mods) {
   return [of("update").length && "update installed", of("dlc").length && `${of("dlc").length} DLC`, of("mod").length ? `${plural(of("mod").length, "mod")} on` : "no mods"].filter(Boolean).join(", ");
 }
 
-const row = (name, value, ...below) => value && h("div", {}, h("dt", {}, name), h("dd", {}, h("span", { class: "untrusted" }, value), below.filter(Boolean).map((line) => h("span", { class: "small soft untrusted" }, line))));
-
 function summary(ctx, report) {
   const bundle = object(report.summary.bundle);
   const automatic = object(report.summary.automatic);
@@ -50,6 +49,7 @@ function summary(ctx, report) {
     row("Game", report.game ? [clean(report.game.version), modsText(report.summary.mods), STATE[report.game_state]?.toLowerCase()].filter(Boolean).join(", ") || gameName(report.game) : "No game was running", report.game && clean(report.game.program_id), mods.length > 0 && `Mods: ${mods.slice(0, 5).join(", ")}${mods.length > 5 ? ` and ${mods.length - 5} more` : ""}`),
     row("Graphics card", gpuName(report.gpu?.name) || "Unknown", [report.gpu?.driver && `Driver ${clean(report.gpu.driver)}`, report.gpu?.api && `Vulkan ${clean(report.gpu.api)}`].filter(Boolean).join(", ")),
     row("System", [clean(report.platform.os_version || report.platform.os), text(system.cpu) || text(automatic.cpu)].filter(Boolean).join(", "), [threads && `${threads} threads`, memory && `${Math.round(memory / 1024)} GiB RAM`].filter(Boolean).join(", ")),
+    numberRows(automatic),
     number(pace.frames) > 0 && number(pace.fps) !== null && row(`Last ${number(pace.seconds) ?? 10} seconds`, `${number(pace.fps).toFixed(1)} fps${number(pace.stutters) === null ? "" : `, ${plural(pace.stutters, "stutter")}`}`,
       number(pace.p99_ms) !== null && `Slowest 1% of frames take ${pace.p99_ms.toFixed(1)} ms`)));
 }

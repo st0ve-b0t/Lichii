@@ -93,11 +93,34 @@ struct InputStep {
 /// nothing before start and from the end of the last step on.
 [[nodiscard]] std::optional<HID::InjectedInput> InputAt(std::span<const InputStep> steps, u64 start,
                                                        u64 now);
+
+/// One step of input_replay: what to hold until end, counted from the start of the replay.
+struct TimedInputStep {
+    HID::InjectedInput input;
+    std::chrono::nanoseconds end;
+};
+
+/// input_replay's steps: like ParseInputStep, with seconds in place of frames. Throws
+/// std::runtime_error, naming the step, on anything it does not accept.
+[[nodiscard]] std::vector<TimedInputStep> ParseTimedInputSteps(const nlohmann::json& steps);
+
+/// The input of the step active at elapsed; nothing from the end of the last step on.
+[[nodiscard]] std::optional<HID::InjectedInput> TimedInputAt(std::span<const TimedInputStep> steps,
+                                                             std::chrono::nanoseconds elapsed);
+
 /// Guest-present intervals within [begin_ns, end_ns], using only retained ring timestamps;
 /// intervals_ms lists the last recent_limit of them. presents_ns gets the timestamps, oldest first.
 [[nodiscard]] nlohmann::json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns,
                                             double refresh_hz, size_t recent_limit = 120,
                                             std::vector<s64>* presents_ns = nullptr);
+
+/// The steady-clock time of each guest present from first_present (default: the oldest kept) to
+/// last_present (default: the newest). truncated is set when a present asked for is missing: no
+/// longer kept, or not presented yet. Safe while the game presents; throws std::runtime_error when
+/// presents overtook the read, or when the game session is not the one asked for.
+[[nodiscard]] nlohmann::json ReadFrameHistory(std::optional<u64> first_present,
+                                              std::optional<u64> last_present,
+                                              std::optional<u64> session = std::nullopt);
 
 /// A PNG and its size.
 struct Png {

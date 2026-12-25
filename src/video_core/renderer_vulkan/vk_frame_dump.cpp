@@ -947,7 +947,9 @@ void FrameDump::WriterLoop() {
             }
             if (!fallback) {
                 queue_ready.wait(lock, ready);
-            } else if (!queue_ready.wait_for(lock, std::chrono::milliseconds{250}, ready)) {
+            } else if (!queue_ready.wait_for(lock, std::chrono::milliseconds{250}, ready) ||
+                       queue.empty()) {
+                // StopWriter ends this wait too, and the fallback is written before the loop ends.
                 continue;
             }
             if (queue.empty()) {

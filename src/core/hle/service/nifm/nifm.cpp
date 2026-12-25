@@ -811,10 +811,16 @@ void IGeneralService::SetNetworkProfile(HLERequestContext& ctx) {
     const auto* np = reinterpret_cast<const NifmNetworkProfileData*>(data.data());
 
     PendingProfile prof{};
-    prof.ssid_len = np->wireless_setting_data.ssid_length;
-    std::memcpy(prof.ssid.data(), np->wireless_setting_data.ssid.data(), prof.ssid_len);
-    std::memcpy(prof.passphrase.data(), np->wireless_setting_data.passphrase.data(),
-                sizeof(prof.passphrase));
+    const auto& wireless = np->wireless_setting_data;
+    prof.ssid_len = wireless.ssid_length;
+    if (prof.ssid_len >= prof.ssid.size() || prof.ssid_len > wireless.ssid.size()) {
+        IPC::ResponseBuilder{ctx, 2}.Push(ResultInvalidInput);
+        return;
+    }
+
+    std::memcpy(prof.ssid.data(), wireless.ssid.data(), prof.ssid_len);
+    prof.ssid[prof.ssid_len] = '\0';
+    std::memcpy(prof.passphrase.data(), wireless.passphrase.data(), sizeof(prof.passphrase));
 
     {
         std::scoped_lock lk{g_profile_mtx};
@@ -939,10 +945,17 @@ void IGeneralService::GetCurrentIpAddress(HLERequestContext& ctx) {
 void IGeneralService::CreateTemporaryNetworkProfile(HLERequestContext& ctx) {
     LOG_DEBUG(Service_NIFM, "called");
 
-    ASSERT_MSG(ctx.GetReadBufferSize() == 0x17c, "SfNetworkProfileData is not the correct size");
+    // The uuid sits at offset 8 in the request buffer; a short buffer would read
+    // out of bounds and leak past-the-end bytes back to the guest.
+    constexpr std::size_t uuid_offset = 8;
+    if (!ctx.CanReadBuffer(0) || ctx.GetReadBufferSize() < uuid_offset + sizeof(u128)) {
+        IPC::ResponseBuilder{ctx, 2}.Push(ResultInvalidInput);
+        return;
+    }
+
     u128 uuid{};
-    auto buffer = ctx.ReadBuffer();
-    std::memcpy(&uuid, buffer.data() + 8, sizeof(u128));
+    const auto buffer = ctx.ReadBuffer(0);
+    std::memcpy(&uuid, buffer.data() + uuid_offset, sizeof(u128));
 
     IPC::ResponseBuilder rb{ctx, 6, 0, 1};
 

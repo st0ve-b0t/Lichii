@@ -51,8 +51,7 @@ void DepopForMixBuffersCommand::Process(const AudioRenderer::CommandListProcesso
     for (u32 index = input; index < end_index; index++) {
         const auto depop_sample{depop_buff[index]};
         if (depop_sample != 0) {
-            auto input_buffer{processor.mix_buffers.subspan(index * processor.sample_count,
-                                                            processor.sample_count)};
+            auto input_buffer{processor.GetMixBuffer(index)};
             depop_buff[index] =
                 ApplyDepopMix(input_buffer, depop_sample, decay, processor.sample_count);
         }

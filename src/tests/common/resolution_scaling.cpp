@@ -32,10 +32,10 @@ TEST_CASE("Splatoon 2 and 3 use native resolution without changing preferences",
 
     settings->UpdateRescalingInfo(0);
     CHECK(info.active);
-    CHECK(info.ScaleUp(100U) == (use_global ? 200 : 150));
+    CHECK(info.ScaleUp(100U) == (use_global ? 200U : 150U));
 
     settings->UpdateRescalingInfo(0x0400380020056000ULL);
-    CHECK(info.ScaleUp(100U) == (use_global ? 200 : 150));
+    CHECK(info.ScaleUp(100U) == (use_global ? 200U : 150U));
     settings->UpdateRescalingInfo(0x0100152000022000ULL);
-    CHECK(info.ScaleUp(100U) == (use_global ? 200 : 150));
+    CHECK(info.ScaleUp(100U) == (use_global ? 200U : 150U));
 }

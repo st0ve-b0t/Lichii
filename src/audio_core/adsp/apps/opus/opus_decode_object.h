@@ -13,6 +13,12 @@ namespace AudioCore::ADSP::OpusDecoder {
 using LibOpusDecoder = ::OpusDecoder;
 static constexpr u32 DecodeObjectMagic = 0xDEADBEEF;
 
+/// libopus takes the capacity of its PCM output in samples per channel, while the guest hands over
+/// a byte region. Passing the byte count lets a long packet write past the region.
+constexpr u64 OutputFrameCapacity(u64 output_bytes, u32 channel_count) {
+    return channel_count == 0 ? 0 : output_bytes / (u64{channel_count} * sizeof(s16));
+}
+
 class OpusDecodeObject {
 public:
     static u32 GetWorkBufferSize(u32 channel_count);

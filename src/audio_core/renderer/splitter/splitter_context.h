@@ -42,7 +42,8 @@ public:
      *
      * @param splitter_id    - Splitter index to get from.
      * @param destination_id - Destination index within the splitter.
-     * @return Pointer to the found destination. May be nullptr.
+     * @return Pointer to the found destination, or nullptr if the splitter or the
+     *         destination does not exist.
      */
     SplitterDestinationData* GetDestinationData(s32 splitter_id, s32 destination_id);
 

@@ -565,6 +565,13 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
 
         NetworkInfo info{};
         std::memcpy(&info, packet.data.data(), sizeof(NetworkInfo));
+        // Anyone on the LAN or in the room can send these, and they are only cleared when the
+        // next scan starts, so keep the table bounded.
+        constexpr std::size_t ScanResultsMax = 256;
+        if (scan_results.size() >= ScanResultsMax &&
+            scan_results.find(info.common.bssid) == scan_results.end()) {
+            break;
+        }
         scan_results.insert({info.common.bssid, info});
 
         break;

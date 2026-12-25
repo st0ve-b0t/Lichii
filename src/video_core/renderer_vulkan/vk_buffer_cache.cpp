@@ -16,6 +16,7 @@
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/renderer_vulkan/quad_index_table.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vertex_repack.h"
 
@@ -36,6 +37,12 @@ namespace {
 // Zero-filled space after each buffer on MoltenVK. Shaders declare every constant buffer at its
 // full 64 KiB and Metal validates that length from the binding offset.
 constexpr VkDeviceSize MOLTENVK_BUFFER_TAIL = 65536;
+
+/// The zeros behind the holes of joined ranges; longer holes repeat them.
+constexpr VkDeviceSize ZERO_PAGES_SIZE = 1024 * 1024;
+
+/// The most a joined texel buffer may copy for each draw when it can't alias its sources.
+constexpr VkDeviceSize MAX_TEXEL_GATHER_SIZE = 64 * 1024 * 1024;
 
 VkBufferCopy MakeBufferCopy(const VideoCommon::BufferCopy& copy) {
     return VkBufferCopy{
@@ -385,13 +392,13 @@ void Buffer::ResetUsageTracking() noexcept {
     }
 }
 
-Buffer::TexelView Buffer::View(VkDeviceSize offset, VkDeviceSize size, VkFormat format) {
-    const u64 stamp = arena->Now();
-    const auto is_free = [this](u64 last_use) { return arena->IsFree(last_use); };
-    const auto retire = [this](vk::BufferView&& handle) {
-        runtime->RetireTexelView(std::move(handle));
-    };
-    if (TexelView found = views.Find(offset, size, static_cast<u32>(format), stamp)) {
+Buffer::TexelView BufferCacheRuntime::MakeTexelView(const TexelSource& buffer, VkDeviceSize offset,
+                                                    VkDeviceSize size, VkFormat format) {
+    auto& views = *buffer.views;
+    const u64 stamp = arena.Now();
+    const auto is_free = [this](u64 last_use) { return arena.IsFree(last_use); };
+    const auto retire = [this](vk::BufferView&& handle) { RetireTexelView(std::move(handle)); };
+    if (Buffer::TexelView found = views.Find(offset, size, static_cast<u32>(format), stamp)) {
         return found;
     }
     const VkBufferUsageFlags2CreateInfoKHR sampled_usage{
@@ -400,20 +407,20 @@ Buffer::TexelView Buffer::View(VkDeviceSize offset, VkDeviceSize size, VkFormat 
         .usage = VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR,
     };
     const bool sampled_only =
-        device->IsKhrMaintenance5Supported() &&
-        !device->IsFormatSupported(format, VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT,
-                                   FormatType::Buffer);
+        device.IsKhrMaintenance5Supported() &&
+        !device.IsFormatSupported(format, VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT,
+                                  FormatType::Buffer);
     VkResult result = VK_SUCCESS;
     // A failed creation sweeps as well and retries once. Once the driver's view table is full, this
     // is the only place the views the GPU has finished get dropped; without it the failure latches
     // even after every view here is free.
     for (u32 attempt = 0;; ++attempt) {
         try {
-            auto view = device->GetLogical().CreateBufferView({
+            auto view = device.GetLogical().CreateBufferView({
                 .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
                 .pNext = sampled_only ? &sampled_usage : nullptr,
                 .flags = 0,
-                .buffer = *buffer,
+                .buffer = buffer.handle,
                 .format = format,
                 .offset = offset,
                 .range = size,
@@ -433,11 +440,11 @@ Buffer::TexelView Buffer::View(VkDeviceSize offset, VkDeviceSize size, VkFormat 
         LOG_ERROR(Render_Vulkan,
                   "vkCreateBufferView failed: VkResult={} buffer={:#x} format={} offset={} "
                   "range={} views on the buffer={}",
-                  static_cast<s32>(result), reinterpret_cast<u64>(*buffer), format, offset, size,
-                  views.Size());
+                  static_cast<s32>(result), reinterpret_cast<u64>(buffer.handle), format, offset,
+                  size, views.Size());
     }
     if (result == VK_ERROR_DEVICE_LOST) {
-        device->ReportLoss();
+        device.ReportLoss();
     }
     return {};
 }
@@ -475,8 +482,8 @@ public:
         num_indices = (std::max)(num_indices_, num_indices + num_indices / 2);
         index_type = IndexTypeFromNumElements(device, num_indices);
 
-        const u32 num_quads = GetQuadsNum(num_indices);
-        const u32 num_triangle_indices = num_quads * 6;
+        const u32 num_quads = QuadCount(num_indices, IsStrip());
+        const size_t num_triangle_indices = size_t{num_quads} * 6;
         const u32 num_first_offset_copies = 4;
         const size_t bytes_per_index = BytesPerIndex(index_type);
         const size_t size_bytes = num_triangle_indices * bytes_per_index * num_first_offset_copies;
@@ -523,14 +530,13 @@ public:
 
     void BindBuffer(u32 first) {
         const VkIndexType index_type_ = index_type;
-        const size_t sub_first_offset = static_cast<size_t>(first % 4) * GetQuadsNum(num_indices);
         const size_t offset =
-            (sub_first_offset + GetQuadsNum(first)) * 6ULL * BytesPerIndex(index_type);
+            QuadTableStart(num_indices, first, IsStrip()) * 6ULL * BytesPerIndex(index_type);
         arena.BindIndex(*buffer, offset, index_type_, false);
     }
 
 protected:
-    virtual u32 GetQuadsNum(u32 num_indices) const = 0;
+    virtual bool IsStrip() const = 0;
 
     virtual void MakeAndUpdateIndices(u8* staging_data, size_t quad_size, u32 quad, u32 first) = 0;
 
@@ -557,8 +563,8 @@ public:
     ~QuadArrayIndexBuffer() = default;
 
 private:
-    u32 GetQuadsNum(u32 num_indices_) const override {
-        return num_indices_ / 4;
+    bool IsStrip() const override {
+        return false;
     }
 
     template <typename T>
@@ -598,8 +604,8 @@ public:
     ~QuadStripIndexBuffer() = default;
 
 private:
-    u32 GetQuadsNum(u32 num_indices_) const override {
-        return num_indices_ >= 4 ? (num_indices_ - 2) / 2 : 0;
+    bool IsStrip() const override {
+        return true;
     }
 
     template <typename T>
@@ -751,9 +757,9 @@ StagingBufferRef BufferCacheRuntime::DownloadStagingBuffer(size_t size, bool def
     return staging_pool.Request(size, MemoryUsage::Download, deferred);
 }
 
-void BufferCacheRuntime::BindTexelBuffer(Buffer& buffer, u32 offset, u32 size,
+void BufferCacheRuntime::BindTexelBuffer(const TexelSource& buffer, u32 offset, u32 size,
                                          VideoCore::Surface::PixelFormat format, bool is_image) {
-    const bool is_null = buffer.IsNull();
+    const bool is_null = buffer.is_null;
     if (is_null && device.HasNullDescriptor()) {
         guest_descriptor_queue->AddTexelBuffer(VK_NULL_HANDLE, 0, 0, 0, VK_FORMAT_R8_UNORM);
         return;
@@ -766,10 +772,10 @@ void BufferCacheRuntime::BindTexelBuffer(Buffer& buffer, u32 offset, u32 size,
     const u32 texels_per_block = vkuFormatTexelsPerBlock(host_format);
     const auto alignment = device.GetTexelBufferOffsetAlignment(
         block_size % 3 == 0 ? block_size / 3 : block_size);
-    const auto buffer_size = is_null ? NullBufferSize() : buffer.SizeBytes();
+    const auto buffer_size = is_null ? NullBufferSize() : buffer.size;
     const auto view_offset = is_null ? 0u : offset;
     const bool descriptor_buffer = guest_descriptor_queue->UsesDescriptorBuffer();
-    const auto address = buffer.DeviceAddress();
+    const auto address = buffer.address;
     const auto range = ClampTexelBufferRange(view_offset, is_null ? block_size : size, buffer_size,
                                             descriptor_buffer ? 1 : alignment,
                                             block_size, texels_per_block,
@@ -795,7 +801,7 @@ void BufferCacheRuntime::BindTexelBuffer(Buffer& buffer, u32 offset, u32 size,
                                                host_format);
         return;
     }
-    const Buffer::TexelView view = buffer.View(view_offset, range, host_format);
+    const Buffer::TexelView view = MakeTexelView(buffer, view_offset, range, host_format);
     if (view.handle != VK_NULL_HANDLE) {
         guest_descriptor_queue->AddTexelBuffer(view.handle, view.stamp);
     } else {
@@ -1111,11 +1117,6 @@ bool BufferCacheRuntime::IsFree(u64 tick) {
     return scheduler.IsFree(tick);
 }
 
-void BufferCacheRuntime::Wait(u64 tick) {
-    const BufferArena::ImmediateScope immediate{arena};
-    scheduler.Wait(tick);
-}
-
 void BufferCacheRuntime::WaitSubmittedTick(u64 tick) {
     auto& master = scheduler.GetMasterSemaphore();
     if (master.IsFree(tick)) {
@@ -1403,19 +1404,39 @@ void BufferCacheRuntime::ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t si
     arena.Clear(dest_buffer, offset, size, value);
 }
 
-bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
+void BufferCacheRuntime::PushMultiRangeHole(u32 size) {
+    if (!zero_pages) {
+        zero_pages = CreateBuffer(device, memory_allocator, staging_pool,
+                                  Common::AlignUp(ZERO_PAGES_SIZE, MultiRangeBlockSize()),
+                                  SparseAlignmentFor(true));
+        arena.OutsideRenderPass();
+        arena.Fill(*zero_pages, 0, VK_WHOLE_SIZE,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    }
+    const vk::MemoryLocation location = zero_pages.Location();
+    while (size != 0) {
+        const u32 bytes = static_cast<u32>((std::min<VkDeviceSize>)(size, ZERO_PAGES_SIZE));
+        multi_range_sources.push_back(MultiRangeSource{
+            .handle = *zero_pages,
+            .memory = location.memory,
+            .memory_offset = location.offset,
+            .offset = 0,
+            .size = bytes,
+            .write_tick = 0,
+            .memory_type = location.memory_type,
+        });
+        multi_range_total += bytes;
+        size -= bytes;
+    }
+}
+
+MultiRangeRef BufferCacheRuntime::JoinMultiRange(u64 key) {
     if (multi_range_sources.empty() || multi_range_total == 0) {
-        return false;
+        return {};
     }
     const MultiRangeRef ref = multi_range_buffers.Get(device, scheduler, memory_allocator, key,
                                                      multi_range_sources, multi_range_total);
-    if (ref.handle == VK_NULL_HANDLE) {
-        return false;
-    }
-    if (is_written && !ref.sparse) {
-        return false;
-    }
-    if (ref.needs_gather) {
+    if (ref.handle != VK_NULL_HANDLE && ref.needs_gather) {
         PreCopyBarrier();
         VkDeviceSize dst_offset = 0;
         for (const MultiRangeSource& source : multi_range_sources) {
@@ -1430,7 +1451,34 @@ bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
         PostCopyBarrier();
         multi_range_buffers.MarkGathered(key);
     }
+    return ref;
+}
+
+bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
+    if (is_written && !multi_range_buffers.CanBindSparse(multi_range_sources)) {
+        return false;
+    }
+    const MultiRangeRef ref = JoinMultiRange(key);
+    if (ref.handle == VK_NULL_HANDLE || (is_written && !ref.sparse)) {
+        return false;
+    }
     guest_descriptor_queue->AddBuffer(ref.handle, ref.address, 0, ref.size);
+    return true;
+}
+
+bool BufferCacheRuntime::BindMultiRangeTextureBuffer(u64 key, u32 offset, u32 size,
+                                                     VideoCore::Surface::PixelFormat format,
+                                                     bool is_image) {
+    if (multi_range_total > MAX_TEXEL_GATHER_SIZE &&
+        !multi_range_buffers.CanBindSparse(multi_range_sources)) {
+        return false;
+    }
+    const MultiRangeRef ref = JoinMultiRange(key);
+    if (ref.handle == VK_NULL_HANDLE) {
+        return false;
+    }
+    BindTexelBuffer({ref.handle, ref.address, ref.size, false, ref.views}, offset, size, format,
+                    is_image);
     return true;
 }
 
@@ -1473,17 +1521,20 @@ void BufferCacheRuntime::BindHostUint8IndexBuffer(std::span<const u8> indices) {
 }
 
 void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count) {
-    if (count == 0) {
+    const std::optional<u32> vertices =
+        QuadTableVertices(first, count, topology == PrimitiveTopology::QuadStrip);
+    if (!vertices) {
+        // Nothing to draw (see MakeDrawParams), and the table could be empty
         ReserveNullBuffer();
         arena.BindIndex(*null_buffer, 0, VK_INDEX_TYPE_UINT32, false);
         return;
     }
 
     if (topology == PrimitiveTopology::Quads) {
-        quad_array_index_buffer->UpdateBuffer(first + count);
+        quad_array_index_buffer->UpdateBuffer(*vertices);
         quad_array_index_buffer->BindBuffer(first);
     } else if (topology == PrimitiveTopology::QuadStrip) {
-        quad_strip_index_buffer->UpdateBuffer(first + count);
+        quad_strip_index_buffer->UpdateBuffer(*vertices);
         quad_strip_index_buffer->BindBuffer(first);
     }
 }

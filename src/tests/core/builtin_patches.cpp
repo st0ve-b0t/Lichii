@@ -1880,6 +1880,40 @@ TEST_CASE("Built-in FPS Unlock still applies beside a cheat that writes its cave
     REQUIRE(WordAt(patched, AmbientHookOffset) == AmbientHookInstruction);
 }
 
+TEST_CASE("What a mod install leaves behind is not loaded as a mod", "[patch_manager]") {
+    PatchManagerTestContext context;
+    constexpr FileSys::PatchManager::BuildID TestBuildId{
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA,
+        0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x9A,
+    };
+    const auto title_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) /
+                           fmt::format("{:016X}", OtherTitleId);
+    // The layout of FrontendCommon::InstallMod.
+    const auto staging = title_dir / ".lichii-mod-install-0123456789abcdef";
+    for (const char* const mod : {"new", "previous"}) {
+        for (const char* const kind : {"exefs", "romfs", "romfslite", "romfs_ext", "cheats"}) {
+            std::filesystem::create_directories(staging / mod / kind);
+            std::ofstream{staging / mod / kind / "1122334455667788.txt"} << StoresCheat(
+                "Leftover", 0x1000, 0x1000);
+        }
+        WriteIps(staging / mod / "exefs" / fmt::format("{}.ips", Common::HexToString(TestBuildId)),
+                 BranchInstruction);
+    }
+    const auto is_listed = [&context](std::string_view name) {
+        const auto patches = context.Manager(OtherTitleId).GetPatches();
+        return std::ranges::find(patches, name, &FileSys::Patch::name) != patches.end();
+    };
+    CHECK_FALSE(is_listed(".lichii-mod-install-0123456789abcdef"));
+    CHECK(PatchMain(context, TestBuildId, NopInstruction, "main", OtherTitleId) == NopInstruction);
+    CHECK(context.Manager(OtherTitleId).CreateCheatList(TestBuildId).empty());
+
+    std::filesystem::rename(staging / "previous", title_dir / "Mod");
+    CHECK(is_listed("Mod"));
+    CHECK(PatchMain(context, TestBuildId, NopInstruction, "main", OtherTitleId) ==
+          BranchInstruction);
+    CHECK_FALSE(context.Manager(OtherTitleId).CreateCheatList(TestBuildId).empty());
+}
+
 TEST_CASE("Host redirect mods load only while the redirect is on", "[patch_manager]") {
     PatchManagerTestContext context;
     constexpr FileSys::PatchManager::BuildID TestBuildId{

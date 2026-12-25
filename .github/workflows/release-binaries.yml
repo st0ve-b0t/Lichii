@@ -149,7 +149,7 @@ jobs:
         id: version
         if: github.event_name == 'workflow_dispatch'
         env:
-          GH_TOKEN: ${{ inputs.publish_release && github.ref == 'refs/heads/nx2' && github.token || '' }}
+          GH_TOKEN: ${{ inputs.publish_release && (github.ref == 'refs/heads/nx2' || startsWith(github.ref, 'refs/heads/release/')) && github.token || '' }}
           NIGHTLY: ${{ inputs.nightly }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: python3 -B tools/ci/build_label.py >> "$GITHUB_OUTPUT"
@@ -185,10 +185,10 @@ jobs:
       # Baked into the binaries: the update checker compares release tags against it.
       LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
       LICHII_BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
-      # Report a Bug sends to this server. Runs started on nx2 get it, published or not; forks and
+      # Report a Bug sends to this server. Runs started on nx2 or release/* get it, published or not; forks and
       # other branches leave it empty, and then a report is only saved on the PC. So do scheduled
       # runs: they have no "Test build" label, so their reports would say they are stable builds.
-      LICHII_BUG_REPORT_URL: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/nx2' && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
+      LICHII_BUG_REPORT_URL: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/nx2' || startsWith(github.ref, 'refs/heads/release/')) && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content
@@ -939,7 +939,10 @@ jobs:
       - name: Build fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
         shell: bash
-        run: bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
+        # fsr4-vk links the Vulkan loader, which no other step installs for linking.
+        run: |
+          sudo apt-get install -y --no-install-recommends libvulkan-dev
+          bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
 
       - name: Save fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
@@ -1296,7 +1299,7 @@ jobs:
   archive-symbols:
     name: Archive stable symbols
     needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && !inputs.nightly && github.ref == 'refs/heads/nx2'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && !inputs.nightly && (github.ref == 'refs/heads/nx2' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write

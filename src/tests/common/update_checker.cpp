@@ -12,6 +12,12 @@
 
 namespace {
 
+// The first asset, failing the test instead of reading past an empty list.
+Common::Net::Asset First(const std::vector<Common::Net::Asset>& assets) {
+    REQUIRE_FALSE(assets.empty());
+    return assets.front();
+}
+
 Common::Net::Release MakeRelease(std::string tag, std::string filename) {
     const nlohmann::json json{
         {"tag_name", tag},
@@ -91,11 +97,11 @@ TEST_CASE("Lichii selects only the matching platform and PGO variant", "[updater
     }
     const auto selected = release.GetPlatformAssets(platform);
     REQUIRE(selected.size() == 1);
-    CHECK(selected[0].filename ==
+    CHECK(First(selected).filename ==
           "lichii-" + platform + (platform.starts_with("linux-") ? ".AppImage" : ".zip"));
-    CHECK(selected[0].url == "https://github.com");
-    CHECK(selected[0].path ==
-          "/zortos293/Lichii/releases/download/build-71/" + selected[0].filename);
+    CHECK(First(selected).url == "https://github.com");
+    CHECK(First(selected).path ==
+          "/zortos293/Lichii/releases/download/build-71/" + First(selected).filename);
     CHECK_FALSE(release.GetPlatformAssets("android-arm64").size());
     CHECK_FALSE(release.GetPlatformAssets("").size());
 }
@@ -109,14 +115,15 @@ TEST_CASE("Lichii skips releases without its asset and falls back to Linux archi
     const auto update = UpdateChecker::SelectUpdate(releases, "build-70", "linux-x86_64");
     REQUIRE(update);
     CHECK(update->tag == "build-73");
-    CHECK(update->GetPlatformAssets("linux-x86_64")[0].filename == "lichii-linux-x86_64.AppImage");
+    CHECK(First(update->GetPlatformAssets("linux-x86_64")).filename ==
+          "lichii-linux-x86_64.AppImage");
     CHECK_FALSE(UpdateChecker::SelectUpdate(releases, "build-70", "windows-x86_64"));
 
     const auto archive = UpdateChecker::SelectUpdate(releases, "build-70", "linux-x86_64-pgo",
                                                      Common::Net::LinuxPackage::Archive);
     REQUIRE(archive);
     CHECK(archive->tag == "build-71");
-    CHECK(archive->GetPlatformAssets("linux-x86_64-pgo", Common::Net::LinuxPackage::Archive)[0]
+    CHECK(First(archive->GetPlatformAssets("linux-x86_64-pgo", Common::Net::LinuxPackage::Archive))
               .filename == "lichii-linux-x86_64-pgo.tar.gz");
 }
 
@@ -124,16 +131,17 @@ TEST_CASE("PGO builds fall back to the standard asset, standard builds never get
     auto release = MakeRelease("build-71", "lichii-windows-x86_64.zip");
     const auto pgo = release.GetPlatformAssets("windows-x86_64-pgo");
     REQUIRE(pgo.size() == 1);
-    CHECK(pgo[0].name == "Standard");
-    CHECK(pgo[0].filename == "lichii-windows-x86_64.zip");
+    CHECK(First(pgo).name == "Standard");
+    CHECK(First(pgo).filename == "lichii-windows-x86_64.zip");
 
     release.assets.push_back(
         "https://github.com/zortos293/Lichii/releases/download/build-71/lichii-windows-x86_64-pgo.zip");
     const auto preferred = release.GetPlatformAssets("windows-x86_64-pgo");
     REQUIRE(preferred.size() == 1);
-    CHECK(preferred[0].name == "PGO");
-    CHECK(preferred[0].filename == "lichii-windows-x86_64-pgo.zip");
-    CHECK(release.GetPlatformAssets("windows-x86_64")[0].filename == "lichii-windows-x86_64.zip");
+    CHECK(First(preferred).name == "PGO");
+    CHECK(First(preferred).filename == "lichii-windows-x86_64-pgo.zip");
+    CHECK(First(release.GetPlatformAssets("windows-x86_64")).filename ==
+          "lichii-windows-x86_64.zip");
 
     const auto pgo_only = MakeRelease("build-72", "lichii-windows-x86_64-pgo.zip");
     CHECK(pgo_only.GetPlatformAssets("windows-x86_64").empty());
@@ -146,9 +154,9 @@ TEST_CASE("Linux installs only get the package they were installed from", "[upda
     auto release = MakeRelease("build-71", "lichii-linux-x86_64.AppImage");
     release.assets.push_back(
         "https://github.com/zortos293/Lichii/releases/download/build-71/lichii-linux-x86_64.tar.gz");
-    CHECK(release.GetPlatformAssets("linux-x86_64", Common::Net::LinuxPackage::AppImage)[0]
+    CHECK(First(release.GetPlatformAssets("linux-x86_64", Common::Net::LinuxPackage::AppImage))
               .filename == "lichii-linux-x86_64.AppImage");
-    CHECK(release.GetPlatformAssets("linux-x86_64", Common::Net::LinuxPackage::Archive)[0]
+    CHECK(First(release.GetPlatformAssets("linux-x86_64", Common::Net::LinuxPackage::Archive))
               .filename == "lichii-linux-x86_64.tar.gz");
 
     const auto appimage_only = MakeRelease("build-72", "lichii-linux-x86_64.AppImage");
@@ -174,8 +182,8 @@ TEST_CASE("Linux ARM64 PGO installs update to the newer standard package", "[upd
     CHECK(update->tag == "build-502");
     const auto assets = update->GetPlatformAssets("linux-aarch64-pgo", package);
     REQUIRE(assets.size() == 1);
-    CHECK(assets[0].name == "Standard");
-    CHECK(assets[0].filename == "lichii-linux-aarch64" + extension);
+    CHECK(First(assets).name == "Standard");
+    CHECK(First(assets).filename == "lichii-linux-aarch64" + extension);
 }
 
 TEST_CASE("Asset digest and size come from the release JSON", "[updater]") {
@@ -202,12 +210,12 @@ TEST_CASE("Asset digest and size come from the release JSON", "[updater]") {
         Common::Net::Release::FromJson(json, "https://api.github.com", "zortos293/Lichii").value();
     const auto windows = release.GetPlatformAssets("windows-x86_64");
     REQUIRE(windows.size() == 1);
-    CHECK(windows[0].sha256 == std::string(64, 'a'));
-    CHECK(windows[0].size == 1234);
+    CHECK(First(windows).sha256 == std::string(64, 'a'));
+    CHECK(First(windows).size == 1234);
     const auto appimage = release.GetPlatformAssets("linux-x86_64");
     REQUIRE(appimage.size() == 1);
-    CHECK(appimage[0].sha256.empty());
-    CHECK(appimage[0].size == 5);
+    CHECK(First(appimage).sha256.empty());
+    CHECK(First(appimage).size == 5);
     const auto archive =
         release.GetPlatformAssets("linux-x86_64", Common::Net::LinuxPackage::Archive);
     REQUIRE(archive.size() == 1);

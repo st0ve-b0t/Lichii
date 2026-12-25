@@ -48,7 +48,7 @@ the game keeps its own pass whenever DLSS is off, unavailable or fails to start.
 
 The passes are recognised by native program key (`FindOcarinaUpscalePass` in
 `src/video_core/ocarina_upscale.h`), which lowering changes leave alone. Passes no capture has
-shown the native program of yet (`ef542df87cacfe9e`, `4c1ae2fe58f30a97`, `c033c3ddc9f0897b`) are
+shown the native program of yet (`ef542df87cacfe9e`, `c033c3ddc9f0897b`) are
 matched by shader hash, and stop matching when the lowering of their program changes.
 
 - Max Resolution add-on off: the 3/4-scale pass (native program `6f9367bd41dc0b58`, shader
@@ -67,8 +67,8 @@ matched by shader hash, and stop matching when the lowering of their program cha
   untested).
 - Scaled scenes: when the game's dynamic resolution shrinks the scene (handheld, down to 854x480)
   or a DLSS render scale does (docked), it upscales with the scaled passes (native programs
-  `d8efd9f0c95abd80`, shader `03bf0ffc7d2d0bed`, and `e4cda162ff6009e2`, shader
-  `9302bc0d6d1d9bc1`; also shader `4c1ae2fe58f30a97`). Any 16:9 scene up to the pass's output
+  `d8efd9f0c95abd80`, shader `03bf0ffc7d2d0bed`, `e4cda162ff6009e2`, shader
+  `9302bc0d6d1d9bc1`, and `6093c9143ba0904d`, shader `4fc573c197e2879c`). Any 16:9 scene up to the pass's output
   size is taken: FSR/DLSS writes 1920x1080 handheld, and the 3840x2160 image above docked. When the
   scene size changes, the upscaler's images are recreated and its history starts over.
 - The game has no motion vectors or jitter. Motion comes from the scene depth reprojected
@@ -139,8 +139,10 @@ matched by shader hash, and stop matching when the lowering of their program cha
   stored 200 disables sharpening). HUD handling
   and the Max Resolution 1440p-to-4K presentation composition are shared with #606.
 - FXAA and SMAA are skipped on frames either temporal backend drew.
-- Any unexpected input, a busy frame slot, a rescaled image (resolution scale other than 1x) or
-  a failed evaluation leaves the game's pass to run. The log names the reason as
+- With a resolution setting other than 1x neither backend is used (`Ocarina temporal: off, the
+  resolution setting is not 1x`): the scene is rescaled, which the upscaler does not take.
+- Any unexpected input, a busy frame slot or a failed evaluation leaves the game's pass to run. The
+  log names the reason as
   `Ocarina temporal: the game's upscale draws frame N (reason)`.
   `EDEN_NX2_DLSS_CONTRACT_TRACE=1` logs every FSR evaluation and scheduler writeback;
   otherwise periodic evaluation/writeback messages avoid a per-frame logging cost.

@@ -323,6 +323,10 @@ private:
                          bool last_call);
     void FrontNoteUploadBatch(VideoCommon::GpuSplit& split, FrontState& state,
                               std::span<const u32> words, bool last_call);
+    /// GpuSplit::LandAcquiredReleases for the engine's own reads and writes of guest memory.
+    void LandAcquiredReleases(GPUVAddr address, u64 size);
+    /// The back, sending a release of the word that a fence operation writes.
+    void NoteFencedWord(GPUVAddr address);
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state, u32 control);
     void FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontState& state, u32 last_word);
     void FrontQmdCheck(VideoCommon::GpuSplit& split);

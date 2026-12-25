@@ -43,8 +43,8 @@ public:
     static bool IsNxArchive(const std::string& game_path);
 
     void ConvertToNx(const std::string& game_path);
-    void AddToNx(const std::string& archive_path);
-    void RemoveFromNx(const std::string& archive_path);
+    void AddToNx(const std::string& archive_path, const std::function<bool()>& prepare_write);
+    void RemoveFromNx(const std::string& archive_path, const std::function<bool()>& prepare_write);
     /// Sets the title, publisher and icon the game list shows, in place.
     void EditNxMetadata(const std::string& archive_path, const std::function<bool()>& prepare_write);
     /// Writes a new icon (JPEG or PNG bytes) into the archive, in place.
@@ -60,6 +60,9 @@ signals:
     void ConvertToNupRequested(const std::string& game_path);
     /// A metadata write ended; written is false when it failed or was cancelled.
     void MetadataWriteFinished(bool written);
+    // An in-place add/remove job reached a terminal outcome; an accepted retry does not emit
+    // it, the reader release the frontend took for the job stays held across it.
+    void InPlaceWriteFinished();
 
 private:
     struct Job;
@@ -75,7 +78,7 @@ private:
                          const FileSys::Nup::MetadataEdit& edit, const QPixmap& icon,
                          const std::function<bool()>& prepare_write);
     // Add to NX and Remove from NX: the archive's updates and DLC, to remove or add to.
-    void ManageNx(const std::string& archive_path);
+    void ManageNx(const std::string& archive_path, const std::function<bool()>& prepare_write);
     void Start(std::shared_ptr<Job> job);
     void Finished(std::shared_ptr<Job> job, int code, QString error);
     void ReplyOriginal(Job& job, const QString& text);

@@ -661,18 +661,20 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         return ReplayGpuTrace(state->system, argc, argv) ? SDL_APP_SUCCESS : SDL_APP_FAILURE;
     }
 
-    int option_index = 0;
 #ifdef _WIN32
-    int argc_w;
+    int argc_w = 0;
     auto argv_w = CommandLineToArgvW(GetCommandLineW(), &argc_w);
     if (argv_w == nullptr) {
         LOG_CRITICAL(Frontend, "Failed to get command line arguments");
         return SDL_APP_FAILURE;
     }
+    wchar_t** const matched_argv_w = argc_w == argc ? argv_w : nullptr;
 #else
-    wchar_t **argv_w = nullptr;
+    int argc_w = -1;
+    wchar_t** const matched_argv_w = nullptr;
 #endif
-    Core::LaunchParams lp = Core::ParseLaunchParams(state->system, argc, argv, argv_w);
+    Core::LaunchParams lp =
+        Core::ParseLaunchParams(state->system, argc, argv, matched_argv_w, argc_w);
 #ifdef _WIN32
     LocalFree(argv_w);
 #endif

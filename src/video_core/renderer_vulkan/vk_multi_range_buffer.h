@@ -12,6 +12,7 @@
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
+#include "video_core/buffer_cache/texel_view_cache.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -38,6 +39,8 @@ struct MultiRangeRef {
     VkDeviceSize size{};
     bool sparse{};
     bool needs_gather{};
+    /// Its texel buffer views, valid until the next Get.
+    VideoCommon::TexelViewCache<vk::BufferView>* views{};
 };
 
 class MultiRangeBufferCache final {
@@ -54,6 +57,9 @@ public:
                                     MemoryAllocator& memory_allocator, u64 key,
                                     std::span<const MultiRangeSource> sources,
                                     VkDeviceSize total);
+
+    /// Whether the sources can be aliased in place, with no copy.
+    [[nodiscard]] bool CanBindSparse(std::span<const MultiRangeSource> sources) const;
 
     void MarkGathered(u64 key);
 
@@ -76,12 +82,14 @@ private:
         vk::Buffer gathered;
         std::optional<u64> tick{};
         std::vector<MultiRangeSource> sparse_sources;
+        VideoCommon::TexelViewCache<vk::BufferView> views;
     };
 
     struct Entry {
         vk::Buffer gathered;
         SparseBuffer sparse_handle;
         std::vector<MultiRangeSource> sources;
+        VideoCommon::TexelViewCache<vk::BufferView> views;
         VkDeviceAddress address{};
         VkDeviceSize size{};
         u64 content{};
@@ -90,8 +98,6 @@ private:
     };
 
     [[nodiscard]] u64 HashContent(std::span<const MultiRangeSource> sources) const;
-
-    [[nodiscard]] bool CanBindSparse(std::span<const MultiRangeSource> sources) const;
 
     [[nodiscard]] SparseBuffer CreateSparse(const Device& device, Scheduler& scheduler,
                                             std::span<const MultiRangeSource> sources,

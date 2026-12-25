@@ -42,6 +42,7 @@ class ServerManager;
 
 namespace Kernel {
 class KAutoObject;
+class KClientSession;
 class KernelCore;
 class KHandleTable;
 class KProcess;
@@ -191,6 +192,11 @@ private:
     Kernel::KernelCore& kernel;
     Service::ServerManager& server_manager;
 };
+
+/// Creates a session served by `manager`. The caller owns the reference to its client end. Fails
+/// with the kernel's error when no session is left.
+Result CreateSession(Kernel::KClientSession** out_client, Kernel::KernelCore& kernel,
+                     ServerManager& server_manager, std::shared_ptr<SessionRequestManager> manager);
 
 /**
  * Class containing information about an in-flight IPC request being handled by an HLE service
@@ -454,6 +460,7 @@ private:
     u32 write_size{};
     u32 data_payload_offset{};
     u32 handles_offset{};
+    bool out_of_sessions{};
     u32 domain_offset{};
     bool is_deferred = false;
 };

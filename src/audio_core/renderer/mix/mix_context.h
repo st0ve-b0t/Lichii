@@ -59,6 +59,14 @@ public:
     MixInfo* GetInfo(s32 index);
 
     /**
+     * Get the mix with an id that came from the game.
+     *
+     * @param mix_id - Id of the mix.
+     * @return The mix, or nullptr if there is no such mix.
+     */
+    MixInfo* FindInfo(s32 mix_id);
+
+    /**
      * Get the final mix.
      *
      * @return The final mix.

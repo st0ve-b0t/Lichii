@@ -73,4 +73,25 @@ RealTimeClock::time_point RealTimeClock::Now() noexcept {
 #endif
 }
 
+std::chrono::nanoseconds HostSuspendedTime() noexcept {
+#ifdef __linux__
+    const auto now = [](clockid_t clock) {
+        timespec ts{};
+        clock_gettime(clock, &ts);
+        return std::chrono::seconds{ts.tv_sec} + std::chrono::nanoseconds{ts.tv_nsec};
+    };
+    // Both count from boot, but only CLOCK_BOOTTIME goes on while the host sleeps. If this thread
+    // was held up between the reads, that time would count as sleep, so read them again.
+    while (true) {
+        const auto awake = now(CLOCK_MONOTONIC);
+        const auto total = now(CLOCK_BOOTTIME);
+        if (now(CLOCK_MONOTONIC) - awake < std::chrono::milliseconds{10}) {
+            return total - awake;
+        }
+    }
+#else
+    return {};
+#endif
+}
+
 }; // namespace Common

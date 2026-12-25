@@ -58,12 +58,14 @@ static_assert(sizeof(FriendImpl) == 0x200, "FriendImpl has the wrong size");
 static_assert(offsetof(FriendImpl, presence) == 0x40);
 static_assert(offsetof(FriendImpl, is_valid) == 0x128);
 
+using Url = std::array<char, 0xA0>;
+
 // Offsets as nnSdk's Profile accessors read them.
 struct ProfileImpl {
     u64 network_user_id;
     std::array<char, 0x21> nickname;
     std::array<u8, 7> nickname_pad;
-    std::array<char, 0xA0> image_url;
+    Url image_url;
     u8 is_valid;
     std::array<u8, 0x2F> reserved;
 };
@@ -189,6 +191,23 @@ FriendImpl MakeFriend(const Common::Nextendo::Friend& entry, u64 id, u64 program
     return out;
 }
 
+// nn::friends::ImageSize is the edge in pixels (64, 128 or 256). Nextendo's image host scales the
+// picture to a size query parameter; a URL with no room for it is answered as it came.
+Url SizedImageUrl(const Url& url, s32 image_size) {
+    const std::string_view text{url.begin(), std::ranges::find(url, '\0')};
+    if (text.empty() || image_size <= 0) {
+        return url;
+    }
+    const auto sized =
+        fmt::format("{}{}size={}", text, text.find('?') == text.npos ? '?' : '&', image_size);
+    if (sized.size() >= url.size()) {
+        return url;
+    }
+    Url out{};
+    CopyString(out, sized);
+    return out;
+}
+
 std::vector<u64> RequestedIds(HLERequestContext& ctx) {
     std::vector<u64> ids;
     if (ctx.CanReadBuffer(0)) {
@@ -229,8 +248,8 @@ public:
             {10700, &IFriendService::GetPlayHistoryRegistrationKey, "GetPlayHistoryRegistrationKey"},
             {10701, nullptr, "GetPlayHistoryRegistrationKeyWithNetworkServiceAccountId"},
             {10702, nullptr, "AddPlayHistory"},
-            {11000, nullptr, "GetProfileImageUrl"},
-            {11001, nullptr, "GetProfileImageUrlV2"}, // 18.0.0+
+            {11000, &IFriendService::GetProfileImageUrl, "GetProfileImageUrl"},
+            {11001, &IFriendService::GetProfileImageUrl, "GetProfileImageUrlV2"}, // 18.0.0+
             {20100, &IFriendService::GetFriendCount, "GetFriendCount"},
             {20101, &IFriendService::GetNewlyFriendCount, "GetNewlyFriendCount"},
             {20102, &IFriendService::GetFriendDetailedInfo, "GetFriendDetailedInfo"},
@@ -525,6 +544,22 @@ private:
         IPC::ResponseBuilder rb{ctx, 3};
         rb.Push(ResultSuccess);
         rb.Push(resolved);
+    }
+
+    // Takes a Profile's Url and an ImageSize and returns the Url in the raw data. The auto stub's
+    // shorter reply failed nnSdk's CMIF output size check and aborted Worms W.M.D (#3327).
+    void GetProfileImageUrl(HLERequestContext& ctx) {
+        IPC::RequestParser rp{ctx};
+        const auto url = rp.PopRaw<Url>();
+        const auto image_size = rp.Pop<s32>();
+        LOG_DEBUG(Service_Friend, "called, image_size={}", image_size);
+
+        // The Url is so large that its size counted twice overruns the message buffer, which the
+        // game's client aborts on as well.
+        IPC::ResponseBuilder rb{ctx, 2 + sizeof(Url) / sizeof(u32), 0, 0,
+                                IPC::ResponseBuilder::Flags::ExactDataSize};
+        rb.Push(ResultSuccess);
+        rb.PushRaw(SizedImageUrl(url, image_size));
     }
 
     void CheckFriendListAvailability(HLERequestContext& ctx) {

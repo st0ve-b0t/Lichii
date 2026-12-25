@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -189,6 +190,117 @@ TEST_CASE("A native access built from its own candidates is routed among them al
     // once per candidate
     CHECK(std::ranges::count(selections, size_t{3}) >= 2);
     CHECK(std::ranges::count(selections, size_t{2}) == 2);
+}
+
+TEST_CASE("Global loads of 8 and 16 bits take their bits from the word that holds them",
+          "[shader][global_memory_routes]") {
+    const auto opcode = GENERATE(IR::Opcode::LoadGlobalU8, IR::Opcode::LoadGlobalS8,
+                                 IR::Opcode::LoadGlobalU16, IR::Opcode::LoadGlobalS16);
+    // Routed among two buffers alone, or among every bound one
+    const bool routed = GENERATE(true, false);
+    CAPTURE(opcode, routed);
+
+    ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    IR::IREmitter ir{block};
+    const auto word = [&](u32 offset) { return ir.GetCbuf(ir.Imm32(0), ir.Imm32(offset)); };
+    const auto address = [&](const IR::U32& low, const IR::U32& high) {
+        return IR::U64{ir.PackUint2x32(ir.CompositeConstruct(low, high))};
+    };
+    const IR::U1 first{ir.INotEqual(word(0x200), ir.Imm32(0))};
+    const IR::U32 low{ir.Select(first, word(0x100), word(0x108))};
+    const IR::U32 high{ir.Select(first, word(0x104), word(0x10c))};
+    const IR::U32 other{ir.IMul(word(0x208), ir.Imm32(3))};
+    const IR::U64 source{address(routed ? low : IR::U32{ir.Select(first, low, other)}, high)};
+    const IR::U32 value{[&] {
+        switch (opcode) {
+        case IR::Opcode::LoadGlobalU8:
+            return ir.LoadGlobalU8(source);
+        case IR::Opcode::LoadGlobalS8:
+            return ir.LoadGlobalS8(source);
+        case IR::Opcode::LoadGlobalU16:
+            return ir.LoadGlobalU16(source);
+        default:
+            return ir.LoadGlobalS16(source);
+        }
+    }()};
+    ir.WriteGlobal32(address(word(0x110), word(0x114)), value);
+
+    IR::Program program;
+    program.stage = Stage::Compute;
+    program.workgroup_size = {1, 1, 1};
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+    HostTranslateInfo host{};
+    host.min_ssbo_alignment = 16;
+    host.support_int64 = true;
+    NativeEnvironment env;
+    Optimization::GlobalMemoryToStorageBufferPass(env, program, host);
+    Optimization::CollectShaderInfoPass(env, program);
+    program.info.constant_buffer_descriptors = {{0, 1}};
+    REQUIRE(value.InstRecursive()->GetOpcode() == opcode);
+    REQUIRE(program.global_memory_route.contains(value.InstRecursive()) == routed);
+
+    Profile profile{};
+    profile.supported_spirv = 0x00010300;
+    profile.support_int64 = true;
+    profile.support_descriptor_aliasing = GENERATE(true, false);
+    profile.unified_descriptor_binding = true;
+    profile.min_ssbo_alignment = 16;
+    const std::vector<u32> code{Backend::SPIRV::EmitSPIRV(profile, program)};
+    Dump(code, "subword-" + std::to_string(static_cast<u32>(opcode)) +
+                   (routed ? "-routed" : "-any") +
+                   (profile.support_descriptor_aliasing ? "" : "-words"));
+
+    static constexpr u32 op_constant{43};
+    static constexpr u32 op_function{54};
+    static constexpr u32 op_function_call{57};
+    static constexpr u32 op_shift_left{196};
+    static constexpr u32 op_bitwise_and{199};
+    static constexpr u32 op_bit_field_s_extract{202};
+    static constexpr u32 op_bit_field_u_extract{203};
+    const bool is_signed{opcode == IR::Opcode::LoadGlobalS8 || opcode == IR::Opcode::LoadGlobalS16};
+    const bool is_byte{opcode == IR::Opcode::LoadGlobalU8 || opcode == IR::Opcode::LoadGlobalS8};
+    std::map<u32, std::vector<u32>> results;
+    std::set<u32> functions;
+    std::vector<u32> extracts;
+    for (size_t i = 5; i < code.size(); i += code[i] >> 16) {
+        const u32 op{code[i] & 0xffff};
+        const u32 length{code[i] >> 16};
+        if (op == op_constant || op == op_function_call || op == op_shift_left ||
+            op == op_bitwise_and || op == op_bit_field_s_extract || op == op_bit_field_u_extract) {
+            results[code[i + 2]] = {code.begin() + i, code.begin() + i + length};
+        }
+        if (op == op_function) {
+            functions.insert(code[i + 2]);
+        } else if (op == (is_signed ? op_bit_field_s_extract : op_bit_field_u_extract)) {
+            extracts.push_back(code[i + 2]);
+        }
+    }
+    const auto constant = [&](u32 id) {
+        const auto& instruction{results.at(id)};
+        REQUIRE((instruction[0] & 0xffff) == op_constant);
+        return instruction[3];
+    };
+    REQUIRE(extracts.size() == 1);
+    const auto& extract{results.at(extracts.front())};
+    CHECK(constant(extract[5]) == (is_byte ? 8 : 16));
+    // Eight bits for each byte the address is into its word
+    const auto& shift{results.at(extract[4])};
+    REQUIRE((shift[0] & 0xffff) == op_shift_left);
+    CHECK(constant(shift[4]) == 3);
+    const auto& byte{results.at(shift[3])};
+    REQUIRE((byte[0] & 0xffff) == op_bitwise_and);
+    CHECK(constant(byte[4]) == 3);
+    // The word comes from a function the module has, called with a word's address
+    const auto& load{results.at(extract[3])};
+    REQUIRE((load[0] & 0xffff) == op_function_call);
+    CHECK(functions.contains(load[3]));
+    const auto& aligned{results.at(load[4])};
+    REQUIRE((aligned[0] & 0xffff) == op_bitwise_and);
+    CHECK(constant(aligned[4]) == ~3U);
 }
 
 TEST_CASE("Selecting the buffer routes every access among all bound buffers",

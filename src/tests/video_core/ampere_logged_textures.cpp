@@ -117,6 +117,8 @@ struct TextureTranslation {
                 visitor.ISCADD_reg(word);
             } else if ((word >> 56) == 0xd2) {
                 visitor.TLDS(word);
+            } else if ((word >> 56) == 0xdd) {
+                visitor.TLD_b(word);
             } else if ((word >> 58) == 0x32) {
                 visitor.TLD4(word);
             } else if ((word >> 56) == 0xde) {
@@ -163,10 +165,13 @@ struct TextureTranslation {
                 result[0] = static_cast<u32>(static_cast<s32>(arg(0) << (32 - arg(1) - arg(2))) >> (32 - arg(2)));
                 break;
             case IR::Opcode::BoundImageFetch:
+            case IR::Opcode::BindlessImageFetch:
             case IR::Opcode::BoundImageGather:
                 REQUIRE(arg(0) == handle);
                 coordinates = read(inst.Arg(1));
-                if (inst.GetOpcode() == IR::Opcode::BoundImageFetch) {
+                if (inst.GetOpcode() == IR::Opcode::BindlessImageFetch) {
+                    level = arg(3);
+                } else if (inst.GetOpcode() == IR::Opcode::BoundImageFetch) {
                     level = arg(3);
                     REQUIRE(inst.Flags<IR::TextureInstInfo>().relaxed_precision == 1);
                 } else {
@@ -300,6 +305,103 @@ TEST_CASE("Welcome Tour logged half fetch writes odd scalar destinations",
         CHECK(translated.registers[5] == 0x00003400);
         for (u32 reg = 0; reg < 246; ++reg) {
             if (reg != 1 && reg != 5) {
+                REQUIRE(translated.registers[reg] == before[reg]);
+            }
+        }
+    }
+}
+
+TEST_CASE("Logged half fetches with a uniform or register handle pack low-high pairs",
+          "[video_core][ampere][logged_textures]") {
+    struct Case {
+        Instruction instruction;
+        std::array<u32, 2> coordinates;
+        u32 handle;
+        u32 first_dest;
+        u32 first;
+        u32 second_dest;
+        u32 second;
+    };
+    // MOUSE: P.I. For Hire pixel shaders. UR0 is R216.
+    for (const Case& c : {
+             // TLD.SCR.F16.RN.LZ R5, R11, R5, R4, UR6, 2D
+             Case{{{0x050b7f66, 0x30000604, 0x0c9e8f05, 0x00114200}}, {5, 4}, 222, 11, 0xb8003c00, 5, 0x3a003400},
+             // TLD.SCR.F16.RN.LZ R2, R16, R2, R3, UR8, 2D
+             Case{{{0x02107f66, 0x30000803, 0x0c9e8f02, 0x101f4600}}, {2, 3}, 224, 16, 0xb8003c00, 2, 0x3a003400},
+             // Three components: the last one pairs with zero.
+             Case{{{0x13027f66, 0x3000060c, 0x0c9e8703, 0x101f4200}}, {19, 12}, 222, 2, 0xb8003c00, 3, 0x00003400},
+             // @P0 TLD.SCR.B.F16.LZ: x and y in R6 and R7, the handle in R13.
+             Case{{{0x06060367, 0x3800000d, 0x049e8f07, 0x001f4800}}, {6, 7}, 13, 6, 0xb8003c00, 7, 0x3a003400},
+         }) {
+        const u32 guard{c.instruction.Bits(12, 4)};
+        const auto lowered{Shader::Ampere::LowerToMaxwell(std::array{c.instruction, Exit})};
+        INFO(lowered.error);
+        REQUIRE(lowered);
+        TextureTranslation translated;
+        translated.env.binding = lowered.required_texture_buffer;
+        translated.registers.fill(0xdeadbeef);
+        translated.registers[255] = 0;
+        translated.registers[c.coordinates[0]] = 10;
+        translated.registers[c.coordinates[1]] = 20;
+        translated.registers[c.handle] = translated.handle;
+        const auto before{translated.registers};
+        translated.Translate(lowered, guard);
+        translated.Run();
+        CHECK(translated.textures == 1);
+        CHECK(translated.coordinates == TextureTranslation::Vector{10, 20});
+        CHECK(translated.level == 0);
+        CHECK(translated.registers[c.first_dest] == c.first);
+        CHECK(translated.registers[c.second_dest] == c.second);
+        for (u32 reg = 0; reg < 246; ++reg) {
+            if (reg != c.first_dest && reg != c.second_dest) {
+                REQUIRE(translated.registers[reg] == before[reg]);
+            }
+        }
+        // More than two halves still need a second destination.
+        auto single{c.instruction};
+        single.words[2] |= 0xff;
+        CHECK_FALSE(Shader::Ampere::LowerToMaxwell(std::array{single, Exit}));
+    }
+}
+
+TEST_CASE("Logged fetches with a uniform handle take their level from Rb",
+          "[video_core][ampere][logged_textures]") {
+    struct Case {
+        Instruction instruction;
+        u32 x;
+        u32 level;
+        u32 handle;
+        u32 first_dest;
+        u32 second_dest;
+    };
+    // Stellar Blade compute: @!P2 TLD.SCR.LL R14, R12, R12, R34, UR10, 2D and two more.
+    for (const Case& c : {
+             Case{{{0x0c0caf66, 0x30000a22, 0x099e0f0e, 0x004f4e00}}, 12, 34, 226, 12, 14},
+             Case{{{0x1e1ecf66, 0x3000080d, 0x099e0f20, 0x002f4e00}}, 30, 13, 224, 30, 32},
+             Case{{{0x1818af66, 0x3000081d, 0x099e0f1a, 0x004f4e00}}, 24, 29, 224, 24, 26},
+         }) {
+        const auto lowered{Shader::Ampere::LowerToMaxwell(std::array{c.instruction, Exit})};
+        INFO(lowered.error);
+        REQUIRE(lowered);
+        TextureTranslation translated;
+        translated.env.binding = lowered.required_texture_buffer;
+        translated.registers.fill(0xdeadbeef);
+        translated.registers[c.x] = 10;
+        translated.registers[c.x + 1] = 20;
+        translated.registers[c.level] = 3;
+        translated.registers[c.handle] = translated.handle;
+        const auto before{translated.registers};
+        translated.Translate(lowered, c.instruction.Bits(12, 4));
+        translated.Run();
+        CHECK(translated.textures == 1);
+        CHECK(translated.coordinates == TextureTranslation::Vector{10, 20});
+        CHECK(translated.level == 3);
+        for (u32 reg = 0; reg < 246; ++reg) {
+            if (reg - c.first_dest < 2) {
+                CHECK(translated.registers[reg] == translated.sample[reg - c.first_dest]);
+            } else if (reg - c.second_dest < 2) {
+                CHECK(translated.registers[reg] == translated.sample[2 + reg - c.second_dest]);
+            } else {
                 REQUIRE(translated.registers[reg] == before[reg]);
             }
         }

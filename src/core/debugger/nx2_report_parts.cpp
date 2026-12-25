@@ -8,6 +8,7 @@
 #include <iterator>
 #include <list>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include <fmt/chrono.h>
@@ -25,9 +26,12 @@
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_readable_event.h"
 #include "core/hle/kernel/k_scheduler.h"
+#include "core/hle/kernel/k_synchronization_object.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/service/kernel_helpers.h"
 #include "video_core/nx2_refused_shaders.h"
 
 namespace Core::Nx2Debug {
@@ -99,6 +103,14 @@ json BuildList(const std::vector<Activity::Build>& builds, s64 now_ns) {
     return list;
 }
 
+/// A kernel object that a guest thread waits for.
+struct WaitObject {
+    u32 id; ///< The same for every thread of the report that waits for this object
+    const char* type;
+    std::string name;
+    std::optional<u64> thread; ///< The thread whose exit signals it
+};
+
 struct GuestThread {
     Kernel::KThread* thread;
     u64 id;
@@ -109,7 +121,32 @@ struct GuestThread {
     u64 wait_key;
     u64 wait_address;
     std::optional<u64> lock_owner;
+    std::vector<WaitObject> objects;
 };
+
+using ObjectIds = std::unordered_map<const Kernel::KSynchronizationObject*, u32>;
+
+/// Needs the scheduler lock, which keeps the waiting thread and so its objects in place. The lock
+/// of the event names is only ever held to look one up or change it, so no stuck thread has it.
+std::vector<WaitObject> WaitObjects(Kernel::KernelCore& kernel, const Kernel::KThread& thread,
+                                    ObjectIds& ids) {
+    std::vector<WaitObject> objects;
+    for (const Kernel::KSynchronizationObject* const object :
+         thread.GetWaitObjectsForDebugging(kernel)) {
+        const u32 id = ids.try_emplace(object, static_cast<u32>(ids.size() + 1)).first->second;
+        WaitObject& wait = objects.emplace_back();
+        wait.id = id;
+        wait.type = object->GetTypeName();
+        if (const auto* const event = object->DynamicCast<const Kernel::KReadableEvent*>()) {
+            wait.name = Service::KernelHelpers::ServiceContext::GetEventName(event->GetParent());
+        } else if (const auto* const target = object->DynamicCast<const Kernel::KThread*>()) {
+            wait.thread = target->GetThreadId();
+        } else if (const auto* const process = object->DynamicCast<const Kernel::KProcess*>()) {
+            wait.name = process->GetName();
+        }
+    }
+    return objects;
+}
 
 std::string Describe(const GuestThread& guest) {
     std::string text = fmt::format("t{} prio {} core {}: {}{}", guest.id, guest.priority,
@@ -121,6 +158,22 @@ std::string Describe(const GuestThread& guest) {
         text += fmt::format(", lock {:#x} held by t{}", guest.wait_address, *guest.lock_owner);
     }
     return text;
+}
+
+/// A line with the objects a thread waits for, or nothing.
+std::string DescribeWait(const GuestThread& guest) {
+    std::string text;
+    for (const WaitObject& object : guest.objects) {
+        text += fmt::format("{}{} #{}", text.empty() ? "    waits for " : " or ", object.type,
+                            object.id);
+        if (!object.name.empty()) {
+            text += fmt::format(" \"{}\"", object.name);
+        }
+        if (object.thread) {
+            text += fmt::format(" (exit of t{})", *object.thread);
+        }
+    }
+    return text.empty() ? text : text + '\n';
 }
 
 } // Anonymous namespace
@@ -456,6 +509,7 @@ std::string GuestThreadsReport(System& system, const std::function<void(std::str
     }
     {
         Kernel::KScopedSchedulerLock scheduler_lock{kernel};
+        ObjectIds object_ids;
         for (auto& [process, threads] : groups) {
             for (GuestThread& guest : threads) {
                 const Kernel::KThread& thread = *guest.thread;
@@ -473,6 +527,7 @@ std::string GuestThreadsReport(System& system, const std::function<void(std::str
                     guest.lock_owner = holder->GetThreadId();
                     guest.wait_address = GetInteger(thread.GetAddressKey());
                 }
+                guest.objects = WaitObjects(kernel, thread, object_ids);
             }
         }
     }
@@ -484,7 +539,7 @@ std::string GuestThreadsReport(System& system, const std::function<void(std::str
     for (const auto& [process, threads] : groups) {
         without_stacks += process_line(*process);
         for (const GuestThread& guest : threads) {
-            without_stacks += Describe(guest) + '\n';
+            without_stacks += Describe(guest) + '\n' + DescribeWait(guest);
         }
     }
     early(std::move(without_stacks));
@@ -499,6 +554,7 @@ std::string GuestThreadsReport(System& system, const std::function<void(std::str
         for (size_t i = 0; i < threads.size(); ++i) {
             text += fmt::format("{} \"{}\"\n", Describe(threads[i]),
                                 GetThreadName(threads[i].thread).value_or(""));
+            text += DescribeWait(threads[i]);
             for (size_t frame = 0; frame < backtraces[i].size() && frame < 32; ++frame) {
                 const BacktraceEntry& entry = backtraces[i][frame];
                 text += fmt::format("    #{} {}+{:#x}{}{}\n", frame, entry.module, entry.offset,

@@ -121,6 +121,8 @@ public:
     explicit PlaceholderCache(VirtualDir dir);
 
     bool Create(const NcaID& id, u64 size) const;
+    /// Creates the placeholder, or grows one that is already there but smaller than size
+    bool Prepare(const NcaID& id, u64 size) const;
     bool Delete(const NcaID& id) const;
     bool Exists(const NcaID& id) const;
     bool Write(const NcaID& id, u64 offset, const std::vector<u8>& data) const;

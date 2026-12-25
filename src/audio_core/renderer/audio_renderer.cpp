@@ -17,7 +17,9 @@ Renderer::Renderer(Core::System& system_, Manager& manager_, Kernel::KEvent* ren
 Result Renderer::Initialize(const AudioRendererParameterInternal& params,
                             Kernel::KTransferMemory* transfer_memory,
                             const u64 transfer_memory_size, Kernel::KProcess* process_handle,
-                            const u64 applet_resource_user_id, const s32 session_id) {
+                            const u64 applet_resource_user_id, const s32 session_id_) {
+    // Kept here: a refused open must give back its own session too, not the default 0.
+    session_id = session_id_;
     if (params.execution_mode == ExecutionMode::Auto) {
         if (!manager.AddSystem(system)) {
             LOG_ERROR(Service_Audio,
@@ -35,8 +37,6 @@ Result Renderer::Initialize(const AudioRendererParameterInternal& params,
 }
 
 void Renderer::Finalize() {
-    auto session_id{system.GetSessionId()};
-
     system.Finalize();
 
     if (system_registered) {

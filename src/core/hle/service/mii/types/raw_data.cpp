@@ -1731,48 +1731,62 @@ const std::array<RandomMiiData2, 3> RandomMiiGlassType{
     },
 };
 
+namespace {
+// A color or type index can come from a guest or an amiibo (a Ver3 field, or a StoreData field
+// wider than its table is long). An index past the table reads the first entry instead of past
+// the array.
+constexpr std::size_t ClampVer3Index(u32 color, std::size_t size) {
+    return color < size ? static_cast<std::size_t>(color) : 0;
+}
+} // namespace
+
 u8 FromVer3GetFacelineColor(u8 color) {
-    return FromVer3FacelineColorTable[color];
+    return FromVer3FacelineColorTable[ClampVer3Index(color, FromVer3FacelineColorTable.size())];
 }
 
 u8 FromVer3GetHairColor(u8 color) {
-    return FromVer3HairColorTable[color];
+    return FromVer3HairColorTable[ClampVer3Index(color, FromVer3HairColorTable.size())];
 }
 
 u8 FromVer3GetEyeColor(u8 color) {
-    return FromVer3EyeColorTable[color];
+    return FromVer3EyeColorTable[ClampVer3Index(color, FromVer3EyeColorTable.size())];
 }
 
 u8 FromVer3GetMouthlineColor(u8 color) {
-    return FromVer3MouthlineColorTable[color];
+    return FromVer3MouthlineColorTable[ClampVer3Index(color, FromVer3MouthlineColorTable.size())];
 }
 
 u8 FromVer3GetGlassColor(u8 color) {
-    return FromVer3GlassColorTable[color];
+    return FromVer3GlassColorTable[ClampVer3Index(color, FromVer3GlassColorTable.size())];
 }
 
 u8 FromVer3GetGlassType(u8 type) {
-    return FromVer3GlassTypeTable[type];
+    return FromVer3GlassTypeTable[ClampVer3Index(type, FromVer3GlassTypeTable.size())];
 }
 
 FacelineColor GetFacelineColorFromVer3(u32 color) {
-    return static_cast<FacelineColor>(Ver3FacelineColorTable[color]);
+    return static_cast<FacelineColor>(
+        Ver3FacelineColorTable[ClampVer3Index(color, Ver3FacelineColorTable.size())]);
 }
 
 CommonColor GetHairColorFromVer3(u32 color) {
-    return static_cast<CommonColor>(Ver3HairColorTable[color]);
+    return static_cast<CommonColor>(
+        Ver3HairColorTable[ClampVer3Index(color, Ver3HairColorTable.size())]);
 }
 
 CommonColor GetEyeColorFromVer3(u32 color) {
-    return static_cast<CommonColor>(Ver3EyeColorTable[color]);
+    return static_cast<CommonColor>(
+        Ver3EyeColorTable[ClampVer3Index(color, Ver3EyeColorTable.size())]);
 }
 
 CommonColor GetMouthColorFromVer3(u32 color) {
-    return static_cast<CommonColor>(Ver3MouthColorTable[color]);
+    return static_cast<CommonColor>(
+        Ver3MouthColorTable[ClampVer3Index(color, Ver3MouthColorTable.size())]);
 }
 
 CommonColor GetGlassColorFromVer3(u32 color) {
-    return static_cast<CommonColor>(Ver3GlassColorTable[color]);
+    return static_cast<CommonColor>(
+        Ver3GlassColorTable[ClampVer3Index(color, Ver3GlassColorTable.size())]);
 }
 
 } // namespace Service::Mii::RawData

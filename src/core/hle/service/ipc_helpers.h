@@ -32,6 +32,9 @@ struct ResponseBuilder {
         /// Uses move handles to move objects in the response, even when in a domain. This is
         /// required when PushMoveObjects is used.
         AlwaysMoveHandles = 1,
+        /// Declares the reply's real size. The size declared otherwise counts the parameters twice,
+        /// which overruns the message buffer for a large reply.
+        ExactDataSize = 2,
     };
 
     inline explicit ResponseBuilder(Service::HLERequestContext& ctx, u32 normal_params_size_, u32 num_handles_to_copy_ = 0, u32 num_objects_to_move_ = 0, Flags flags = Flags::None)
@@ -68,7 +71,8 @@ struct ResponseBuilder {
             raw_data_size += u32(sizeof(IPC::DataPayloadHeader) / sizeof(u32) + 4 + normal_params_size);
         }
 
-        header.data_size.Assign(raw_data_size);
+        const bool exact_data_size = !ctx.IsTipc() && (u32(flags) & u32(Flags::ExactDataSize)) != 0;
+        header.data_size.Assign(exact_data_size ? raw_data_size - normal_params_size : raw_data_size);
         if (num_handles_to_copy || num_handles_to_move) {
             header.enable_handle_descriptor.Assign(1);
         }
@@ -117,17 +121,7 @@ struct ResponseBuilder {
         if (manager->IsDomain()) {
             ctx.AddDomainObject(std::move(iface));
         } else {
-            ASSERT(Kernel::GetCurrentProcess(ctx.kernel).GetResourceLimit()->Reserve(ctx.kernel, Kernel::LimitableResource::SessionCountMax, 1));
-
-            auto* session = Kernel::KSession::Create(ctx.kernel);
-            session->Initialize(ctx.kernel, nullptr, 0);
-            Kernel::KSession::Register(ctx.kernel, session);
-
-            auto next_manager = std::make_shared<Service::SessionRequestManager>(ctx.kernel, manager->GetServerManager());
-            next_manager->SetSessionHandler(iface);
-            manager->GetServerManager().RegisterSession(&session->GetServerSession(), next_manager);
-
-            ctx.AddMoveObject(&session->GetClientSession());
+            ctx.AddMoveInterface(std::move(iface));
         }
     }
 

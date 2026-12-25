@@ -137,3 +137,25 @@ TEST_CASE("Padded blit matching requires the selected mip's GOB layout",
     REQUIRE_FALSE(FindSubresource(surface, cached, mip_address, RelaxedOptions::RequireBlockLayout,
                                   false, true));
 }
+
+TEST_CASE("A target of another size is resized only when its rows differ",
+          "[video_core][texture_cache]") {
+    // Kirby and the Forgotten Land's targets as its resolution changes
+    const ImageInfo target = Depth(PixelFormat::B10G11R11_FLOAT, 1872, 1048);
+    REQUIRE(VideoCommon::IsResizedTarget(target, Depth(PixelFormat::B10G11R11_FLOAT, 1280, 720)));
+    REQUIRE(VideoCommon::IsResizedTarget(Depth(PixelFormat::B10G11R11_FLOAT, 1280, 720), target));
+    // The image it is sampled through, 10 texels of padding narrower
+    REQUIRE_FALSE(
+        VideoCommon::IsResizedTarget(target, Depth(PixelFormat::B10G11R11_FLOAT, 1862, 1048)));
+    // Taller only
+    REQUIRE_FALSE(
+        VideoCommon::IsResizedTarget(target, Depth(PixelFormat::B10G11R11_FLOAT, 1872, 1200)));
+    REQUIRE_FALSE(VideoCommon::IsResizedTarget(target, Depth(PixelFormat::D32_FLOAT, 1280, 720)));
+
+    ImageInfo layered = Depth(PixelFormat::B10G11R11_FLOAT, 1280, 720);
+    layered.resources.layers = 2;
+    REQUIRE_FALSE(VideoCommon::IsResizedTarget(target, layered));
+    ImageInfo multisampled = Depth(PixelFormat::B10G11R11_FLOAT, 1280, 720);
+    multisampled.num_samples = 4;
+    REQUIRE_FALSE(VideoCommon::IsResizedTarget(target, multisampled));
+}

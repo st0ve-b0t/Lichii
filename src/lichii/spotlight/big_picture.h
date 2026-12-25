@@ -78,8 +78,10 @@ void PaintControllerGlyph(QPainter& painter, const QRectF& rect, ControllerGlyph
 QPixmap ControllerGlyphPixmap(ControllerGlyph glyph, int size, const QColor& badge_fill,
                               const QColor& badge_ink, qreal device_pixel_ratio);
 
-/// Paints a ten-foot Big Picture focus outline around a control.
-void PaintBigPictureFocusRing(QPainter& painter, const QRectF& rect, qreal radius);
+/// Paints a ten-foot Big Picture focus outline around a control, in the accent colour unless the
+/// control itself is filled with it.
+void PaintBigPictureFocusRing(QPainter& painter, const QRectF& rect, qreal radius,
+                              bool on_accent = false);
 
 /// Bottom-right controller cue bar showing only the active bindings for the current screen/zone.
 class BigPictureCueBar final : public QWidget {

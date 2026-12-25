@@ -88,6 +88,10 @@ private:
     void InitJoystick(SDL_JoystickID joystick_id);
     void CloseJoystick(SDL_Joystick* sdl_joystick);
 
+    /// Gives the joystick its number in the list of devices: its port, or the next free number when
+    /// a controller with another GUID but the same name has that one. Ports count per GUID.
+    void LabelJoystick(SDLJoystick& joystick);
+
     /// Needs to be called before SDL_QuitSubSystem.
     void CloseJoysticks();
 

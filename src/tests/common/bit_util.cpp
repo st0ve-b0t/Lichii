@@ -23,3 +23,23 @@ TEST_CASE("Log2Ceil of zero is the smallest bucket", "[common][bit_util]") {
     STATIC_REQUIRE(Common::Log2Ceil<u32>(0) == 0);
     STATIC_REQUIRE(Common::Log2Ceil<u64>(0) == 0);
 }
+
+TEST_CASE("NextPow2 rounds up to the next power of two", "[common][bit_util]") {
+    REQUIRE(Common::NextPow2<size_t>(1) == 1);
+    REQUIRE(Common::NextPow2<size_t>(2) == 2);
+    REQUIRE(Common::NextPow2<size_t>(3) == 4);
+    REQUIRE(Common::NextPow2<size_t>(4097) == 8192);
+    REQUIRE(Common::NextPow2<u64>(u64{1} << 63) == u64{1} << 63);
+}
+
+TEST_CASE("NextPow2 of zero is one", "[common][bit_util]") {
+    // A zero-size staging request must not shift a 1 out of the type.
+    REQUIRE(Common::NextPow2<size_t>(0) == 1);
+    REQUIRE(Common::NextPow2<u32>(0) == 1);
+}
+
+TEST_CASE("NextPow2 rounds signed values up", "[common][bit_util]") {
+    REQUIRE(Common::NextPow2<int>(1) == 1);
+    REQUIRE(Common::NextPow2<int>(3) == 4);
+    REQUIRE(Common::NextPow2<int>(1 << 30) == 1 << 30);
+}

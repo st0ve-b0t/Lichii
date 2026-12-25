@@ -58,6 +58,9 @@ public:
 
     /// Clears this block of code and resets code pointer to beginning.
     void ClearCache();
+    /// Bytes emitted since the last clear, excluding the prelude and the gap between regions.
+    size_t CodeBytesUsed() const;
+
     /// Calculates how much space is remaining to use.
     size_t SpaceRemaining() const;
     /// Ensure at least codesize bytes of code cache memory are committed at the current code_ptr.

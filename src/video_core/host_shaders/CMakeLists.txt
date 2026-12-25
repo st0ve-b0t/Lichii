@@ -77,7 +77,9 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/temporal_upscale.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_blit_depth_stencil.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_block_linear_swizzle_2d.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_interleave.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_pack.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_reinterpret.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_color_clear.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_color_clear.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depthstencil_clear.frag
@@ -89,6 +91,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hdr_convert.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.vert
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_reduce.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp16.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp32.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_quad_indexed.comp

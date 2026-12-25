@@ -140,8 +140,13 @@ public:
         bool ReadBinaryCompat(std::vector<u8>& out);
         bool ReadByteArray(std::vector<u8>& out);
 
+        // The input is game-supplied news data, so a deeply nested container must not
+        // recurse without bound. Real news data nests a handful of levels at most.
+        static constexpr size_t MaxSkipDepth = 64;
+
         std::span<const u8> data;
         size_t offset{0};
+        size_t skip_depth{0};
         std::string error;
     };
 };

@@ -628,6 +628,24 @@ public:
         return port;
     }
 
+    /// The name and number in the list of devices.
+    std::string GetLabel() const {
+        return fmt::format("{} {}", label_name, label_number);
+    }
+
+    bool HasLabel(std::string_view name, int number) const {
+        return label_name == name && label_number == number;
+    }
+
+    void SetLabel(std::string name, int number) {
+        label_name = std::move(name);
+        label_number = number;
+    }
+
+    bool IsLabelled(std::string_view name) const {
+        return label_number >= 0 && label_name == name;
+    }
+
     SDL_Joystick* GetSDLJoystick() const {
         return sdl_joystick.get();
     }
@@ -853,6 +871,8 @@ private:
 
     Common::UUID guid;
     int port;
+    std::string label_name;
+    int label_number{-1};
     std::unique_ptr<SDL_Joystick, decltype(&SDL_CloseJoystick)> sdl_joystick;
     std::unique_ptr<SDL_Gamepad, decltype(&SDL_CloseGamepad)> sdl_controller;
     std::atomic<u64> reversed_axes;
@@ -1014,6 +1034,25 @@ std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGamepadID(SDL_JoystickID
     return *vec_it;
 }
 
+void SDLDriver::LabelJoystick(SDLJoystick& joystick) {
+    std::string name = joystick.GetControllerName();
+    if (joystick.IsLabelled(name)) {
+        return;
+    }
+    int number = joystick.GetPort();
+    const auto is_taken = [&] {
+        return std::ranges::any_of(joystick_map, [&](const auto& entry) {
+            return std::ranges::any_of(entry.second, [&](const auto& other) {
+                return other->HasLabel(name, number);
+            });
+        });
+    };
+    while (is_taken()) {
+        ++number;
+    }
+    joystick.SetLabel(std::move(name), number);
+}
+
 void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
     SDL_Joystick* sdl_joystick = SDL_OpenJoystick(joystick_id);
     SDL_Gamepad* sdl_gamecontroller = nullptr;
@@ -1077,11 +1116,13 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
         PreSetController(joystick->GetPadIdentifier());
         joystick_guid_list.emplace_back(joystick);
     }
+    LabelJoystick(*joystick);
     joystick->EnableMotion();
     SetBattery(joystick->GetPadIdentifier(),
                joystick->GetBatteryLevel(battery_state, battery_percent));
-    LOG_INFO(Input, "{} connected on port {} (instance {}, {})", joystick->GetControllerName(),
-             joystick->GetPort(), joystick_id, joystick_path);
+    LOG_INFO(Input, "{} connected on port {} (instance {}, {}), listed as \"{}\"",
+             joystick->GetControllerName(), joystick->GetPort(), joystick_id, joystick_path,
+             joystick->GetLabel());
     LogJoystickDetails(sdl_joystick, sdl_gamecontroller, joystick->GetReversedAxes());
     joystick->StartSilenceCheck(std::move(joystick_path));
 #ifdef HAVE_RENHDRUM
@@ -1259,11 +1300,16 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
     case SDL_EVENT_JOYSTICK_ADDED:
         InitJoystick(event.jdevice.which);
         break;
-#ifdef HAVE_RENHDRUM
     case SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED:
+        // Steam put another controller behind this pad, which can change its name.
+        if (const auto joystick = GetSDLJoystickBySDLID(event.gdevice.which)) {
+            std::scoped_lock lock{joystick_map_mutex};
+            LabelJoystick(*joystick);
+        }
+#ifdef HAVE_RENHDRUM
         rumble_devices_changed = true;
-        break;
 #endif
+        break;
     case SDL_EVENT_AUDIO_DEVICE_REMOVED: {
         if (event.adevice.recording) {
             break;
@@ -1491,11 +1537,9 @@ std::vector<Common::ParamPackage> SDLDriver::GetInputDevices() const {
             if (!joystick->GetSDLJoystick()) {
                 continue;
             }
-            const std::string name =
-                fmt::format("{} {}", joystick->GetControllerName(), joystick->GetPort());
             devices.emplace_back(Common::ParamPackage{
                 {"engine", GetEngineName()},
-                {"display", std::move(name)},
+                {"display", joystick->GetLabel()},
                 {"guid", joystick->GetGUID().RawString()},
                 {"port", std::to_string(joystick->GetPort())},
             });

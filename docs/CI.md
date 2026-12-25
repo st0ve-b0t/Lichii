@@ -8,7 +8,7 @@ Linux ARM64 PGO installations with the fallback updater (starting with build 116
 
 ### Display labels
 
-`release-binaries` uses the run's original UTC `created_at` for every platform and every retry. On `nx2`, the first new stable release in a month is `Lichii YYYY.MM.1`, the second is `.2`, and so on. Keep that GitHub title when editing the notes or promoting a pre-release. The next build reads those titles across all pages of `build-N` releases, including pre-releases but excluding drafts. Old titles such as `Lichii nx2 build 650 (4c0e80c)` don't count. Missing or ambiguous metadata falls back to the original build identity.
+`release-binaries` uses the run's original UTC `created_at` for every platform and every retry. On `nx2` and `release/*` branches, the first new stable release in a month is `Lichii YYYY.MM.1`, the second is `.2`, and so on. Keep that GitHub title when editing the notes or promoting a pre-release. The next build reads those titles across all pages of `build-N` releases, including pre-releases but excluding drafts. Old titles such as `Lichii nx2 build 650 (4c0e80c)` don't count. Missing or ambiguous metadata falls back to the original build identity.
 
 A published nightly shows the run time, for example `Nightly · 15 Dec 2026 · 12:50 UTC`. A manual run with publishing off shows `Test build N`. These labels don't change the updater's `build-N` or `nightly` tag. Use **Help → About** for the tag and commit.
 

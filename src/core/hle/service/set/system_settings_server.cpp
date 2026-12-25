@@ -19,6 +19,7 @@
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/system_archive/system_archive.h"
+#include "core/hle/kernel/svc_results.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -614,11 +615,14 @@ Result ISystemSettingsServer::SetEulaVersions(
     InArray<EulaVersion, BufferAttr_HipcMapAlias> eula_versions) {
     LOG_INFO(Service_SET, "called, elements={}", eula_versions.size());
 
-    ASSERT(eula_versions.size() <= m_system_settings.eula_versions.size());
+    R_UNLESS(eula_versions.size() <= m_system_settings.eula_versions.size(),
+             Kernel::ResultInvalidSize);
 
     m_system_settings.eula_version_count = static_cast<s32>(eula_versions.size());
-    std::memcpy(m_system_settings.eula_versions.data(), eula_versions.data(),
-                eula_versions.size() * sizeof(EulaVersion));
+    if (!eula_versions.empty()) {
+        std::memcpy(m_system_settings.eula_versions.data(), eula_versions.data(),
+                    eula_versions.size_bytes());
+    }
     SetSaveNeeded();
     R_SUCCEED();
 }
@@ -683,8 +687,9 @@ Result ISystemSettingsServer::SetAccountNotificationSettings(
     InArray<AccountNotificationSettings, BufferAttr_HipcMapAlias> account_notification_settings) {
     LOG_INFO(Service_SET, "called, elements={}", account_notification_settings.size());
 
-    ASSERT(account_notification_settings.size() <=
-           m_system_settings.account_notification_settings.size());
+    R_UNLESS(account_notification_settings.size() <=
+                 m_system_settings.account_notification_settings.size(),
+             Kernel::ResultInvalidSize);
 
     m_system_settings.account_notification_settings_count =
         static_cast<s32>(account_notification_settings.size());

@@ -14,10 +14,12 @@ using Shader::Ampere::LowerToMaxwell;
 
 /// Evaluates the lowered reduction instructions for a supplied active-lane mask.
 /// Returns the value in the uniform destination and fails the test on unsupported instructions.
+/// `p0` has the lanes whose P0 is true, and `previous` is what the destination held before.
 u32 EvaluateRedux(const Shader::Ampere::LoweredProgram& program,
-                  const std::array<u32, 32>& lanes, u32 active) {
+                  const std::array<u32, 32>& lanes, u32 active, u32 p0 = 0, u32 previous = 0) {
     using Shader::Maxwell::Opcode;
     std::array<u32, 256> registers{};
+    registers[221] = previous;
     const auto read = [&](u32 index) { return index == 255 ? 0U : registers[index]; };
     const auto logical = [](u32 a, u32 b, u32 operation) {
         switch (operation) {
@@ -35,8 +37,16 @@ u32 EvaluateRedux(const Shader::Ampere::LoweredProgram& program,
         case Opcode::MOV32I:
             registers[dest] = static_cast<u32>(instruction >> 20);
             break;
-        case Opcode::VOTE:
-            registers[dest] = active;
+        case Opcode::VOTE: {
+            const u32 predicate = (instruction >> 39) & 7;
+            REQUIRE((predicate == 0 || predicate == 7));
+            const u32 holds = predicate == 7 ? ~0U : p0;
+            registers[dest] = active & ((instruction & (1ULL << 42)) ? ~holds : holds);
+            break;
+        }
+        case Opcode::ICMP_reg:
+            REQUIRE(((instruction >> 49) & 7) == 5); // not equal
+            registers[dest] = read((instruction >> 39) & 0xff) != 0 ? a : b;
             break;
         case Opcode::SHFL:
             registers[dest] = lanes[(instruction >> 20) & 31];
@@ -97,6 +107,38 @@ TEST_CASE("Ampere signed and unsigned min/max reductions exclude inactive lanes"
                 if (less == ((mode & 0x4000) == 0)) expected = lanes[lane];
             }
             REQUIRE(EvaluateRedux(lowered, lanes, active) == *expected);
+        }
+    }
+}
+
+TEST_CASE("Ampere guarded reductions take only the lanes whose predicate holds",
+          "[video_core][ampere]") {
+    std::array<u32, 32> lanes{};
+    for (u32 i = 0; i < lanes.size(); ++i) lanes[i] = (i + 1) * 0x9e3779b9U;
+    // Resident Evil 7, PRAGMATA and Kunitsu-Gami compute: @!P0 REDUX.MIN UR5, R8 (UR4 in the
+    // games), and the same with P0.
+    for (const u32 guard : {0U, 8U}) {
+        const auto lowered = LowerToMaxwell(std::array<Instruction, 2>{{
+            {{0x080503c4U | (guard << 12), 0, 0x00010000, 0x000e2400}},
+            {{0x0000794d, 0, 0x03800000, 0}},
+        }});
+        INFO(lowered.error);
+        REQUIRE(static_cast<bool>(lowered));
+        for (const u32 active : {0xffffffffU, 0x55555555U, 2U}) {
+            for (const u32 p0 : {0U, 0xffffffffU, 0x0000ffffU, 0x00000002U}) {
+                CAPTURE(guard, active, p0);
+                u32 expected = ~0U;
+                bool any = false;
+                for (u32 lane = 0; lane < lanes.size(); ++lane) {
+                    if (((active & (guard == 0 ? p0 : ~p0)) >> lane) & 1) {
+                        expected = std::min(expected, lanes[lane]);
+                        any = true;
+                    }
+                }
+                // When no lane runs it, the uniform register keeps its value.
+                CHECK(EvaluateRedux(lowered, lanes, active, p0, 0x12345678) ==
+                      (any ? expected : 0x12345678U));
+            }
         }
     }
 }

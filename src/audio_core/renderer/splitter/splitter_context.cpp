@@ -13,6 +13,9 @@ namespace AudioCore::Renderer {
 
 SplitterDestinationData* SplitterContext::GetDestinationData(const s32 splitter_id,
                                                              const s32 destination_id) {
+    if (splitter_id < 0 || splitter_id >= info_count) {
+        return nullptr;
+    }
     return splitter_infos[splitter_id].GetData(destination_id);
 }
 

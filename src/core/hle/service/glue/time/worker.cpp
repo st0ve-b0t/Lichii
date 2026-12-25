@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/scope_exit.h"
+#include "common/steady_clock.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/service/glue/time/file_timestamp_worker.h"
@@ -27,7 +28,9 @@ TimeWorker::TimeWorker(Core::System& system, StandardSteadyClockResource& steady
       m_file_timestamp_worker{file_timestamp_worker}, m_timer_steady_clock{m_ctx.CreateEvent(
                                                           "Glue:TimeWorker:SteadyClockTimerEvent")},
       m_timer_file_system{m_ctx.CreateEvent("Glue:TimeWorker:FileTimeTimerEvent")},
-      m_alarm_worker{m_system}, m_pm_state_change_handler{m_alarm_worker} {
+      m_host_resumed{m_ctx.CreateEvent("Glue:TimeWorker:HostResumedEvent")},
+      m_host_suspended_time{Common::HostSuspendedTime()}, m_alarm_worker{m_system},
+      m_pm_state_change_handler{m_alarm_worker} {
     m_timer_steady_clock_timing_event = Core::Timing::CreateEvent(
         "Time::SteadyClockEvent",
         [this](s64 time,
@@ -41,6 +44,18 @@ TimeWorker::TimeWorker(Core::System& system, StandardSteadyClockResource& steady
         [this](s64 time,
                std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
             m_timer_file_system->Signal(m_system.Kernel());
+            return std::nullopt;
+        });
+
+    m_host_sleep_timing_event = Core::Timing::CreateEvent(
+        "Time::HostSleepEvent",
+        [this](s64 time,
+               std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
+            const auto suspended_time = Common::HostSuspendedTime();
+            if (suspended_time - m_host_suspended_time >= std::chrono::seconds{1}) {
+                m_host_suspended_time = suspended_time;
+                m_host_resumed->Signal(m_system.Kernel());
+            }
             return std::nullopt;
         });
 }
@@ -60,6 +75,8 @@ TimeWorker::~TimeWorker() {
     m_ctx.CloseEvent(m_timer_steady_clock);
     m_system.CoreTiming().UnscheduleEvent(m_timer_file_system_timing_event);
     m_ctx.CloseEvent(m_timer_file_system);
+    m_system.CoreTiming().UnscheduleEvent(m_host_sleep_timing_event);
+    m_ctx.CloseEvent(m_host_resumed);
 }
 
 template <typename T>
@@ -98,6 +115,9 @@ void TimeWorker::Initialize(std::shared_ptr<Service::PSC::Time::StaticService> t
     m_system.CoreTiming().ScheduleLoopingEvent(std::chrono::nanoseconds(0),
                                                std::chrono::nanoseconds(fs_notify_time_ns),
                                                m_timer_file_system_timing_event);
+
+    m_system.CoreTiming().ScheduleLoopingEvent(std::chrono::seconds(1), std::chrono::seconds(1),
+                                               m_host_sleep_timing_event);
 
     auto res = m_time_sm->GetStandardLocalSystemClock(&m_local_clock);
     ASSERT(res == ResultSuccess);
@@ -139,6 +159,7 @@ void TimeWorker::ThreadFunc(std::stop_token stop_token) {
             UpdateSteadyClock = 6,
             UpdateFileTimestamp = 7,
             AutoCorrect = 8,
+            HostResumed = 9,
         };
 
         s32 index{};
@@ -160,7 +181,8 @@ void TimeWorker::ThreadFunc(std::stop_token stop_token) {
                             m_ephemeral_clock_event,                            // 5
                             &m_timer_steady_clock->GetReadableEvent(),          // 6
                             &m_timer_file_system->GetReadableEvent(),           // 7
-                            m_standard_user_auto_correct_clock_event            // 8
+                            m_standard_user_auto_correct_clock_event,           // 8
+                            &m_host_resumed->GetReadableEvent()                 // 9
             );
         }
 
@@ -274,6 +296,24 @@ void TimeWorker::ThreadFunc(std::stop_token stop_token) {
 
             m_set_sys->SetUserSystemClockAutomaticCorrectionEnabled(automatic_correction);
             m_set_sys->SetUserSystemClockAutomaticCorrectionUpdatedTime(time_point);
+            break;
+        }
+
+        case EventType::HostResumed: {
+            m_host_resumed->Clear(m_system.Kernel());
+
+            // The guest's counter can stand still while the host sleeps, and stays as it is. Only
+            // the console's clock follows the host's.
+            const s64 previous_base{m_steady_clock_resource.GetTime()};
+            if (m_steady_clock_resource.UpdateTime().IsError()) {
+                // Reading the host's time took too long. Try again.
+                m_host_resumed->Signal(m_system.Kernel());
+                break;
+            }
+            const s64 base{m_steady_clock_resource.GetTime()};
+            LOG_INFO(Service_Time, "The host slept: the console's clock was {} ms behind",
+                     (base - previous_base) / 1'000'000);
+            m_time_m->StepStandardSteadyClockBaseTime(base);
             break;
         }
 

@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -25,15 +26,18 @@
 #include <QShortcut>
 #include <QSignalSpy>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStandardItemModel>
 #include <QTableWidget>
 #include <QTest>
+#include <QTimer>
 #include <QTreeView>
 #include <QVBoxLayout>
 
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/game/game_card.h"
 #include "lichii/game/game_grid.h"
+#include "lichii/game/game_tree.h"
 #include "lichii/game/search_field.h"
 #include "lichii/spotlight/banner_switch.h"
 #include "lichii/spotlight/big_picture_boot.h"
@@ -658,6 +662,92 @@ private slots:
         }
     }
 
+    void carouselResizeDoesNotReenter() {
+        // Entering Big Picture shows and hides the carousel's scroll bar when the tiles fit but
+        // their margins don't. A layout inside resizeEvent() then never ended (#3838).
+        class Carousel final : public GameGrid {
+        public:
+            Carousel() : GameGrid(nullptr, Mode::Carousel) {}
+            int depth = 0;
+            int deepest = 0;
+
+        protected:
+            void resizeEvent(QResizeEvent* event) override {
+                deepest = std::max(deepest, ++depth);
+                if (deepest < 10) { // without the limit, a failure overflows the stack
+                    GameGrid::resizeEvent(event);
+                }
+                --depth;
+            }
+        };
+        // GameList updates the tiles too, before the carousel sees its resize.
+        class Update final : public QObject {
+        public:
+            bool eventFilter(QObject* viewport, QEvent* event) override {
+                auto* carousel = static_cast<Carousel*>(viewport->parent());
+                if (event->type() == QEvent::Resize && carousel->deepest < 10) {
+                    carousel->deepest = std::max(carousel->deepest, ++carousel->depth);
+                    carousel->UpdateIconSize();
+                    --carousel->depth;
+                }
+                return false;
+            }
+        } update;
+        const auto restore = qScopeGuard([] { SetBigPictureActive(false); });
+        QStringList nested;
+        for (const QSize size : {QSize{1194, 834}, QSize{1280, 720}, QSize{1280, 800},
+                                 QSize{1920, 1032}, QSize{1920, 1080}, QSize{2560, 1392},
+                                 QSize{2560, 1440}, QSize{3840, 2160}}) {
+            const auto factor = FormFactorForSize(size, true);
+            const qreal scale = factor == Factor::TV ? BigPictureTvScale(size) : 1.0;
+            for (int games = 1; games <= 12; ++games) {
+                QStandardItemModel model;
+                for (int i = 0; i < games; ++i) {
+                    model.appendRow(new QStandardItem(Titles[i % Titles.size()]));
+                }
+                SetBigPictureActive(false);
+                Carousel carousel;
+                carousel.setModel(&model);
+                carousel.viewport()->installEventFilter(&update);
+                carousel.resize(size.width(), size.height() / 3);
+                carousel.show();
+                QApplication::processEvents();
+                carousel.deepest = 0;
+                SetBigPictureActive(true);
+                carousel.SetFormFactor(factor, scale);
+                // The layout may wait, but not for an event: whoever asks for a tile's place gets
+                // the new one. Checked before the selection moves, as that lays the tiles out.
+                const QModelIndex last = model.index(games - 1, 0);
+                const auto place = [&] { return carousel.visualRect(last); };
+                const auto place_after_layout = [&] {
+                    carousel.doItemsLayout();
+                    return place();
+                };
+                const QRect entered = place();
+                QCOMPARE(entered, place_after_layout());
+                // Between two sizes of Big Picture, less of Qt asks for a layout.
+                carousel.SetFormFactor(factor == Factor::TV ? Factor::Tablet : Factor::TV, 1.0);
+                const QRect other_size = place();
+                QCOMPARE(other_size, place_after_layout());
+                QVERIFY(other_size != entered);
+                carousel.SetFormFactor(factor, scale);
+                // This scrolls to the tile's new place.
+                carousel.setCurrentIndex(last);
+                QVERIFY(carousel.viewport()->rect().contains(
+                    carousel.visualRect(carousel.currentIndex()).center()));
+                QApplication::processEvents();
+                if (carousel.deepest > 1) {
+                    nested.append(QStringLiteral("%1x%2 with %3 games: %4 deep")
+                                      .arg(size.width())
+                                      .arg(size.height())
+                                      .arg(games)
+                                      .arg(carousel.deepest));
+                }
+            }
+        }
+        QVERIFY2(nested.isEmpty(), qPrintable(nested.join(u"; "_s)));
+    }
+
     void paper1080pAndScaledGeometry() {
         // Exact Paper R10.03 (a12XC) geometry check at 1920x1080.
         {
@@ -1006,6 +1096,147 @@ private slots:
         QVERIFY(!prefs.isVisible());
     }
 
+    void focusMarkFollowsInput_data() {
+        QTest::addColumn<bool>("mouse");
+        QTest::newRow("controller") << false;
+        QTest::newRow("mouse") << true;
+    }
+
+    void focusMarkFollowsInput() {
+        // The mark is for the controller and the keyboard: after the mouse, no focus shows it.
+        QFETCH(bool, mouse);
+        Home home({1920, 1080}, GameGrid::Mode::Carousel);
+        QVERIFY(home.nav.HandleAction(NavAction::Up));
+        if (mouse) {
+            QTest::mouseClick(&home.top, Qt::LeftButton);
+        }
+        QDialog dialog(&home);
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* first = new PillButton(u"First"_s);
+        auto* second = new PillButton(u"Second"_s);
+        layout->addWidget(first);
+        layout->addWidget(second);
+        // A window that chooses its first button before it is active, as the settings do
+        second->setFocus(Qt::TabFocusReason);
+        Show(dialog, {360, 200});
+        QTRY_COMPARE(QApplication::focusWidget(), second);
+        QCOMPARE(HasKeyboardFocus(second), !mouse);
+        // Away to another window and back
+        home.activateWindow();
+        QTRY_VERIFY(!second->hasFocus());
+        dialog.activateWindow();
+        QTRY_COMPARE(QApplication::focusWidget(), second);
+        QCOMPARE(HasKeyboardFocus(second), !mouse);
+        // A window that moves the focus itself, as a menu does between its pages
+        first->setFocus(Qt::TabFocusReason);
+        QCOMPARE(HasKeyboardFocus(first), !mouse);
+        // The other kind of input changes it for the next focus.
+        if (mouse) {
+            QTest::keyClick(first, Qt::Key_Shift);
+        } else {
+            QTest::mousePress(&dialog, Qt::LeftButton, {}, {1, 1});
+        }
+        second->setFocus(Qt::TabFocusReason);
+        QCOMPARE(HasKeyboardFocus(second), mouse);
+        QTest::mousePress(&dialog, Qt::LeftButton, {}, {1, 1});
+        first->setFocus(Qt::TabFocusReason);
+        QVERIFY(!HasKeyboardFocus(first));
+        QVERIFY(home.nav.HandleAction(NavAction::Confirm));
+        second->setFocus(Qt::TabFocusReason);
+        QVERIFY(HasKeyboardFocus(second));
+    }
+
+    void focusMarkChangesInPlace() {
+        // The mark appears on the button that already has the focus: one the mouse opened is the
+        // one the controller accepts.
+        class Row final : public QWidget {
+        public:
+            QRegion painted;
+
+        protected:
+            void paintEvent(QPaintEvent* event) override {
+                painted += event->region();
+            }
+        };
+        Home home({1920, 1080}, GameGrid::Mode::Carousel);
+        auto& nav = home.nav;
+        QDialog dialog(&home);
+        auto* outer = new QVBoxLayout(&dialog);
+        auto* row = new Row;
+        row->setAttribute(Qt::WA_OpaquePaintEvent); // Not painted for the window around it
+        outer->addWidget(row);
+        auto* layout = new QVBoxLayout(row);
+        auto* button = new PillButton(u"Accept"_s);
+        auto* target = new PillButton(u"Target"_s);
+        layout->addWidget(button);
+        layout->addWidget(target);
+        QShortcut shortcut(QKeySequence(Qt::Key_F5), &dialog);
+        connect(&shortcut, &QShortcut::activated, target,
+                [target] { target->setFocus(Qt::TabFocusReason); });
+        const auto press_mouse = [&] {
+            QTest::mousePress(&dialog, Qt::LeftButton, {}, {1, 1});
+            QTest::mouseRelease(&dialog, Qt::LeftButton, {}, {1, 1});
+        };
+        press_mouse();
+        button->setFocus(Qt::TabFocusReason);
+        Show(dialog, {360, 200});
+        QTRY_COMPARE(QApplication::focusWidget(), button);
+        QVERIFY(!HasKeyboardFocus(button));
+
+        const auto changes = [&](bool mark, auto&& input) {
+            QTest::qWait(20);
+            row->painted = {};
+            input();
+            QCOMPARE(QApplication::focusWidget(), button);
+            QCOMPARE(HasKeyboardFocus(button), mark);
+            // The row around the button is painted again too, all of it: it can draw the ring.
+            QTRY_COMPARE(row->painted, QRegion(row->rect()));
+        };
+        changes(true, [&] { nav.HandleAction(NavAction::Confirm); });
+        changes(false, press_mouse);
+        changes(true, [&] { QTest::keyClick(button, Qt::Key_Shift); });
+
+        // A key taken by a shortcut
+        press_mouse();
+        QTest::keyClick(button, Qt::Key_F5);
+        QCOMPARE(QApplication::focusWidget(), target);
+        QVERIFY(HasKeyboardFocus(target));
+
+        // The focus given back to a widget after the mouse
+        nav.PushFocusRestore(button);
+        press_mouse();
+        nav.RestoreFocus();
+        QCOMPARE(QApplication::focusWidget(), button);
+        QVERIFY(!HasKeyboardFocus(button));
+
+        // Big Picture starts with the mark, whatever was used in it last.
+        nav.SetEnabled(false);
+        nav.SetEnabled(true);
+        target->setFocus(Qt::TabFocusReason);
+        QVERIFY(HasKeyboardFocus(target));
+    }
+
+    void settingsFirstFocus() {
+        Home home({1920, 1080}, GameGrid::Mode::Carousel);
+        QVERIFY(home.nav.HandleAction(NavAction::Up));
+        Preferences prefs({1400, 860});
+        QTRY_VERIFY(prefs.page.isAncestorOf(QApplication::focusWidget()));
+        QVERIFY(HasKeyboardFocus(QApplication::focusWidget()));
+    }
+
+    void settingsSubPageFocus() {
+        Home home({1920, 1080}, GameGrid::Mode::Carousel);
+        QVERIFY(home.nav.HandleAction(NavAction::Up));
+        Preferences prefs({1400, 860});
+        auto* selector = new SegmentedControl({u"One"_s, u"Two"_s});
+        const int page = prefs.page.AddSubPage(0, u"Sub page"_s, {});
+        SettingsPage::AddRow(prefs.page.AddSection(page, u"Values"_s), u"Value"_s, {}, {},
+                             Color::Info(), selector);
+        QVERIFY(prefs.isActiveWindow());
+        prefs.page.SetCategory(page);
+        QVERIFY(HasKeyboardFocus(selector));
+    }
+
     void settingsValueRows() {
         QWidget host;
         BigPictureNav nav(&host);
@@ -1100,6 +1331,171 @@ private slots:
         QVERIFY(nav.HandleAction(NavAction::Right));
         QVERIFY(Button(prefs.page, u"General")->isChecked());
         QCOMPARE(QApplication::focusWidget(), prefs.switches.first());
+    }
+
+    void listRingLeavesNoTrace_data() {
+        QTest::addColumn<QSize>("size");
+        QTest::newRow("1080p") << QSize(1920, 1080);
+        QTest::newRow("wide line") << QSize(3008, 1692);
+        QTest::newRow("tablet") << QSize(1194, 834);
+    }
+
+    void listRingLeavesNoTrace() {
+        QFETCH(QSize, size);
+        Home home(size, GameGrid::Mode::Grid);
+        home.model.setColumnCount(5);
+        QWidget window;
+        GameTree tree(&window);
+        tree.setGeometry(20, 20, size.width() - 40, size.height() - 40);
+        tree.SetModel(&home.model);
+        tree.SetFormFactor(FormFactorForSize(size), BigPictureTvScale(size));
+        Show(window, size);
+        // Narrower than the view, as they are in the library
+        tree.header()->setSectionResizeMode(0, QHeaderView::Fixed);
+        tree.header()->resizeSection(0, tree.header()->sectionSize(0) - 8);
+        tree.setFocus(Qt::TabFocusReason);
+        tree.setCurrentIndex(home.model.index(0, 0));
+        QApplication::processEvents();
+        for (const int row : {1, 2, 1, 0}) {
+            tree.setCurrentIndex(home.model.index(row, 0));
+            QApplication::processEvents();
+            const auto moved = window.screen()->grabWindow(window.winId()).toImage();
+            QVERIFY(!moved.isNull());
+            tree.viewport()->update();
+            QApplication::processEvents();
+            QCOMPARE(moved, window.screen()->grabWindow(window.winId()).toImage());
+        }
+    }
+
+    void focusRingStandsOutOnAccent() {
+        QWidget window;
+        auto* row = new QHBoxLayout(&window);
+        using Kind = PillButton::Kind;
+        for (const auto& [kind, ring] : {std::pair{Kind::Accent, Color::Text()},
+                                         {Kind::Control, Color::Accent()},
+                                         {Kind::Light, Color::Accent()}}) {
+            auto* button = new PillButton(u"Add game folder"_s, {}, kind, 44, &window);
+            row->addWidget(button);
+            Show(window, {600, 120});
+            const auto edge = [button] {
+                return button->grab().toImage().pixelColor(button->width() / 2, 2).rgb();
+            };
+            button->clearFocus();
+            QVERIFY(edge() != ring.rgb());
+            button->setFocus(Qt::TabFocusReason);
+            window.setAttribute(Qt::WA_KeyboardFocusChange);
+            QCOMPARE(edge(), ring.rgb());
+        }
+    }
+
+    void focusRingStandsOutOnSegments() {
+        using Kind = SegmentedControl::Kind;
+        for (const auto& [kind, ring] :
+             {std::pair{Kind::Light, Color::Accent()}, {Kind::Accent, Color::Text()}}) {
+            QWidget window;
+            SegmentedControl filter({u"All"_s, u"Switch 2"_s}, kind, 48, &window);
+            filter.resize(filter.sizeHint());
+            Show(window, {600, 120});
+            // The top edge of the chosen option, a few pixels inside the control
+            const auto edge = [&filter] {
+                const auto image = filter.grab().toImage();
+                return image.pixelColor((QPointF(30, 5) * image.devicePixelRatio()).toPoint())
+                    .rgb();
+            };
+            filter.clearFocus();
+            QVERIFY(edge() != ring.rgb());
+            const auto unfocused = filter.grab().toImage();
+            filter.setFocus(Qt::TabFocusReason);
+            // After a click nothing shows the focus, as on buttons.
+            window.setAttribute(Qt::WA_KeyboardFocusChange, false);
+            QCOMPARE(filter.grab().toImage(), unfocused);
+            window.setAttribute(Qt::WA_KeyboardFocusChange);
+            QCOMPARE(edge(), ring.rgb());
+        }
+    }
+
+    void settingsLinkFocus() {
+        Preferences prefs({1920, 1080});
+        auto& page = prefs.page;
+        ToggleSwitch filter, limit;
+        SettingsPage::AddRow(page.AddSection(1, u"Textures"_s, true), u"Filter"_s, {}, {},
+                             Color::Info(), &filter);
+        SettingsPage::AddRow(page.AddSection(1, u"Frame rate"_s, true), u"Limit"_s, {}, {},
+                             Color::Info(), &limit);
+        auto* link = SettingsPage::SectionLink(u"Frame rate"_s);
+        connect(link, &QAbstractButton::clicked, &page, [&] { page.SetTab(1, u"Frame rate"_s); });
+        page.AddSection(0, u"Quick"_s, false, link);
+        QApplication::processEvents();
+        BigPictureNav nav(&prefs);
+        nav.SetEnabled(true);
+        QVERIFY(link->isVisible());
+        link->setFocus(Qt::TabFocusReason);
+        QVERIFY(nav.HandleAction(NavAction::Confirm));
+        QVERIFY(!link->isVisible());
+        auto* tab = qobject_cast<QAbstractButton*>(QApplication::focusWidget());
+        QVERIFY(tab);
+        QCOMPARE(tab->text(), u"Frame rate"_s);
+        QVERIFY(tab->isChecked());
+        QTRY_VERIFY(tab->isVisible());
+        QVERIFY(nav.HandleAction(NavAction::Down));
+        QCOMPARE(QApplication::focusWidget(), &limit);
+    }
+
+    void settingsSearchFocus() {
+        Preferences prefs({1920, 1080});
+        auto& page = prefs.page;
+        ToggleSwitch volume;
+        SettingsPage::AddRow(page.AddSection(2, u"Output"_s, true), u"Volume"_s, {}, {},
+                             Color::Info(), &volume);
+        BigPictureNav nav(&prefs);
+        nav.SetEnabled(true);
+        // A page with a single tab doesn't show it.
+        page.SetTab(2, u"Output"_s);
+        QVERIFY(volume.isVisible());
+        QCOMPARE(QApplication::focusWidget(), Button(page, u"Audio"));
+        page.SetCategory(0);
+        auto* search = page.findChild<QLineEdit*>(u"spotlightSettingsSearch"_s);
+        QVERIFY(search);
+        search->setText(u"volume"_s);
+        QApplication::processEvents();
+        QAbstractButton* result = nullptr;
+        for (auto* button : page.findChildren<QAbstractButton*>()) {
+            if (button->isVisible() && button->accessibleName().startsWith(u"Show Volume in")) {
+                result = button;
+            }
+        }
+        QVERIFY(result);
+        result->setFocus(Qt::TabFocusReason);
+        QVERIFY(nav.HandleAction(NavAction::Confirm));
+        QVERIFY(search->text().isEmpty());
+        QTRY_COMPARE(QApplication::focusWidget(), &volume);
+        // A direction pressed right after it, before the page has settled, keeps its own focus.
+        search->setText(u"volume"_s);
+        QApplication::processEvents();
+        result->setFocus(Qt::TabFocusReason);
+        QVERIFY(nav.HandleAction(NavAction::Confirm));
+        QVERIFY(nav.HandleAction(NavAction::Up));
+        auto* const moved = QApplication::focusWidget();
+        QVERIFY(moved && moved != &volume && moved != Button(page, u"Audio"));
+        QTest::qWait(50);
+        QCOMPARE(QApplication::focusWidget(), moved);
+        // A game that is running can lock the setting: the category keeps the focus, or the open
+        // tab if the page shows its tabs.
+        volume.setEnabled(false);
+        const auto open_locked = [&] {
+            search->setText(u"volume"_s);
+            QApplication::processEvents();
+            result->setFocus(Qt::TabFocusReason);
+            QVERIFY(nav.HandleAction(NavAction::Confirm));
+            QTest::qWait(50);
+        };
+        open_locked();
+        QCOMPARE(QApplication::focusWidget(), Button(page, u"Audio"));
+        ToggleSwitch gain;
+        SettingsPage::AddRow(page.AddSection(2, u"Input"_s, true), u"Gain"_s, {}, {}, Color::Info(),
+                             &gain);
+        open_locked();
+        QCOMPARE(QApplication::focusWidget(), Button(page, u"Output"));
     }
 
     void settingsRowInView_data() {
@@ -1447,6 +1843,58 @@ private slots:
         QCOMPARE(QApplication::focusWidget(), &table);
     }
 
+    void keypadKeys() {
+        Home home({1920, 1080}, GameGrid::Mode::Carousel);
+        auto* play = Button(home.hero, u"Play");
+        auto* actions = Button(home.hero, u"Selected game actions");
+        QVERIFY(play && actions);
+        play->setFocus(Qt::TabFocusReason);
+        // As macOS sends its arrow keys, and every platform a keypad's
+        QTest::keyClick(play, Qt::Key_Right, Qt::KeypadModifier);
+        QCOMPARE(QApplication::focusWidget(), actions);
+        QTest::keyClick(actions, Qt::Key_Left, Qt::KeypadModifier);
+        QCOMPARE(QApplication::focusWidget(), play);
+        QSignalSpy launch(&home.hero, &Hero::PlayRequested);
+        QTest::keyClick(play, Qt::Key_Enter, Qt::KeypadModifier);
+        QCOMPARE(launch.count(), 1);
+        // With any other modifier the key is still not Confirm.
+        QTest::keyClick(play, Qt::Key_Enter, Qt::KeypadModifier | Qt::ShiftModifier);
+        QCOMPARE(launch.count(), 1);
+    }
+
+    void confirmActivatesOnce_data() {
+        QTest::addColumn<bool>("editable");
+        QTest::newRow("read only") << false;
+        QTest::newRow("editable") << true;
+    }
+
+    void confirmActivatesOnce() {
+        // Confirm in a dialog's list activates the item, once, and doesn't edit it.
+        QFETCH(bool, editable);
+        Home home({1920, 1080}, GameGrid::Mode::Carousel);
+        QDialog dialog(&home);
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* view = new QTreeView;
+        layout->addWidget(view);
+        QStandardItemModel model;
+        auto* item = new QStandardItem(u"Room"_s);
+        item->setEditable(editable);
+        model.appendRow(item);
+        view->setModel(&model);
+        dialog.open();
+        dialog.activateWindow();
+        view->setCurrentIndex(item->index());
+        view->setFocus();
+        QTRY_COMPARE(QApplication::focusWidget(), view);
+        const auto triggers = view->editTriggers();
+        QSignalSpy activated(view, &QTreeView::activated);
+        QVERIFY(home.nav.HandleAction(NavAction::Confirm));
+        QCOMPARE(activated.count(), 1);
+        QCOMPARE(activated.first().first().toModelIndex(), item->index());
+        QVERIFY(view->findChildren<QLineEdit*>().isEmpty());
+        QCOMPARE(view->editTriggers(), triggers);
+    }
+
     void controllerRoomTree() {
         Home home({1920, 1080}, GameGrid::Mode::Carousel);
         QTreeView tree(&home);
@@ -1611,6 +2059,63 @@ private slots:
         QCOMPARE(exit.count(), 0);
     }
 
+    void loadingScreenAsksToStop() {
+        Session session;
+        BigPictureNav nav(&session);
+        nav.SetGameplayActiveCallback([] { return QApplication::activeModalWidget() == nullptr; });
+        nav.SetEnabled(true);
+        // The loading screen covers the game until it is loaded.
+        QWidget loading(&session);
+        QPushButton cancel(&loading);
+        cancel.setObjectName(u"spotlightLoadingCancel"_s);
+        QDialog question(&session);
+        connect(&cancel, &QAbstractButton::clicked, &question, &QDialog::open);
+        loading.show();
+        QSignalSpy asked(&cancel, &QAbstractButton::clicked);
+        QSignalSpy guide(&nav, &BigPictureNav::GuideRequested);
+        // Starting the game takes longer than the wait. The press from the library is read once the
+        // event loop runs again, after the timers that are due.
+        BigPictureNav::IgnoreHeldUpPresses(&cancel);
+        bool pressed = false;
+        QTimer::singleShot(600, &nav, [&] {
+            pressed = true;
+            QVERIFY(!nav.HandleAction(NavAction::Back));
+        });
+        QTest::qSleep(800);
+        QTRY_VERIFY(pressed);
+        QCOMPARE(asked.count(), 0);
+        QTRY_VERIFY(cancel.property("controllerReady").toBool());
+        for (const auto action : {NavAction::Back, NavAction::Guide}) {
+            QVERIFY(nav.HandleAction(action));
+            QCOMPARE(asked.count(), 1);
+            QVERIFY(question.isVisible());
+            // The same button answers the question; it doesn't ask again.
+            QVERIFY(nav.HandleAction(action));
+            QVERIFY(!question.isVisible());
+            QCOMPARE(asked.count(), 1);
+            asked.clear();
+        }
+        // The rest of the buttons are the game's, as when it plays.
+        for (const auto action :
+             {NavAction::Up, NavAction::Down, NavAction::Left, NavAction::Right, NavAction::Confirm,
+              NavAction::ContextMenu, NavAction::Search, NavAction::PagePrev, NavAction::PageNext,
+              NavAction::Settings, NavAction::ExitBigPicture}) {
+            QVERIFY(!nav.HandleAction(action));
+        }
+        QCOMPARE(asked.count(), 0);
+        QCOMPARE(guide.count(), 0);
+        // The game finishes loading while the question is open.
+        QVERIFY(nav.HandleAction(NavAction::Back));
+        loading.hide();
+        QVERIFY(nav.HandleAction(NavAction::Back));
+        QVERIFY(!question.isVisible());
+        QCOMPARE(asked.count(), 1);
+        QVERIFY(!nav.HandleAction(NavAction::Back));
+        QVERIFY(nav.HandleAction(NavAction::Guide));
+        QCOMPARE(guide.count(), 1);
+        QCOMPARE(asked.count(), 1);
+    }
+
     void guideAndLiveGameplayGuard() {
         Session session;
         BigPictureNav nav(&session);
@@ -1691,6 +2196,7 @@ private slots:
             auto* keyboard = QApplication::activeModalWidget();
             QCOMPARE(keyboard->objectName(), u"spotlightControllerKeyboard"_s);
             QTRY_COMPARE(QApplication::focusWidget(), Button(*keyboard, u"q"));
+            QVERIFY(HasKeyboardFocus(QApplication::focusWidget()));
             QVERIFY(nav.HandleAction(NavAction::Confirm));
             QVERIFY(home.search->text().isEmpty());
             if (save) {
@@ -1704,8 +2210,47 @@ private slots:
                 QVERIFY(nav.HandleAction(NavAction::Back));
             }
             QTRY_COMPARE(QApplication::focusWidget(), home.search);
+            QVERIFY(HasKeyboardFocus(home.search));
             QCOMPARE(home.search->text(), save ? u"q"_s : QString{});
         }
+    }
+
+    void controllerNumberEntry() {
+        QWidget window;
+        QVBoxLayout column(&window);
+        QSpinBox spin;
+        spin.setRange(-10, 500);
+        QPushButton first(u"First"_s);
+        QLineEdit digits, text;
+        digits.setInputMethodHints(Qt::ImhDigitsOnly);
+        for (QWidget* field : std::initializer_list<QWidget*>{&first, &spin, &digits, &text}) {
+            column.addWidget(field);
+        }
+        Show(window, {1194, 834});
+        BigPictureNav nav(&window);
+        nav.SetEnabled(true);
+        for (QWidget* field : std::initializer_list<QWidget*>{&spin, &digits, &text}) {
+            const bool number = field != &text;
+            QVERIFY(nav.HandleAction(NavAction::Down));
+            QCOMPARE(QApplication::focusWidget(), field);
+            QVERIFY(nav.HandleAction(NavAction::Confirm));
+            QTRY_VERIFY(QApplication::activeModalWidget());
+            auto* keyboard = QApplication::activeModalWidget();
+            QTRY_COMPARE(QApplication::focusWidget(), Button(*keyboard, number ? u"1" : u"q"));
+            for (const auto* key : {u"q", u".", u"Space", u"Shift"}) {
+                QCOMPARE(Button(*keyboard, key)->isEnabled(), !number);
+            }
+            for (const auto* key : {u"0", u"-", u"Clear", u"OK", u"Cancel"}) {
+                QVERIFY(Button(*keyboard, key)->isEnabled());
+            }
+            QVERIFY(nav.HandleAction(NavAction::Confirm));
+            Button(*keyboard, u"OK")->click();
+            QTRY_VERIFY(!QApplication::activeModalWidget());
+            QTRY_VERIFY(field->hasFocus());
+        }
+        QCOMPARE(spin.value(), 1); // Moving to it selected the 0 it had
+        QCOMPARE(digits.text(), u"1"_s);
+        QCOMPARE(text.text(), u"q"_s);
     }
 
     void nestedMenuRestoresGuideBeforeLibrary() {

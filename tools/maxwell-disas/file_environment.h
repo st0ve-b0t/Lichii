@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdlib>
+#include <limits>
 #include <sys/stat.h>
 #include "shader_recompiler/environment.h"
 
@@ -23,6 +24,9 @@ public:
         }
         return code[(address - read_lowest) / sizeof(u64)];
     }
+    // The whole input file is the program, and reads outside it abort: analysis may follow it to
+    // its end however long it is.
+    [[nodiscard]] u32 ProgramSizeLimit() const override { return (std::numeric_limits<u32>::max)(); }
     [[nodiscard]] u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override { return 0; }
     [[nodiscard]] Shader::TextureType ReadTextureType(u32 handle) override {
         auto const it{texture_types.find(handle)};

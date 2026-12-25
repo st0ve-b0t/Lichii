@@ -6,10 +6,17 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <future>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
+#include <set>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -579,6 +586,282 @@ TEST_CASE("A solid NCZ reader recovers once a full disk or the decoder budget cl
         CheckRead(file, fixture.expected, Header, 1);
         CHECK(file->IsReadable());
         CheckRead(file, fixture.expected, fixture.expected.size() - 1000, 1000);
+    }
+}
+
+TEST_CASE("A solid NCZ reader moves its cache once when a write fails", "[ncz][resource]") {
+    // Each folder takes `limit` bytes, whatever free space it claims, and `then` once it has
+    // refused some.
+    struct Disk {
+        std::size_t limit{};
+        std::optional<std::size_t> then{};
+    };
+    static std::map<std::string, u64> free_space;
+    free_space = {{"first", u64{1} << 40}, {"second", u64{1} << 40}};
+    // Folders that have room but where no file can be made.
+    static std::set<std::string> unusable;
+    unusable.clear();
+    struct Disks {
+        std::map<std::string, Disk> by_folder;
+        std::vector<std::string> used;
+        bool full_when_refused{};
+        u64 room_elsewhere{u64{1} << 40}; ///< What the other folder then has
+    };
+    class QuotaCache final : public Core::Crypto::NczCache {
+    public:
+        QuotaCache(Disks& disks_, u64 size_, std::vector<std::filesystem::path> folders_)
+            : NczCache{size_, std::move(folders_)}, disks{disks_} {}
+        bool Write(std::span<const u8> bytes, u64 offset) override {
+            const auto folder = Folder().filename().string();
+            if (offset == 0) {
+                disks.used.push_back(folder);
+            }
+            auto& disk = disks.by_folder[folder];
+            if (offset + bytes.size() > disk.limit) {
+                disk.limit = disk.then.value_or(disk.limit);
+                if (disks.full_when_refused) {
+                    // Something else took this disk's space and gave the other's back.
+                    for (auto& [name, available] : free_space) {
+                        available = name == folder ? 0 : disks.room_elsewhere;
+                    }
+                }
+                return false;
+            }
+            return Core::Crypto::NczCache::Write(bytes, offset);
+        }
+
+    private:
+        Disks& disks;
+    };
+    struct Root {
+        ~Root() {
+            Core::Crypto::NczCache::SetFreeSpaceProviderForTest(nullptr);
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+        std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                     ("lichii-ncz-move-" + std::to_string(std::random_device{}()));
+    } root;
+    Core::Crypto::NczCache::SetFreeSpaceProviderForTest(
+        [](const std::filesystem::path& folder) -> std::optional<u64> {
+            const auto folder_name = folder.filename().string();
+            if (unusable.contains(folder_name)) {
+                // The cache makes the folder, asks this, and then makes its file.
+                std::error_code ec;
+                std::filesystem::remove_all(folder, ec);
+            }
+            return free_space[folder_name];
+        });
+    const auto fixture = MakeSolid(0x300007, 3);
+    constexpr std::size_t All = 0x400000;
+    constexpr std::size_t Part = Header + 0x200000; // Two of its four writes.
+    Disks disks;
+    disks.by_folder = {{"first", {Part}}, {"second", {All}}};
+    const auto open = [&] {
+        return Core::Crypto::DecompressNCZ(
+            fixture.source, "synthetic.nca",
+            std::make_unique<QuotaCache>(disks, fixture.expected.size(),
+                                         std::vector{root.path / "first", root.path / "second"}));
+    };
+    using Used = std::vector<std::string>;
+    const std::size_t end = fixture.expected.size() - 7;
+    std::array<u8, 7> out{};
+
+    SECTION("the read that failed gets its bytes from the other folder") {
+        const auto file = open();
+        REQUIRE(file);
+        CheckRead(file, fixture.expected, Header, 7);
+        CheckRead(file, fixture.expected, end, 7);
+        CHECK(file->IsReadable());
+        CHECK(disks.used == Used{"first", "second"});
+        CheckRead(file, fixture.expected, 0, fixture.expected.size());
+        CHECK(disks.used == Used{"first", "second"});
+    }
+    SECTION("a second failure ends the read") {
+        disks.by_folder["second"].limit = Part;
+        const auto file = open();
+        REQUIRE(file);
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CHECK_FALSE(file->IsReadable());
+        CHECK(disks.used == Used{"first", "second"});
+        // As without a move: the next read tries again, then they wait. One folder each time.
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CHECK(disks.used == Used{"first", "second", "first"});
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CHECK(disks.used == Used{"first", "second", "first"});
+        disks.by_folder["second"].limit = All;
+        std::this_thread::sleep_for(std::chrono::milliseconds{300});
+        CheckRead(file, fixture.expected, end, 7);
+        CHECK(file->IsReadable());
+        CHECK(disks.used == Used{"first", "second", "first", "second"});
+    }
+    SECTION("one move, although the first folder has room again") {
+        disks.by_folder["second"].limit = Part;
+        disks.full_when_refused = true;
+        const auto file = open();
+        REQUIRE(file);
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CHECK_FALSE(file->IsReadable());
+        CHECK(disks.used == Used{"first", "second"});
+    }
+    SECTION("the move leaves all the tries of the header") {
+        disks.by_folder["second"].limit = 0;
+        const auto file = open();
+        REQUIRE(file);
+        CheckRead(file, fixture.expected, Header, 7);
+        disks.by_folder["first"].limit = 0;
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        for (const auto wait : {0, 300, 600, 1100}) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{wait});
+            const auto tries = disks.used.size();
+            CHECK(file->Read(out.data(), out.size(), end) == 0);
+            CHECK(disks.used.size() == tries + 1);
+        }
+    }
+    SECTION("no move without room in the other folder") {
+        free_space["second"] = fixture.expected.size() - 1;
+        const auto file = open();
+        REQUIRE(file);
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CHECK_FALSE(file->IsReadable());
+        CHECK(disks.used == Used{"first"});
+    }
+    SECTION("no move under a decode limit, even one with room for all of it") {
+        const auto file = open();
+        REQUIRE(file);
+        CheckRead(file, fixture.expected, Part - 7, 7);
+        {
+            const std::atomic_bool cancel{};
+            const Core::Crypto::SolidDecodeLimit limit{cancel, All};
+            CHECK(file->Read(out.data(), out.size(), end) == 0);
+        }
+        CHECK(disks.used == Used{"first"});
+        CheckRead(file, fixture.expected, end, 7);
+        CHECK(disks.used == Used{"first", "second"});
+    }
+    SECTION("a folder that refuses the header is left when the file opens") {
+        disks.by_folder["first"].limit = 0;
+        const auto file = open();
+        REQUIRE(file);
+        CHECK(disks.used == Used{"first", "second"});
+        CheckRead(file, fixture.expected, end, 7);
+    }
+    SECTION("a move when the file opens is the only one") {
+        disks.by_folder = {{"first", {0}}, {"second", {Part}}};
+        disks.full_when_refused = true;
+        const auto file = open();
+        REQUIRE(file);
+        REQUIRE(disks.used == Used{"first", "second"});
+        // The first folder has room again.
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CHECK(disks.used == Used{"first", "second"});
+    }
+    SECTION("so is one to a folder that had refused this size") {
+        {
+            Core::Crypto::NczCache other{fixture.expected.size(), {root.path / "second"}};
+            REQUIRE(other.IsOpen());
+            other.CloseAfterFault();
+        }
+        disks.by_folder = {{"first", {0}}, {"second", {Part}}};
+        disks.full_when_refused = true;
+        const auto file = open();
+        REQUIRE(file);
+        REQUIRE(disks.used == Used{"first", "second"});
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CHECK(disks.used == Used{"first", "second"});
+    }
+    SECTION("the first folder of a cache that could not be opened is no move") {
+        unusable = {"first", "second"};
+        auto cache = std::make_unique<QuotaCache>(
+            disks, fixture.expected.size(), std::vector{root.path / "first", root.path / "second"});
+        REQUIRE_FALSE(cache->IsOpen());
+        unusable.clear();
+        const auto file =
+            Core::Crypto::DecompressNCZ(fixture.source, "synthetic.nca", std::move(cache));
+        REQUIRE(file);
+        REQUIRE(disks.used == Used{"first"});
+        CheckRead(file, fixture.expected, end, 7);
+        CHECK(disks.used == Used{"first", "second"});
+    }
+    SECTION("so is one that a later read makes") {
+        disks.by_folder["second"].limit = Part;
+        disks.full_when_refused = true;
+        const auto file = open();
+        REQUIRE(file);
+        SECTION("because the other folder had no room yet") {
+            disks.room_elsewhere = 0;
+            CHECK(file->Read(out.data(), out.size(), end) == 0);
+            disks.room_elsewhere = u64{1} << 40;
+            free_space["second"] = disks.room_elsewhere;
+        }
+        SECTION("because the failed one had a decode limit") {
+            const std::atomic_bool cancel{};
+            const Core::Crypto::SolidDecodeLimit limit{cancel, All};
+            CHECK(file->Read(out.data(), out.size(), end) == 0);
+        }
+        REQUIRE(disks.used == Used{"first"});
+        CheckRead(file, fixture.expected, Header, 7);
+        REQUIRE(disks.used == Used{"first", "second"});
+        CHECK(file->IsReadable());
+        // The first folder has room again.
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CHECK(disks.used == Used{"first", "second"});
+    }
+    SECTION("a later read that stays in the folder is no move") {
+        disks.by_folder["first"] = {Part, All};
+        free_space["second"] = 0;
+        const auto file = open();
+        REQUIRE(file);
+        CHECK(file->Read(out.data(), out.size(), end) == 0);
+        CheckRead(file, fixture.expected, Header, 7);
+        REQUIRE(disks.used == Used{"first", "first"});
+        disks.by_folder["first"] = {Part};
+        free_space["second"] = u64{1} << 40;
+        CheckRead(file, fixture.expected, end, 7);
+        CHECK(disks.used == Used{"first", "first", "second"});
+    }
+    SECTION("a folder where no file can be made is no move") {
+        disks.full_when_refused = true;
+        SECTION("in a read") {
+            const auto file = open();
+            REQUIRE(file);
+            CheckRead(file, fixture.expected, Header, 7);
+            unusable = {"second"};
+            CHECK(file->Read(out.data(), out.size(), end) == 0);
+            // Nothing was decoded again. The next read tries once, and then they wait.
+            CHECK(disks.used == Used{"first"});
+            CHECK_FALSE(file->IsReadable());
+            CHECK(file->Read(out.data(), out.size(), end) == 0);
+            CHECK(disks.used == Used{"first", "first"});
+            CHECK(file->Read(out.data(), out.size(), end) == 0);
+            CHECK(disks.used == Used{"first", "first"});
+            unusable.clear();
+            std::this_thread::sleep_for(std::chrono::milliseconds{300});
+            CheckRead(file, fixture.expected, Header, 7);
+            REQUIRE(disks.used == Used{"first", "first", "second"});
+        }
+        SECTION("in a read, and the next one can make it") {
+            const auto file = open();
+            REQUIRE(file);
+            CheckRead(file, fixture.expected, Header, 7);
+            unusable = {"second"};
+            CHECK(file->Read(out.data(), out.size(), end) == 0);
+            unusable.clear();
+            CheckRead(file, fixture.expected, end, 7);
+            CHECK(disks.used == Used{"first", "second"});
+        }
+        SECTION("when the file opens") {
+            disks.by_folder["first"] = {0, Part};
+            unusable = {"second"};
+            const auto file = open();
+            REQUIRE(file);
+            REQUIRE(disks.used == Used{"first", "first"});
+            unusable.clear();
+            std::filesystem::create_directories(root.path / "second");
+            CheckRead(file, fixture.expected, Header, 7);
+            CheckRead(file, fixture.expected, end, 7);
+            CHECK(disks.used == Used{"first", "first", "second"});
+        }
     }
 }
 

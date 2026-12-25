@@ -4,8 +4,11 @@
 // A cold scan adds each game's row, and its path for HOME, as soon as it is read, and says the
 // content provider is complete before the last row, so a game can start while the rest are read.
 
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <source_location>
@@ -15,6 +18,7 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QTemporaryDir>
@@ -23,6 +27,7 @@
 #include <fmt/format.h>
 #include <zstd.h>
 
+#include "common/fs/path_util.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/fssystem/fssystem_nca_header.h"
@@ -187,6 +192,232 @@ void WriteBytes(const QString& path, const std::vector<u8>& bytes) {
     Check(file.open(QIODevice::WriteOnly));
     Check(file.write(reinterpret_cast<const char*>(bytes.data()), qint64(bytes.size())) ==
           qint64(bytes.size()));
+}
+
+void CheckLibraryNotifications(const QString& root) {
+    const QString cache = root + QStringLiteral("/cache");
+    const QString games = cache + QStringLiteral("/game_list");
+    Check(QDir{}.mkpath(games));
+    const auto old_cache = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir);
+    Common::FS::SetEdenPath(Common::FS::EdenPath::CacheDir, QDir{cache}.filesystemPath());
+    UISettings::values.cache_game_list.SetValue(true);
+    UISettings::values.game_dirs = {{.path = games.toStdString()}};
+    const QString first = games + QStringLiteral("/first.nsp");
+    const QString second = games + QStringLiteral("/second.nsp");
+    const QString third = games + QStringLiteral("/third.nsp");
+    WriteBytes(first, MakeGame(0x0100000000010000ULL, 0x11, false));
+
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    auto vfs = std::make_shared<RealVfsFilesystem>();
+    ManualContentProvider provider;
+    system.SetContentProvider(std::make_unique<ContentProviderUnion>());
+    system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
+    system.GetFileSystemController().CreateFactories(*vfs);
+    PlayTime::PlayTimeManager play_time;
+    GameListModel model{vfs, &provider, play_time, system};
+    model.SetFlat(true);
+    int scans = 0;
+    int resets = 0;
+    QEventLoop loop;
+    QObject::connect(&model, &GameListModel::PopulatingCompleted, &loop, [&] {
+        ++scans;
+        loop.quit();
+    });
+    QObject::connect(&model, &GameListModel::rowsRemoved, &loop, [&] { ++resets; });
+    QTimer::singleShot(30000, &loop, [&] { loop.exit(1); });
+    model.PopulateAsync(UISettings::values.game_dirs);
+    Check(loop.exec() == 0);
+    Check(model.rowCount() == 1);
+    QFileSystemWatcher* watcher = nullptr;
+    for (auto* child : model.findChildren<QFileSystemWatcher*>()) {
+        if (child->directories().contains(games)) {
+            watcher = child;
+        }
+    }
+    Check(watcher != nullptr);
+    const auto notify = [&] {
+        Check(QMetaObject::invokeMethod(watcher, "directoryChanged", Q_ARG(QString, games)));
+    };
+    const auto idle = [] {
+        QEventLoop wait;
+        QTimer::singleShot(600, &wait, &QEventLoop::quit);
+        wait.exec();
+    };
+    notify();
+    idle();
+    Check(QFile::exists(games + QStringLiteral("/scan.v1")));
+    Check(scans <= 2);
+    const auto settled = scans;
+    const auto settled_resets = resets;
+    for (int i = 0; i < 8; ++i) {
+        QTimer::singleShot(i * 40, &model, [&] {
+            notify();
+            Check(QMetaObject::invokeMethod(watcher, "fileChanged", Q_ARG(QString, first)));
+        });
+    }
+    idle();
+    Check(scans == settled && resets == settled_resets);
+
+    QObject::connect(
+        &model, &GameListModel::PopulatingStarted, &loop,
+        [&] {
+            Check(model.IsVerifying());
+            WriteBytes(third, MakeGame(0x0100000000030000ULL, 0x33, false));
+            notify();
+        },
+        Qt::SingleShotConnection);
+    WriteBytes(second, MakeGame(0x0100000000020000ULL, 0x22, false));
+    Check(loop.exec() == 0);
+    Check(model.rowCount() == 2);
+    Check(loop.exec() == 0);
+    Check(model.rowCount() == 3);
+    Check(provider.HasEntry(0x0100000000030000ULL, ContentRecordType::Program));
+    idle();
+    Check(scans == settled + 2);
+    Common::FS::SetEdenPath(Common::FS::EdenPath::CacheDir, old_cache);
+    UISettings::values.cache_game_list.SetValue(false);
+    UISettings::values.game_dirs.clear();
+}
+
+// Every real change in a watched library still reaches the list and the content provider.
+void CheckLibraryChangesNoticed(const QString& root, bool cached) {
+    const QString cache = root + (cached ? QStringLiteral("/cached") : QStringLiteral("/uncached"));
+    const QString games = cache + QStringLiteral("/games");
+    Check(QDir{}.mkpath(games));
+    const auto old_cache = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir);
+    Common::FS::SetEdenPath(Common::FS::EdenPath::CacheDir, QDir{cache}.filesystemPath());
+    UISettings::values.cache_game_list.SetValue(cached);
+    UISettings::values.game_dirs = {{.path = games.toStdString(), .deep_scan = true}};
+    constexpr u64 First = 0x0100000000010000ULL;
+    constexpr u64 Second = 0x0100000000020000ULL;
+    constexpr u64 Third = 0x0100000000030000ULL;
+    const QString file = games + QStringLiteral("/game.nsp");
+    WriteBytes(file, MakeGame(First, 0x11, false));
+
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    auto vfs = std::make_shared<RealVfsFilesystem>();
+    ManualContentProvider provider;
+    system.SetContentProvider(std::make_unique<ContentProviderUnion>());
+    system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
+    system.GetFileSystemController().CreateFactories(*vfs);
+    PlayTime::PlayTimeManager play_time;
+    GameListModel model{vfs, &provider, play_time, system};
+    model.SetFlat(true);
+    int scans = 0;
+    QObject::connect(&model, &GameListModel::PopulatingCompleted, &model, [&] { ++scans; });
+    const auto wait_for = [](const auto& done) {
+        QElapsedTimer waited;
+        waited.start();
+        while (!done() && waited.elapsed() < 20000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents);
+        }
+        return done();
+    };
+    // The list holds these programs, and no others, once the change was noticed.
+    const auto holds = [&](std::initializer_list<u64> ids) {
+        return wait_for([&] {
+            if (model.rowCount() != static_cast<int>(ids.size())) {
+                return false;
+            }
+            for (int row = 0; row < model.rowCount(); ++row) {
+                const u64 id =
+                    model.item(row)->data(GameListItemPath::ProgramIdRole).toULongLong();
+                if (std::ranges::find(ids, id) == ids.end()) {
+                    return false;
+                }
+            }
+            return std::ranges::all_of(
+                ids, [&](u64 id) { return provider.HasEntry(id, ContentRecordType::Program); });
+        });
+    };
+    const auto idle = [] {
+        QEventLoop wait;
+        QTimer::singleShot(600, &wait, &QEventLoop::quit);
+        wait.exec();
+    };
+    QTimer wake; // Ends each wait for events
+    wake.start(20);
+    // Windows refuses to change a file that the content provider holds open.
+    const auto change = [&](const auto& apply) {
+        bool applied = false;
+        Check(wait_for([&] {
+            if (!applied) {
+                provider.ClearAllEntries();
+                applied = apply();
+            }
+            return applied;
+        }));
+    };
+    model.PopulateAsync(UISettings::values.game_dirs);
+    Check(holds({First}));
+    idle();
+
+    // Edited in place
+    change([&] {
+        WriteBytes(file, MakeGame(Second, 0x22, false));
+        return true;
+    });
+    Check(holds({Second}));
+    idle();
+    // Replaced by another file
+    const QString staged = cache + QStringLiteral("/staged");
+    WriteBytes(staged, MakeGame(Third, 0x33, false));
+    change([&] {
+        std::error_code error;
+        std::filesystem::rename(QFileInfo{staged}.filesystemFilePath(),
+                                QFileInfo{file}.filesystemFilePath(), error);
+        return !error;
+    });
+    Check(holds({Third}));
+    idle();
+    // Added in a new folder, then in that folder again
+    const QString folder = games + QStringLiteral("/more");
+    Check(QDir{}.mkpath(folder));
+    WriteBytes(folder + QStringLiteral("/first.nsp"), MakeGame(First, 0x11, false));
+    Check(holds({First, Third}));
+    idle();
+    WriteBytes(folder + QStringLiteral("/second.nsp"), MakeGame(Second, 0x22, false));
+    Check(holds({First, Second, Third}));
+    idle();
+    // Renamed, which keeps the size and the time
+    change([&] { return QFile::rename(file, games + QStringLiteral("/renamed.nsp")); });
+    Check(wait_for([&] {
+        for (int row = 0; row < model.rowCount(); ++row) {
+            if (model.item(row)->data(GameListItemPath::FullPathRole).toString().endsWith(
+                    QStringLiteral("/renamed.nsp"))) {
+                return true;
+            }
+        }
+        return false;
+    }));
+    Check(holds({First, Second, Third}));
+    idle();
+    // Deleted while scanning was off, as during a game
+    for (const bool stop_worker : {false, true}) {
+        model.SetScanEnabled(false, stop_worker);
+        const QString gone =
+            folder + (stop_worker ? QStringLiteral("/second.nsp") : QStringLiteral("/first.nsp"));
+        change([&] { return QFile::remove(gone); });
+        idle();
+        Check(model.rowCount() == (stop_worker ? 2 : 3));
+        model.SetScanEnabled(true);
+        Check(stop_worker ? holds({Third}) : holds({Second, Third}));
+        idle();
+    }
+    // The folder deleted and made again
+    change([&] { return QDir{games}.removeRecursively(); });
+    Check(holds({}));
+    idle();
+    Check(wait_for([&] { return QDir{}.mkpath(games); }));
+    WriteBytes(file, MakeGame(First, 0x11, false));
+    Check(holds({First}));
+    idle();
+    const int settled = scans;
+    idle();
+    Check(scans == settled);
+    Common::FS::SetEdenPath(Common::FS::EdenPath::CacheDir, old_cache);
+    UISettings::values.cache_game_list.SetValue(false);
+    UISettings::values.game_dirs.clear();
 }
 
 void CheckNonBootableNcaFoldersHidden(const QString& root) {
@@ -403,6 +634,9 @@ int main(int argc, char** argv) {
 
     UISettings::values.cache_game_list.SetValue(false);
     Settings::values.ext_content_from_game_dirs.SetValue(true);
+    CheckLibraryNotifications(root.path());
+    CheckLibraryChangesNoticed(root.path(), true);
+    CheckLibraryChangesNoticed(root.path(), false);
     Core::System system{Service::Account::ProfileStorage::Scratch};
     auto vfs = std::make_shared<RealVfsFilesystem>();
     ManualContentProvider provider;

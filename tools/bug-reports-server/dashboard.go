@@ -988,7 +988,10 @@ func (s *server) problem(r *http.Request, id int64) (problemDetail, error) {
 		return problemDetail{}, errNotFound
 	}
 	detail := in.detail(in.problems[i])
-	detail.Failure, err = s.latestFailure(r.Context(), id)
+	if detail.Failure, err = s.latestFailure(r.Context(), id); err != nil {
+		return problemDetail{}, err
+	}
+	detail.Numbers, err = s.latestNumbers(r.Context(), id)
 	return detail, err
 }
 

@@ -1,45 +1,4 @@
 {
-  "summary": "A way around AMD driver crashes on Windows, fixes for Super Mario Galaxy 2, Ocarina of Time, Breath of the Wild and Mario Tennis Fever, recovery for saves without a user, and a page that shows what happened to your bug reports.",
-  "changes": [
-    {
-      "icon": "cpu",
-      "title": "AMD graphics cards on Windows",
-      "body": "Lichii now avoids crashes inside AMD's driver in Switch 2 games. This is for RX 7000 and RX 9000 cards, the Radeon 890M and handhelds such as the Xbox Ally X. We haven't tried it on an AMD card yet."
-    },
-    {
-      "icon": "gamepad",
-      "title": "Super Mario Galaxy 2: Mario is back",
-      "body": "In the Switch 2 version, Mario and the other characters are no longer black or invisible, also when Mario gets a star."
-    },
-    {
-      "icon": "gamepad",
-      "title": "Zelda fixes",
-      "body": "Ocarina of Time no longer flashes black when you close the item menu above 60 FPS with FPS Unlock on. It also no longer crashes right after the start with a very large shader cache. In Breath of the Wild, scope pins land where you aim, the scope stays sharp, and the camera recognizes what you point it at."
-    },
-    {
-      "icon": "gamepad",
-      "title": "Mario Tennis Fever shadows",
-      "body": "Removes the stray dark shadows on the ground on NVIDIA cards. AMD cards need a separate fix."
-    },
-    {
-      "icon": "layers",
-      "title": "Recover saves without a user",
-      "body": "If Lichii finds saves that aren't linked to a user, you can restore them as a new user, merge them into a user you already have, or hide them. Before it merges or hides saves, Lichii makes a full backup. Nothing is deleted. If both have a save for the same game, your user keeps its own."
-    },
-    {
-      "icon": "bug",
-      "title": "Automatic reports, if you want them",
-      "body": "Lichii asks once whether it may send a small anonymized report when a game crashes or doesn't start. It is off until you say yes. You can change your answer in Settings under Diagnostics."
-    },
-    {
-      "icon": "clock",
-      "title": "See what happened to your reports",
-      "body": "Settings → Diagnostics → Bug reports shows whether a problem you reported is being worked on or should be fixed, and in which version. You can also delete your reports there."
-    },
-    {
-      "icon": "sparkles",
-      "title": "Smaller fixes",
-      "body": "Games show Chinese, Japanese and Korean text without firmware installed. Also fixes crashes when closing Lichii or the Installing window."
-    }
-  ]
+  "summary": "",
+  "changes": []
 }

@@ -58,10 +58,23 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         }
     }
 
+    // Written first, so that an install that is cut off leaves a trace too.
+    Log(install_dir, "Installing the staged update");
     std::error_code ec;
     const bool installed = UpdateInstaller::Install(staging, install_dir, ec);
     if (installed) {
         Log(install_dir, "Installed the staged update");
+    } else if (std::error_code ignored;
+               fs::exists(install_dir / UpdateInstaller::PendingBackupName, ignored)) {
+        Log(install_dir,
+            "Install failed, some previous files are still in .update-backup.tmp: " + ec.message());
+        MessageBoxW(nullptr,
+                    L"Lichii could not install the update, and some files of your previous version "
+                    L"could not be put back. They are in .update-backup.tmp in the Lichii folder. "
+                    L"Copy them back from there, or download Lichii again. Your settings and data "
+                    L"are not affected.",
+                    L"Lichii update", MB_OK | MB_ICONERROR);
+        return 1;
     } else {
         Log(install_dir, "Install failed, the previous files were put back: " + ec.message());
         MessageBoxW(nullptr,

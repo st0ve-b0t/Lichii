@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include "common/fs/file.h"
@@ -154,3 +161,239 @@ TEST_CASE("Real VFS reports a genuinely locked delete", "[core][vfs]") {
     CHECK_FALSE(std::filesystem::exists(path));
 }
 #endif
+
+TEST_CASE("RealVfsFile survives its RealVfsFilesystem", "[core][vfs]") {
+    // Regression test for Lichii #1673: a RealVfsFile that outlives its
+    // RealVfsFilesystem must not dereference the destroyed filesystem. Before
+    // the fix this was a use-after-free (ASan) when ~RealVfsFile touched the
+    // destroyed filesystem's mutex and reference lists during app shutdown.
+    const Tests::TempDir temp{"lichii-vfs-lifetime"};
+    const auto path = Common::FS::PathToUTF8String(temp / "lifetime.txt");
+
+    FileSys::VirtualFile file;
+    FileSys::VirtualFile lazy;
+    {
+        FileSys::RealVfsFilesystem real_fs;
+        {
+            const auto seed = real_fs.CreateFile(path, FileSys::OpenMode::ReadWrite);
+            REQUIRE(seed);
+            const std::string contents{"hello-vfs"};
+            REQUIRE(seed->Write(reinterpret_cast<const u8*>(contents.data()), contents.size(),
+                                0) == contents.size());
+        }
+
+        file = real_fs.OpenFile(path, FileSys::OpenMode::Read);
+        REQUIRE(file != nullptr);
+
+        // Open the OS handle before teardown.
+        std::array<u8, 16> buf{};
+        REQUIRE(file->Read(buf.data(), buf.size() - 1, 0) == 9);
+
+        lazy = real_fs.OpenFile(path, FileSys::OpenMode::Read);
+        REQUIRE(lazy != nullptr);
+    } // real_fs is destroyed with both files outstanding
+
+    // Destruction of the surviving files must be safe.
+    file = nullptr;
+    lazy = nullptr;
+    SUCCEED("files outlived the filesystem without touching it");
+}
+
+TEST_CASE("RealVfsFile operations after filesystem teardown are defined", "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-vfs-postmortem"};
+    const auto path = Common::FS::PathToUTF8String(temp / "postmortem.txt");
+
+    FileSys::VirtualFile file;
+    {
+        FileSys::RealVfsFilesystem real_fs;
+        {
+            const auto seed = real_fs.CreateFile(path, FileSys::OpenMode::ReadWrite);
+            REQUIRE(seed);
+            const std::string contents{"hello-vfs"};
+            REQUIRE(seed->Write(reinterpret_cast<const u8*>(contents.data()), contents.size(),
+                                0) == contents.size());
+        }
+
+        file = real_fs.OpenFile(path, FileSys::OpenMode::Read);
+        REQUIRE(file != nullptr);
+        std::array<u8, 16> buf{};
+        REQUIRE(file->Read(buf.data(), buf.size() - 1, 0) == 9);
+    } // real_fs is destroyed with the file outstanding
+
+    // An already-open handle stays usable; the filesystem object is not touched.
+    std::array<u8, 16> buf{};
+    CHECK(file->Read(buf.data(), buf.size() - 1, 0) == 9);
+    CHECK(file->GetSize() == 9);
+
+    // Operations that need the filesystem itself fail cleanly instead.
+    CHECK(file->GetContainingDirectory() == nullptr);
+    CHECK_FALSE(file->Rename("renamed"));
+}
+
+TEST_CASE("RealVfsFilesystem alive during concurrent file destruction", "[core][vfs]") {
+    // Coverage: files are dropped on another thread while the filesystem is
+    // alive, then the remaining files outlive the filesystem. This does NOT
+    // race the filesystem's own destruction (see the next case for that).
+    // Distinct paths: the cache dedupes same-path opens into one object.
+    const Tests::TempDir temp{"lichii-vfs-concurrent"};
+    std::vector<std::string> paths;
+    for (int i = 0; i < 16; i++) {
+        const auto p = Common::FS::PathToUTF8String(temp / ("c" + std::to_string(i) + ".txt"));
+        const std::ofstream seed{p, std::ios::binary | std::ios::trunc};
+        paths.push_back(p);
+    }
+
+    std::vector<FileSys::VirtualFile> files;
+    {
+        FileSys::RealVfsFilesystem real_fs;
+        for (int round = 0; round < 4; round++) {
+            for (const auto& p : paths) {
+                files.push_back(real_fs.OpenFile(p, FileSys::OpenMode::Read));
+            }
+        }
+        std::thread t([&] {
+            for (int i = 0; i < 32; i++) {
+                files[i] = nullptr;
+            }
+        });
+        t.join();
+    } // real_fs dies with files outstanding
+
+    for (auto& f : files) {
+        f = nullptr;
+    }
+    SUCCEED("concurrent destruction completed safely");
+}
+
+TEST_CASE("RealVfsFilesystem destroyed concurrently with file destruction", "[core][vfs]") {
+    // Genuine concurrent teardown: the filesystem object dies on this thread
+    // while worker threads are destroying files it handed out. Safe because
+    // file destruction only touches the shared state block, which outlives
+    // every participant.
+    const Tests::TempDir temp{"lichii-vfs-race"};
+    auto real_fs = std::make_unique<FileSys::RealVfsFilesystem>();
+    std::vector<FileSys::VirtualFile> files;
+    for (int i = 0; i < 8; i++) {
+        const auto p = Common::FS::PathToUTF8String(temp / ("r" + std::to_string(i) + ".txt"));
+        const std::ofstream seed{p, std::ios::binary | std::ios::trunc};
+    }
+    for (int i = 0; i < 8; i++) {
+        files.push_back(real_fs->OpenFile(
+            Common::FS::PathToUTF8String(temp / ("r" + std::to_string(i) + ".txt")),
+            FileSys::OpenMode::Read));
+        REQUIRE(files.back() != nullptr);
+    }
+
+    std::atomic<bool> go{false};
+    auto dropper = [&](std::size_t begin, std::size_t end) {
+        while (!go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (std::size_t i = begin; i < end; i++) {
+            files[i] = nullptr;
+        }
+    };
+    std::thread t1(dropper, 0, files.size() / 2);
+    std::thread t2(dropper, files.size() / 2, files.size());
+
+    go.store(true, std::memory_order_release);
+    real_fs.reset(); // destroy the filesystem while the droppers run
+    t1.join();
+    t2.join();
+
+    SUCCEED("filesystem destruction raced file destruction safely");
+}
+
+TEST_CASE("RealVfsFilesystem cache shares file objects for the same path", "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-vfs-cache"};
+    const auto path = Common::FS::PathToUTF8String(temp / "cache.txt");
+    FileSys::RealVfsFilesystem real_fs;
+    {
+        const auto seed = real_fs.CreateFile(path, FileSys::OpenMode::ReadWrite);
+        REQUIRE(seed);
+    }
+
+    const auto a = real_fs.OpenFile(path, FileSys::OpenMode::Read);
+    const auto b = real_fs.OpenFile(path, FileSys::OpenMode::Read);
+    REQUIRE(a != nullptr);
+    CHECK(a == b);
+}
+
+TEST_CASE("RealVfsFilesystem still evicts its least recently used handle", "[core][vfs]") {
+    // The shared-state move must not break eviction: with room for one open
+    // handle, reading a second file closes the first, and re-reading the
+    // first reopens it.
+    const Tests::TempDir temp{"lichii-vfs-evict"};
+    const auto path_a = Common::FS::PathToUTF8String(temp / "a.txt");
+    const auto path_b = Common::FS::PathToUTF8String(temp / "b.txt");
+    FileSys::RealVfsFilesystem real_fs{1};
+    for (const auto& p : {path_a, path_b}) {
+        const auto seed = real_fs.CreateFile(p, FileSys::OpenMode::ReadWrite);
+        REQUIRE(seed);
+        const std::array<u8, 1> contents{p == path_a ? u8{'a'} : u8{'b'}};
+        REQUIRE(seed->Write(contents.data(), 1, 0) == 1);
+    }
+
+    const auto a = real_fs.OpenFile(path_a, FileSys::OpenMode::Read);
+    const auto b = real_fs.OpenFile(path_b, FileSys::OpenMode::Read);
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+
+    CHECK(a->ReadByte(0) == u8{'a'});
+    CHECK(b->ReadByte(0) == u8{'b'}); // evicts a's handle
+    CHECK(a->ReadByte(0) == u8{'a'}); // reopens a, evicting b
+    CHECK(b->ReadByte(0) == u8{'b'});
+}
+
+namespace {
+
+// Runs `operation` on one thread against a file whose filesystem is destroyed on the
+// calling thread at the same moment, many times over. Before the owner-touching paths
+// were synchronized with the destructor this was a heap-use-after-free under ASan.
+template <typename Operation>
+void RaceOperationAgainstTeardown(const char* prefix, Operation operation) {
+    const Tests::TempDir temp{prefix};
+    for (int round = 0; round < 300; ++round) {
+        const auto path = Common::FS::PathToUTF8String(temp / "race.txt");
+        auto real_fs = std::make_unique<FileSys::RealVfsFilesystem>();
+        {
+            const auto seed = real_fs->CreateFile(path, FileSys::OpenMode::ReadWrite);
+            REQUIRE(seed);
+        }
+        FileSys::VirtualFile file = real_fs->OpenFile(path, FileSys::OpenMode::ReadWrite);
+        REQUIRE(file != nullptr);
+
+        std::atomic<bool> go{false};
+        std::thread worker([&] {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int i = 0; i < 2000; ++i) {
+                operation(*file);
+            }
+        });
+        go.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(round % 40));
+        real_fs.reset();
+        worker.join();
+    }
+}
+
+} // Anonymous namespace
+
+TEST_CASE("RealVfsFile::Rename racing filesystem teardown stays defined", "[core][vfs]") {
+    // Rename only touches the shared state, so it may succeed (filesystem still alive) or
+    // fail (torn down), but never touches the destroyed owner.
+    RaceOperationAgainstTeardown("lichii-vfs-rename-race", [](FileSys::VfsFile& file) {
+        (void)file.Rename("race.txt");
+    });
+    SUCCEED("rename raced teardown safely");
+}
+
+TEST_CASE("RealVfsFile::GetContainingDirectory racing filesystem teardown stays defined",
+          "[core][vfs]") {
+    RaceOperationAgainstTeardown("lichii-vfs-dir-race", [](FileSys::VfsFile& file) {
+        (void)file.GetContainingDirectory();
+    });
+    SUCCEED("containing directory raced teardown safely");
+}

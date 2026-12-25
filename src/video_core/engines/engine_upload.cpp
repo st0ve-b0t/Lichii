@@ -164,7 +164,7 @@ void State::ProcessData(std::span<const u8> read_buffer) {
         // As UploadedRange places it.
         const u32 bpp_shift = SwizzleBppShift(regs);
         const u32 width = regs.dest.width >> bpp_shift;
-        const u32 x_elements = regs.line_length_in >> bpp_shift;
+        u32 x_elements = regs.line_length_in >> bpp_shift;
         const u32 x_offset = regs.dest.x >> bpp_shift;
         const u32 bytes_per_pixel = 1U << bpp_shift;
         const std::size_t dst_size = Tegra::Texture::CalculateSize(
@@ -175,11 +175,17 @@ void State::ProcessData(std::span<const u8> read_buffer) {
                                             Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
             tmp(memory_manager, address, dst_size, &tmp_buffer);
 
+        // The slice of a volume the lines start in; one the surface doesn't have is ignored.
+        const u32 origin_z = regs.dest.layer < regs.dest.depth ? regs.dest.layer : 0;
+        if (origin_z != 0) {
+            // Lines wider than the surface would end past the last slice.
+            x_elements = (std::min)(x_elements, width - (std::min)(x_offset, width));
+        }
         Tegra::Texture::SwizzleSubrect(tmp, read_buffer, bytes_per_pixel, width, regs.dest.height,
                                        regs.dest.depth, x_offset, regs.dest.y, x_elements,
                                        regs.line_count, regs.dest.BlockHeight(),
                                        regs.dest.BlockDepth(), regs.line_length_in,
-                                       memory_manager.UsesNativeGobOrder());
+                                       memory_manager.UsesNativeGobOrder(), origin_z);
     }
 }
 

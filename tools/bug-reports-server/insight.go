@@ -358,6 +358,7 @@ type problemDetail struct {
 	Hours        []bar          `json:"three_hour_bars"`
 	Screenshot   *screenshotRef `json:"screenshot"`
 	Failure      *latestFailure `json:"failure"`
+	Numbers      *latestNumbers `json:"numbers"`
 }
 
 func (in *insight) detail(p *problemRow) problemDetail {

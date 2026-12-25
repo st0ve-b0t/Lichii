@@ -228,8 +228,7 @@ void UpsampleCommand::Process(const AudioRenderer::CommandListProcessor& process
             std::span<s32> output{
                 reinterpret_cast<s32*>(samples_buffer + info->sample_count * channel * sizeof(s32)),
                 info->sample_count};
-            auto input{processor.mix_buffers.subspan(channel * processor.sample_count,
-                                                     processor.sample_count)};
+            auto input{processor.GetMixBuffer(channel)};
 
             SrcProcessFrame(output, input, info->sample_count, source_sample_count, state);
         }

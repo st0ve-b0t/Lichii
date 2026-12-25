@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -96,6 +97,11 @@ struct SamplerBinding {
     Compatibility compatibility{};
 };
 
+/// Whether the staging pool can make a buffer of this size: it takes sizes as 32 bits.
+[[nodiscard]] constexpr bool FitsStagingPool(VkDeviceSize size) {
+    return size <= (std::numeric_limits<u32>::max)();
+}
+
 class TextureCacheRuntime {
 public:
     explicit TextureCacheRuntime(const Device& device_, Scheduler& scheduler_,
@@ -107,9 +113,17 @@ public:
                                  ComputePassDescriptorQueue& compute_pass_descriptor_queue);
     ~TextureCacheRuntime();
 
+    /// Tests throw from it, as a lack of host memory would, before the group of layers of a batched
+    /// transcode that starts at this layer.
+    void (*before_transcode_group)(u32 first_layer){};
+
     void Finish();
 
+    /// Throws std::bad_alloc when the device has no memory for it.
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
+
+    /// Whether an upload threw for want of host or device memory.
+    static bool IsOutOfMemory(const std::exception_ptr& error);
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
@@ -312,15 +326,22 @@ public:
         bool up_to_date = false;
     };
 
-    [[nodiscard]] VkImageView GetOrCreateResolveShadow(VkImage msaa_image, VkFormat format,
-                                                       VkExtent2D extent, u32 layers,
-                                                       VkImageAspectFlags aspect_mask);
+    /// The framebuffer made with the shadow keeps it: one of another size may replace it here
+    /// while that framebuffer is still cached.
+    [[nodiscard]] std::shared_ptr<ResolveShadow> GetOrCreateResolveShadow(
+        VkImage msaa_image, VkFormat format, VkExtent2D extent, u32 layers,
+        VkImageAspectFlags aspect_mask);
 
     [[nodiscard]] const ResolveShadow* GetValidResolveShadow(VkImage msaa_image) const;
 
     void InvalidateResolveShadow(VkImage msaa_image);
 
-    void MarkResolveShadowUpToDate(VkImage msaa_image);
+    /// A render pass resolves the image into `shadow`: the one valid from here on.
+    void MarkResolveShadowUpToDate(VkImage msaa_image,
+                                   const std::shared_ptr<ResolveShadow>& shadow);
+
+    /// Makes `shadow` the image's, retiring the one before it.
+    void SetResolveShadow(VkImage msaa_image, std::shared_ptr<ResolveShadow> shadow);
 
     void EraseResolveShadow(VkImage msaa_image);
 
@@ -360,6 +381,7 @@ public:
     Scheduler& scheduler;
     MemoryAllocator& memory_allocator;
     StagingBufferPool& staging_buffer_pool;
+    StagingFailureLog upload_failure_log;
     BlitImageHelper& blit_image_helper;
     RenderPassCache& render_pass_cache;
     DescriptorPool& descriptor_pool;
@@ -422,6 +444,22 @@ public:
     } temporal_history;
 
     std::optional<DepthStencilPackPass> depth_stencil_pack_pass;
+    std::optional<DepthStencilReinterpretPass> depth_stencil_reinterpret_pass;
+    std::optional<DepthStencilInterleavePass> depth_stencil_interleave_pass;
+
+    [[nodiscard]] DepthStencilInterleavePass& DepthStencilInterleave() {
+        if (!depth_stencil_interleave_pass) {
+            depth_stencil_interleave_pass.emplace(device, scheduler, descriptor_pool,
+                                                  compute_pass_descriptor_queue);
+        }
+        return *depth_stencil_interleave_pass;
+    }
+
+    /// A scratch buffer for DepthStencilInterleave, whose pass is then built. Nothing when the
+    /// device has no memory for either, or the pool can't hold it (FitsStagingPool): the image is
+    /// copied by columns (AppendD32S8Columns).
+    [[nodiscard]] std::optional<StagingBufferRef> TryInterleaveScratch(VkDeviceSize size);
+
     std::optional<ASTCDecoderPass> astc_decoder_pass;
     std::optional<BcEncoderPass> bc_encoder_pass;
     std::optional<AstcBcPass> astc_bc_pass;
@@ -488,8 +526,8 @@ public:
     };
 
     std::vector<MsaaScratchImage> msaa_scratch_images;
-    ::Common::unordered_map<VkImage, ResolveShadow> resolve_shadows;
-    std::vector<std::pair<u64, ResolveShadow>> pending_resolve_shadows;
+    ::Common::unordered_map<VkImage, std::shared_ptr<ResolveShadow>> resolve_shadows;
+    std::vector<std::pair<u64, std::shared_ptr<ResolveShadow>>> pending_resolve_shadows;
 
     struct PendingByteAddressedShadow {
         u64 tick;
@@ -652,6 +690,12 @@ public:
         return misses_attachment;
     }
 
+    /// The depth buffer was left out because its sample count is not the color targets'. A
+    /// framebuffer of it alone can still be cleared.
+    [[nodiscard]] bool LeavesOutDepth() const noexcept {
+        return leaves_out_depth;
+    }
+
     /// Its render pass resolves the MSAA color attachments (tilers).
     [[nodiscard]] bool ResolvesColor() const noexcept {
         return render_pass_key.resolve_color;
@@ -687,7 +731,9 @@ private:
     bool has_stencil{};
     bool is_rescaled{};
     bool misses_attachment{};
+    bool leaves_out_depth{};
     std::array<VkImage, 9> resolve_shadow_images{};
+    std::array<std::shared_ptr<TextureCacheRuntime::ResolveShadow>, 9> resolve_shadows{};
     u32 num_resolve_shadows = 0;
     TextureCacheRuntime* runtime_ptr{nullptr};
     RenderPassKey render_pass_key{};
@@ -770,6 +816,15 @@ public:
     void DownloadMemory(const StagingBufferRef& map,
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
+    /// DownloadMemory, or false with nothing recorded and the image as it was when there is no
+    /// memory for the buffer a depth and stencil image is packed in.
+    [[nodiscard]] bool TryDownloadMemory(const StagingBufferRef& map,
+                                         std::span<const VideoCommon::BufferImageCopy> copies);
+
+    [[nodiscard]] bool TryDownloadMemory(std::span<VkBuffer> buffers, std::span<size_t> offsets,
+                                         std::span<const VideoCommon::BufferImageCopy> copies,
+                                         std::optional<bool> stencil_low_override = std::nullopt);
+
     [[nodiscard]] bool CanPackDepthStencil() const;
 
     void AllocateComputeUnswizzleImage();
@@ -812,6 +867,8 @@ public:
     /// SparseLayers images: gives `layers` device memory where they have none yet. Returns the
     /// layers that have memory afterwards (a cap per image can leave some out).
     std::vector<u32> BindLayers(std::span<const u32> layers);
+    /// The layers the last BindLayers left out for want of device memory, not because of the cap.
+    std::vector<u32> memory_refused_layers;
 
     /// SparseTiles images: gives the host sparse blocks under `rects` (and the mip tail, for
     /// levels in it) device memory where they have none yet. False if that failed.
@@ -854,6 +911,13 @@ public:
 
 private:
     [[nodiscard]] VkFormat PackedDepthStencilHostFormat() const;
+
+    /// Whether the guest's texels are D32S8 ones of 8 bytes and the host's image is D32S8 too.
+    [[nodiscard]] bool HasInterleavedDepthStencil() const;
+
+    void UploadDepthStencil(VkBuffer buffer, VkDeviceSize offset,
+                            std::span<const VideoCommon::BufferImageCopy> copies,
+                            bool was_initialized);
 
     bool BlitScaleHelper(bool scale_up);
 

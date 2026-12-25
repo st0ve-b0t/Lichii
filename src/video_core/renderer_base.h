@@ -103,6 +103,9 @@ public:
         return {};
     }
 
+    /// Asks for one host GPU time sample of an upcoming frame
+    virtual void RequestGpuBusySample() {}
+
     /// Host GPU busy time of the last sampled frame, nullopt when it isn't measured
     [[nodiscard]] virtual std::optional<double> GetGpuBusyMs() const {
         return std::nullopt;

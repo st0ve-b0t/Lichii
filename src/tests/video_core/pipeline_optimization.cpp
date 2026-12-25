@@ -7,7 +7,8 @@
 
 TEST_CASE("Only known AMD proprietary shaders disable pipeline optimization",
           "[video_core][vulkan][pipeline_optimization]") {
-    constexpr std::array<u64, 2> hashes{0xeff3ccbe1438679dULL, 0xf9ea14a22394f5b1ULL};
+    constexpr std::array<u64, 4> hashes{0xeff3ccbe1438679dULL, 0x8086d3a28b352453ULL,
+                                        0xf9ea14a22394f5b1ULL, 0x2598b7772870ed81ULL};
     for (const u64 hash : hashes) {
         CHECK(Vulkan::BuildsUnoptimized(VK_DRIVER_ID_AMD_PROPRIETARY, hash));
         for (const auto driver : {VK_DRIVER_ID_AMD_OPEN_SOURCE, VK_DRIVER_ID_MESA_RADV,

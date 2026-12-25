@@ -405,13 +405,25 @@ Result InfoUpdater::UpdateMixes(MixContext& mix_context, const u32 mix_buffer_co
     std::span<const MixInfo::InParameter> in_params{
         reinterpret_cast<const MixInfo::InParameter*>(input), static_cast<size_t>(mix_count)};
 
-    u32 total_buffer_count{0};
+    const s32 mix_info_count = mix_context.GetCount();
+    const bool dirty_only_update = behaviour.IsMixInParameterDirtyOnlyUpdateSupported();
+    u64 total_buffer_count{0};
     for (s32 i = 0; i < mix_count; i++) {
         const auto& params{in_params[i]};
 
         if (params.in_use) {
+            // The mix id indexes the mix infos and the edge matrix, the buffer count sizes the
+            // mix's slice of the mix buffers.
+            const bool valid_mix_id =
+                (params.mix_id >= 0 && params.mix_id < mix_info_count) ||
+                (!dirty_only_update && params.mix_id == UnusedMixId);
+            if (!valid_mix_id || params.buffer_count > MaxMixBuffers) {
+                LOG_ERROR(Service_Audio, "Invalid mix parameters, mix_id={}, buffer_count={}",
+                          params.mix_id, params.buffer_count);
+                return Service::Audio::ResultInvalidUpdateInfo;
+            }
             total_buffer_count += params.buffer_count;
-            if (params.dest_mix_id > static_cast<s32>(mix_context.GetCount()) &&
+            if ((params.dest_mix_id < 0 || params.dest_mix_id >= mix_info_count) &&
                 params.dest_mix_id != UnusedMixId && params.mix_id != FinalMixId) {
                 return Service::Audio::ResultInvalidUpdateInfo;
             }
@@ -427,8 +439,14 @@ Result InfoUpdater::UpdateMixes(MixContext& mix_context, const u32 mix_buffer_co
         const auto& params{in_params[i]};
 
         s32 mix_id{i};
-        if (behaviour.IsMixInParameterDirtyOnlyUpdateSupported()) {
+        if (dirty_only_update) {
             mix_id = params.mix_id;
+        }
+
+        // A mix id outside the mix infos can only belong to an unused entry here, as the check
+        // above rejects it for a used one.
+        if (mix_id < 0 || mix_id >= mix_info_count) {
+            continue;
         }
 
         auto mix_info{mix_context.GetInfo(mix_id)};

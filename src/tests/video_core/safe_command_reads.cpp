@@ -42,6 +42,9 @@ public:
     DAddr report_address{};
     std::vector<std::pair<DAddr, CacheType>> flushes;
     std::function<void()> land_report; ///< What a wait for the host results writes
+    /// A fenced release's: a forced fence release lands it.
+    VideoCommon::GpuSplit::FencedHold fenced_hold;
+    u32 fence_releases{};
 
     bool MayHoldImagesOrReports(DAddr addr, u64 size) override {
         return (addr < image_end && image_begin < addr + size) ||
@@ -73,7 +76,10 @@ public:
     void SyncOperation(std::function<void()>&&) override {}
     void SignalSyncPoint(u32) override {}
     void SignalReference() override {}
-    void ReleaseFences(bool) override {}
+    void ReleaseFences(bool) override {
+        ++fence_releases;
+        fenced_hold.Release();
+    }
     void FlushAll() override {}
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
         return {addr, addr + size, false};
@@ -232,6 +238,26 @@ TEST_CASE("Safe command list reads on the split see an image the back registers 
     REQUIRE(pusher.FlushCachedCommands(0x101000, 0x100, false));
     REQUIRE(rasterizer.flushes.size() == 1);
     REQUIRE(rasterizer.flushes[0] == std::pair{DAddr{0x11000}, CacheType::All});
+    REQUIRE(rasterizer.fence_releases == 0);
+
+    // An acquire passed on a release whose fence has yet to run: what was written before the
+    // release lands before a list the caches hold is read, and other lists don't wait.
+    split.Defer([rasterizer = &rasterizer] {
+        rasterizer->fenced_hold = VideoCommon::GpuSplit::Get().TrackFencedWrite();
+    });
+    split.NoteSemaphoreWrite(0x13000, 1, true, false, VideoCommon::GpuSplit::Landing::Fenced);
+    const auto release = split.QueuedSemaphoreWriteAt(0x13000);
+    REQUIRE(release.has_value());
+    split.NoteAcquiredRelease(release->entry);
+    split.NoteSync(release->position);
+    REQUIRE_FALSE(pusher.FlushCachedCommands(0x100000, 0x100, true));
+    REQUIRE(rasterizer.fence_releases == 0);
+    REQUIRE_FALSE(split.AcquiredReleasesLanded());
+    REQUIRE(pusher.FlushCachedCommands(0x101000, 0x100, false));
+    REQUIRE(rasterizer.fence_releases == 1);
+    REQUIRE(split.AcquiredReleasesLanded());
+    REQUIRE(pusher.FlushCachedCommands(0x101000, 0x100, false));
+    REQUIRE(rasterizer.fence_releases == 1);
 }
 
 TEST_CASE("Back reads wait for posted payload writes before reading guest memory",

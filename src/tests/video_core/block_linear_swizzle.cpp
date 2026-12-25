@@ -131,7 +131,8 @@ struct Subrect {
     u32 pitch;
 };
 
-// SwizzleSubrect: the lines start at origin_y in each slice and continue into the next one.
+// SwizzleSubrect: the lines start at origin_y in each slice and continue into the next one. In
+// linear memory they are one after another, so the source holds no more than them.
 void CheckSubrect(const Layout& layout, const Subrect& rect, bool native) {
     INFO("width " << layout.width << " height " << layout.height << " depth " << layout.depth
                   << " bpp " << layout.bpp << " block height " << layout.block_height
@@ -140,10 +141,11 @@ void CheckSubrect(const Layout& layout, const Subrect& rect, bool native) {
                   << " pitch " << rect.pitch << " native " << native);
     const size_t guest_bytes = GuestBytes(layout);
     const std::vector<u8> source =
-        RandomBytes(size_t{rect.pitch} * layout.height * layout.depth, rect.extent_x * 7 + 3);
+        RandomBytes(size_t{rect.pitch} * rect.lines, rect.extent_x * 7 + 3);
     std::vector<u8> swizzled(guest_bytes, 0x5a);
     std::vector<u8> expected(guest_bytes, 0x5a);
     u32 remaining = rect.lines;
+    size_t first_line = 0;
     const u32 lines_per_slice = (std::min)(rect.lines, layout.height - rect.origin_y);
     for (u32 z = 0; z < layout.depth && remaining != 0; ++z) {
         const u32 lines = (std::min)(remaining, lines_per_slice);
@@ -151,10 +153,11 @@ void CheckSubrect(const Layout& layout, const Subrect& rect, bool native) {
             for (u32 x = 0; x < rect.extent_x * layout.bpp; ++x) {
                 expected[BlockLinearOffset(layout, rect.origin_x * layout.bpp + x,
                                            rect.origin_y + line, z, native)] =
-                    source[(size_t{z} * layout.height + line) * rect.pitch + x];
+                    source[(first_line + line) * rect.pitch + x];
             }
         }
         remaining -= lines;
+        first_line += lines;
     }
     SwizzleSubrect(swizzled, source, layout.bpp, layout.width, layout.height, layout.depth,
                    rect.origin_x, rect.origin_y, rect.extent_x, rect.lines, layout.block_height,

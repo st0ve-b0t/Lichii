@@ -151,7 +151,15 @@ bool RingController::SetCommand(std::span<const u8> data) {
         send_command_async_event->Signal(system.Kernel());
         return true;
     case RingConCommands::SaveCalData: {
-        ASSERT_MSG(data.size() == 0x14, "data.size is not 0x14 bytes");
+        // ASSERT_MSG only logs in this tree, and the copy below reads sizeof(SaveCalData)
+        // bytes from a guest sized buffer.
+        if (data.size() < sizeof(SaveCalData)) {
+            LOG_ERROR(Service_HID, "SaveCalData command size not supported {}", data.size());
+            command = RingConCommands::Error;
+            // Signal a reply to avoid softlocking the game
+            send_command_async_event->Signal(system.Kernel());
+            return false;
+        }
 
         SaveCalData save_info{};
         std::memcpy(&save_info, data.data(), sizeof(SaveCalData));

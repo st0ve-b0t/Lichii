@@ -23,7 +23,7 @@ template <typename ImageViews>
 /// Whether TextureCache::PrepareImage would change a sampled image: upload it from guest memory
 /// or copy a newer alias into it (SynchronizeAliases).
 [[nodiscard]] inline bool SamplingChangesImage(const ImageBase& image) noexcept {
-    return True(image.flags & ImageFlagBits::CpuModified) ||
+    return True(image.flags & (ImageFlagBits::CpuModified | ImageFlagBits::RefusedLayersDue)) ||
            (!image.aliased_images.empty() && image.newest_alias_tick > image.modification_tick);
 }
 

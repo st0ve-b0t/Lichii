@@ -129,6 +129,12 @@ type automaticDigest struct {
 	CPU       string         `json:"cpu"`
 	MemoryGiB int            `json:"memory_gib"`
 	Settings  map[string]any `json:"settings"`
+	automaticNumbers
+}
+
+type automaticNumbers struct {
+	Memory        *automaticMemory `json:"memory,omitempty"`
+	GraphicsStart *graphicsStart   `json:"graphics_start,omitempty"`
 }
 
 type reading struct {

@@ -16,6 +16,7 @@
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 
+#include "video_core/renderer_vulkan/line_rasterization.h"
 #include "video_core/renderer_vulkan/pipeline_build_failure.h"
 #include "video_core/renderer_vulkan/pipeline_build_trace.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -3717,6 +3718,22 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     if (framebuffer && framebuffer->MissesAttachment()) {
         return false;
     }
+    // A pipeline that rasterizes more samples than its attachments hold makes NVIDIA's driver
+    // write the attachments as multisampled, past the end of their memory (a device fault in
+    // Hades II: a 4x pass drawing into a single-sampled 1920x1080 target). Skip the draw, as for a
+    // missing attachment.
+    if (framebuffer && framebuffer->NumImages() > 0 &&
+        framebuffer->Samples() != MaxwellToVK::MsaaMode(key.state.msaa_mode)) {
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "Draw skipped: the pipeline rasterizes {} samples and the render targets "
+                        "hold {}",
+                        static_cast<u32>(MaxwellToVK::MsaaMode(key.state.msaa_mode)),
+                        static_cast<u32>(framebuffer->Samples()));
+        }
+        return false;
+    }
     if (guest_descriptor_queue.UpdateCount() != num_descriptor_entries) {
         LOG_CRITICAL(Render_Vulkan, "Graphics descriptor count mismatch: expected {}, got {}",
                      num_descriptor_entries, guest_descriptor_queue.UpdateCount());
@@ -4345,18 +4362,21 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .lineWidth = 1.0f,
         // TODO(alekpop): Transfer from regs
     };
-    const bool smooth_lines_supported =
-        device.IsExtLineRasterizationSupported() && device.SupportsSmoothLines();
-    const bool stippled_lines_supported =
-        device.IsExtLineRasterizationSupported() && device.SupportsStippledRectangularLines();
+    // Chained below only with VK_EXT_line_rasterization
+    const LineRasterization line{ChooseLineRasterization(
+        {
+            .rectangular = device.SupportsRectangularLines(),
+            .smooth = device.SupportsSmoothLines(),
+            .stippled_rectangular = device.SupportsStippledRectangularLines(),
+            .stippled_smooth = device.SupportsStippledSmoothLines(),
+            .strict_lines = device.IsStrictLines(),
+        },
+        key.state.smooth_lines != 0, dynamic.line_stipple_enable != 0)};
     VkPipelineRasterizationLineStateCreateInfoEXT line_state{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT,
         .pNext = nullptr,
-        .lineRasterizationMode = key.state.smooth_lines != 0 && smooth_lines_supported
-                                     ? VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT
-                                     : VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT,
-        .stippledLineEnable =
-            (dynamic.line_stipple_enable && stippled_lines_supported) ? VK_TRUE : VK_FALSE,
+        .lineRasterizationMode = line.mode,
+        .stippledLineEnable = line.stipple ? VK_TRUE : VK_FALSE,
         .lineStippleFactor = key.state.line_stipple_factor,
         .lineStipplePattern = static_cast<uint16_t>(key.state.line_stipple_pattern),
     };

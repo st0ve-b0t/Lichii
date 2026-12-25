@@ -82,7 +82,8 @@ void GameGrid::UpdateIconSize() {
             setGridSize({});
         }
         m_gameCard->SetActiveIndex(currentIndex());
-        doItemsLayout();
+        // Laying out here can reenter resizeEvent().
+        scheduleDelayedItemsLayout();
     } else {
         setUniformItemSizes(true);
         if (gridSize() != cell) {

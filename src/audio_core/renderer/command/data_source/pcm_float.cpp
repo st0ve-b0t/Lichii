@@ -17,8 +17,7 @@ void PcmFloatDataSourceVersion1Command::Dump(const AudioRenderer::CommandListPro
 
 void PcmFloatDataSourceVersion1Command::Process(
     const AudioRenderer::CommandListProcessor& processor) {
-    auto out_buffer = processor.mix_buffers.subspan(output_index * processor.sample_count,
-                                                    processor.sample_count);
+    auto out_buffer = processor.GetMixBuffer(output_index);
 
     for (auto& wave_buffer : wave_buffers) {
         wave_buffer.loop_start_offset = wave_buffer.start_offset;
@@ -63,8 +62,7 @@ void PcmFloatDataSourceVersion2Command::Dump(const AudioRenderer::CommandListPro
 
 void PcmFloatDataSourceVersion2Command::Process(
     const AudioRenderer::CommandListProcessor& processor) {
-    auto out_buffer = processor.mix_buffers.subspan(output_index * processor.sample_count,
-                                                    processor.sample_count);
+    auto out_buffer = processor.GetMixBuffer(output_index);
 
     DecodeFromWaveBuffersArgs args{
         .sample_format{SampleFormat::PcmFloat},

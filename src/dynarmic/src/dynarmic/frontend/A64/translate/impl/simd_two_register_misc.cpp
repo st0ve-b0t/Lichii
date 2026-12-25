@@ -197,6 +197,13 @@ bool PairedAddLong(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Si
     return true;
 }
 
+// Packed estimates would treat the unused zero lanes as division by zero.
+// Repeat the active half instead, so only active inputs can trigger the fallback.
+IR::U128 EstimateOperand(TranslatorVisitor& v, bool Q, Vec Vn) {
+    const IR::U128 value = v.V(128, Vn);
+    return Q ? value : v.ir.VectorBroadcastElement(64, value, 0);
+}
+
 }  // Anonymous namespace
 
 bool TranslatorVisitor::CLS_asimd(bool Q, Imm<2> size, Vec Vn, Vec Vd) {
@@ -530,7 +537,7 @@ bool TranslatorVisitor::FRECPE_3(bool Q, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
     const size_t esize = 16;
 
-    const IR::U128 operand = V(datasize, Vn);
+    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
     const IR::U128 result = ir.FPVectorRecipEstimate(esize, operand);
 
     V(datasize, Vd, result);
@@ -545,7 +552,7 @@ bool TranslatorVisitor::FRECPE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
     const size_t esize = sz ? 64 : 32;
 
-    const IR::U128 operand = V(datasize, Vn);
+    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
     const IR::U128 result = ir.FPVectorRecipEstimate(esize, operand);
 
     V(datasize, Vd, result);
@@ -571,7 +578,7 @@ bool TranslatorVisitor::FRSQRTE_3(bool Q, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
     const size_t esize = 16;
 
-    const IR::U128 operand = V(datasize, Vn);
+    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
     const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
 
     V(datasize, Vd, result);
@@ -586,7 +593,7 @@ bool TranslatorVisitor::FRSQRTE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
     const size_t esize = sz ? 64 : 32;
 
-    const IR::U128 operand = V(datasize, Vn);
+    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
     const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
 
     V(datasize, Vd, result);

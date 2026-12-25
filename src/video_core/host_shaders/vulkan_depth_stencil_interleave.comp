@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+// Joins a depth plane and a stencil plane into the guest's D32S8 texels, or splits them again. A
+// guest texel has 8 bytes: the depth as a float, then a word with the stencil in its low byte.
+// Vulkan copies the planes on their own, with 4 bytes and 1 byte a texel.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer GuestTexels {
+    uvec2 guest_texels[];
+};
+layout(std430, binding = 1) buffer DepthPlane {
+    uint depth_words[];
+};
+layout(std430, binding = 2) buffer StencilPlane {
+    uint stencil_words[];
+};
+layout(push_constant) uniform CopyParameters {
+    uint texels;
+    uint split;
+} copy;
+
+void main() {
+    // One word of the stencil plane an invocation.
+    uint group = gl_GlobalInvocationID.x;
+    uint first = 4u * group;
+    if (first >= copy.texels) {
+        return;
+    }
+    uint lanes = min(4u, copy.texels - first);
+    if (copy.split != 0u) {
+        uint stencil_word = 0u;
+        for (uint lane = 0u; lane < lanes; ++lane) {
+            uvec2 texel = guest_texels[first + lane];
+            depth_words[first + lane] = texel.x;
+            stencil_word |= (texel.y & 0xffu) << (8u * lane);
+        }
+        stencil_words[group] = stencil_word;
+        return;
+    }
+    uint stencil_word = stencil_words[group];
+    for (uint lane = 0u; lane < lanes; ++lane) {
+        guest_texels[first + lane] =
+            uvec2(depth_words[first + lane], (stencil_word >> (8u * lane)) & 0xffu);
+    }
+}
