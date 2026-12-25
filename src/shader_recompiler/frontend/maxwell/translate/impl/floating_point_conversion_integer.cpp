@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "common/common_types.h"
+#include "shader_recompiler/codegen_switches.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/opcodes.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
@@ -103,6 +104,8 @@ std::pair<f64, f64> ClampBounds(DestFormat format, bool is_signed) {
 void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
     // F2I is used to convert from a floating point value to an integer
     const F2I f2i{insn};
+    const bool shorten{Switches().short_f2i && f2i.src_format == SrcFormat::F32 &&
+                       f2i.dest_format == DestFormat::I32};
 
     const bool denorm_cares{f2i.src_format != SrcFormat::F16 && f2i.src_format != SrcFormat::F64 &&
                             f2i.dest_format != DestFormat::I64};
@@ -125,7 +128,9 @@ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
         case Rounding::Ceil:
             return v.ir.FPCeil(op_a, fp_control);
         case Rounding::Trunc:
-            return v.ir.FPTrunc(op_a, fp_control);
+            // The conversion truncates. The comparisons below agree on x and trunc(x), as every
+            // bound is an integer.
+            return shorten ? op_a : v.ir.FPTrunc(op_a, fp_control);
         default:
             throw NotImplementedException("Invalid F2I rounding {}", f2i.rounding.Value());
         }
@@ -158,6 +163,13 @@ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
         const f32 below_limit{is_64 ? (is_signed ? 0x1.fffffep62f : 0x1.fffffep63f)
                                     : (is_signed ? 0x1.fffffep30f : 0x1.fffffep31f)};
         at_limit = v.ir.FPGreaterThanEqual(value, v.ir.Imm32(limit));
+        if (shorten) {
+            // One comparison is false for NaN and at the limit, and what passes it is a float32
+            // below the limit, so it needs no upper clamp.
+            const IR::U1 below{v.ir.FPLessThan(value, v.ir.Imm32(limit))};
+            const IR::F32 in_range{v.ir.Select(below, value, v.ir.Imm32(0.0f))};
+            return IR::F32{v.ir.FPMax(in_range, min_val)};
+        }
         const IR::U1 replaced{v.ir.LogicalOr(v.ir.FPIsNan(value), *at_limit)};
         const IR::F32 safe_value{v.ir.Select(replaced, v.ir.Imm32(0.0f), value)};
         return v.ir.FPClamp(safe_value, min_val, v.ir.Imm32(below_limit));
@@ -254,7 +266,8 @@ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
             result = IR::U64{v.ir.Select(v.ir.FPIsNan(op_a), v.ir.Imm64(nan_value), result)};
         }
     }
-    if (!handled_special_case && is_signed) {
+    // The clamp replaced NaN by 0 already.
+    if (!handled_special_case && is_signed && !shorten) {
         if (bitsize != 64) {
             result = IR::U32{v.ir.Select(v.ir.FPIsNan(op_a), v.ir.Imm32(0U), result)};
         } else {

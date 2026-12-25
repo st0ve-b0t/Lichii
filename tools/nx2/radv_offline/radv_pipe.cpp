@@ -84,6 +84,8 @@ struct Description {
     bool dynamic_vertex_input = true;
     std::vector<VkVertexInputAttributeDescription> attributes;
     bool robust_buffer_access = true;
+    bool dynamic_state3 = false;
+    bool fast_link = false;
 };
 
 VkShaderStageFlagBits ParseStage(const std::string& name) {
@@ -180,6 +182,12 @@ Description ReadDescription(const char* path) {
         } else if (word == "robust") {
             in >> word;
             desc.robust_buffer_access = word != "none";
+        } else if (word == "dynamic_state3") {
+            in >> word;
+            desc.dynamic_state3 = word != "0";
+        } else if (word == "link") {
+            in >> word;
+            desc.fast_link = word == "fast";
         } else {
             Fail("unknown description line: " + line);
         }
@@ -222,6 +230,8 @@ constexpr FeatureStruct feature_structs[] = {
      VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME},
     {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
      VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME},
+    {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+     VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME},
     {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, VK_EXT_MESH_SHADER_EXTENSION_NAME},
     {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
      VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME},
@@ -273,6 +283,7 @@ constexpr FeatureStruct feature_structs[] = {
 
 // Extensions that change what a pipeline may contain but have no feature structure.
 constexpr const char* plain_extensions[] = {
+    VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
     VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,     VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME,
     VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME,  VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME,
     VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -343,7 +354,8 @@ void PrintProfile(VkPhysicalDevice physical, const HasExtension& has_extension) 
         {"max_descriptor_set_storage_images", limits.maxDescriptorSetStorageImages},
         {"max_descriptor_set_input_attachements", limits.maxDescriptorSetInputAttachments},
         {"support_float64", features.features.shaderFloat64},
-        {"support_float16", v12.shaderFloat16},
+        // Device::Device turns guest fp16 off on every AMD driver.
+        {"support_float16", false},
         {"support_int64", features.features.shaderInt64},
         {"needs_demote_reorder", 0},
         {"support_snorm_render_buffer", 1},
@@ -687,7 +699,8 @@ int main(int argc, char** argv) {
             {}};
 
         // The dynamic states GraphicsPipeline::MakePipeline sets on a device with every extended
-        // dynamic state extension, which RADV has.
+        // dynamic state extension, which RADV has. The Extended Dynamic State setting defaults to
+        // EDS2, which leaves the third extension's out.
         std::vector<VkDynamicState> dynamic_states{
             VK_DYNAMIC_STATE_VIEWPORT,
             VK_DYNAMIC_STATE_SCISSOR,
@@ -720,7 +733,7 @@ int main(int argc, char** argv) {
         if (has_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) {
             dynamic_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
         }
-        if (has_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        if (desc.dynamic_state3 && has_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
             for (const VkDynamicState state :
                  {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
                   VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,
@@ -759,8 +772,51 @@ int main(int argc, char** argv) {
                                                        0,
                                                        VK_NULL_HANDLE,
                                                        0};
-        Check(FN(vkCreateGraphicsPipelines)(device, VK_NULL_HANDLE, 1, &pipeline_ci, nullptr, &pipeline),
-              "vkCreateGraphicsPipelines");
+        const auto create{[&](const VkGraphicsPipelineCreateInfo& ci) {
+            VkPipeline created;
+            Check(FN(vkCreateGraphicsPipelines)(device, VK_NULL_HANDLE, 1, &ci, nullptr, &created),
+                  "vkCreateGraphicsPipelines");
+            return created;
+        }};
+        // Lichii links a vertex and a fragment shader from four libraries (fast_graphics_pipeline.h)
+        const bool two_stages = stages.size() == 2 && stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
+                                stages[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (desc.fast_link && two_stages) {
+            const auto library{[&](VkGraphicsPipelineLibraryFlagBitsEXT part) {
+                const bool vertex = part == VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT;
+                const bool raster = part == VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+                const bool fragment = part == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+                const VkGraphicsPipelineLibraryCreateInfoEXT library_ci{
+                    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &rendering,
+                    static_cast<VkGraphicsPipelineLibraryFlagsEXT>(part)};
+                VkGraphicsPipelineCreateInfo ci = pipeline_ci;
+                ci.pNext = &library_ci;
+                ci.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+                ci.stageCount = raster || fragment ? 1 : 0;
+                ci.pStages = raster ? &stages[0] : fragment ? &stages[1] : nullptr;
+                ci.pVertexInputState = vertex ? &vertex_input : nullptr;
+                ci.pInputAssemblyState = vertex ? &input_assembly : nullptr;
+                ci.pViewportState = raster ? &viewport : nullptr;
+                ci.pRasterizationState = raster ? &rasterization : nullptr;
+                ci.pMultisampleState = vertex || raster ? nullptr : &multisample;
+                ci.pDepthStencilState = fragment ? &depth_stencil : nullptr;
+                ci.pColorBlendState = vertex || raster || fragment ? nullptr : &color_blend;
+                ci.layout = raster || fragment ? layout : VK_NULL_HANDLE;
+                return create(ci);
+            }};
+            const VkPipeline libraries[]{
+                library(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT),
+                library(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT),
+                library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT),
+                library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)};
+            const VkPipelineLibraryCreateInfoKHR link{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+                                                      nullptr, 4, libraries};
+            VkGraphicsPipelineCreateInfo linked{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &link, flags};
+            linked.layout = layout;
+            pipeline = create(linked);
+        } else {
+            pipeline = create(pipeline_ci);
+        }
     }
 
     const auto get_device_proc = FN(vkGetDeviceProcAddr);

@@ -2234,7 +2234,9 @@ void Device::RemoveUnsuitableExtensions() {
                                        VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
 
     // VK_KHR_pipeline_executable_properties
-    if (Settings::values.renderer_shader_feedback.GetValue()) {
+    // EDEN_NX2_SHADER_STATS (pipeline_statistics.h) needs it too.
+    const char* const shader_stats = std::getenv("EDEN_NX2_SHADER_STATS");
+    if (Settings::values.renderer_shader_feedback.GetValue() || (shader_stats && *shader_stats)) {
         extensions.pipeline_executable_properties =
             features.pipeline_executable_properties.pipelineExecutableInfo;
         RemoveExtensionFeatureIfUnsuitable(extensions.pipeline_executable_properties,

@@ -771,6 +771,17 @@ class Stage:
                                     hashlib.sha256(self.path.read_bytes()).hexdigest()[:16])
 
 
+def vertex_attributes(m: Module):
+    """(location, VkFormat) of each vertex input, as four 32-bit components."""
+    formats = {"float": FORMATS["R32G32B32A32_SFLOAT"], "uint": FORMATS["R32G32B32A32_UINT"],
+               "sint": FORMATS["R32G32B32A32_SINT"]}
+    for inst in m.insts:
+        if inst.op == "OpVariable" and inst.args[1] == "Input" and m.builtin(inst.result) is None:
+            for decoration in m.decor.get(inst.result, []):
+                if decoration[0] == "Location":
+                    yield int(decoration[1]), formats[scalar_kind(m, inst.args[0])]
+
+
 def describe(stages, args, spec):
     lines = [f"kind {'compute' if stages[0].stage == 'compute' else 'graphics'}"]
     bindings, push, colors = {}, (0, 0), {}
@@ -813,6 +824,16 @@ def describe(stages, args, spec):
         lines.append(f"depth {FORMATS.get(args.depth, args.depth)}")
     if args.robust == "none":
         lines.append("robust none")
+    if args.dynamic_state == "eds3":
+        lines.append("dynamic_state3 1")
+    if args.link == "fast":
+        lines.append("link fast")
+    if args.vertex_input == "static":
+        lines.append("vertex_dynamic 0")
+        for stage in stages:
+            if stage.stage == "vertex":
+                lines += [f"attribute {location} {location} {fmt} 0"
+                          for location, fmt in vertex_attributes(stage.module)]
     return "\n".join(lines) + "\n"
 
 
@@ -1108,6 +1129,13 @@ def build_parser():
                            help="lichii (default): ask for 32 where the shader uses subgroup operations")
             p.add_argument("--robust", choices=("lichii", "none"), default="lichii",
                            help="lichii (default): robustBufferAccess on, robustness2 access off")
+            p.add_argument("--dynamic-state", choices=("eds2", "eds3"), default="eds2",
+                           help="the Extended Dynamic State setting; eds2 is Lichii's default")
+            p.add_argument("--link", choices=("fast", "whole"), default="fast",
+                           help="fast (default): link vertex and fragment pipelines from libraries, as "
+                                "Lichii does with VK_EXT_graphics_pipeline_library")
+            p.add_argument("--vertex-input", choices=("dynamic", "static"), default="dynamic",
+                           help="the Vertex Input Dynamic State setting; dynamic is Lichii's default")
         p.add_argument("--timeout", type=int, default=300)
         p.add_argument("-o", "--output", required=True)
 

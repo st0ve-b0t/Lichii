@@ -12,9 +12,12 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <spirv/unified1/spirv.hpp11>
 
+#include "common/scope_exit.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/codegen_switches.h"
 #include "shader_recompiler/frontend/ir/program.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
 #include "shader_recompiler/ir_opt/passes.h"
@@ -234,6 +237,8 @@ struct NumericProgram {
         case Opcode::FPIsNan64: return std::isnan(f(0));
         case Opcode::FPOrdGreaterThanEqual32:
         case Opcode::FPOrdGreaterThanEqual64: return f(0) >= f(1);
+        case Opcode::FPOrdLessThan32: return f(0) < f(1);
+        case Opcode::FPMax32: return fp(std::fmax(f(0), f(1)));
         case Opcode::FPMul32: return fp(f(0) * f(1));
         case Opcode::FPFma32: return fp(std::fma(f32(f(0)), f32(f(1)), f32(f(2))));
         case Opcode::ConvertF16F32:
@@ -463,6 +468,11 @@ TEST_CASE("Maxwell F64 to 64-bit integers never converts an out-of-range operand
 
 TEST_CASE("Maxwell F2I from F16 and F32 never converts an out-of-range operand",
           "[shader][maxwell][numeric]") {
+    const bool saved = Shader::Switches().short_f2i;
+    SCOPE_EXIT {
+        Shader::Switches().short_f2i = saved;
+    };
+    Shader::Switches().short_f2i = GENERATE(false, true);
     // Around each limit of the 32-bit and 64-bit conversions, infinities, NaN, and values that
     // round across 16-bit bounds, in every rounding mode, with and without the absolute value and
     // negation modifiers. F32 to U64 has its own test.

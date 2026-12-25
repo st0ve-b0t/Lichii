@@ -20,6 +20,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/codegen_switches.h"
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -517,9 +518,15 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
     type_def.array = struct_pointer;
     type_def.element = ctx.TypePointer(spv::StorageClass::StorageBuffer, type);
 
+    const bool declare_read_only{Switches().readonly_storage && !info.requires_coherent_global_memory &&
+                                 std::ranges::any_of(info.storage_buffers_descriptors,
+                                                     &StorageBufferDescriptor::is_written)};
     u32 index{};
     for (const StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
         const Id id{ctx.AddGlobalVariable(struct_pointer, spv::StorageClass::StorageBuffer)};
+        if (declare_read_only && !desc.is_written) {
+            ctx.Decorate(id, spv::Decoration::NonWritable);
+        }
         ctx.Decorate(id, spv::Decoration::Binding, binding);
         ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
         ctx.Name(id, fmt::format("ssbo{}", index));

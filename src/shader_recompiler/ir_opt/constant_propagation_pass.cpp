@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <tuple>
 #include <type_traits>
 #include <bit>
 #include <numeric>
+#include "shader_recompiler/codegen_switches.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
@@ -503,9 +505,76 @@ bool FoldDerivativeYFromCorrection(IR::Inst& inst) {
     return true;
 }
 
-void FoldFPMul32(IR::Inst& inst) {
+IR::Inst* InstWithOpcode(const IR::Value& value, IR::Opcode opcode) {
+    IR::Inst* const inst{value.TryInstRecursive()};
+    return inst && inst->GetOpcode() == opcode ? inst : nullptr;
+}
+
+/// Removes a negation from a float. The Ampere lowering flips the sign bit of the register.
+IR::Value StripNegation(const IR::Value& value, bool& negative) {
+    if (const IR::Inst* const negation{InstWithOpcode(value, IR::Opcode::FPNeg32)}) {
+        negative = !negative;
+        return negation->Arg(0);
+    }
+    const IR::Inst* const cast{InstWithOpcode(value, IR::Opcode::BitCastF32U32)};
+    const IR::Inst* const flip{
+        cast ? InstWithOpcode(cast->Arg(0), IR::Opcode::BitwiseXor32) : nullptr};
+    const IR::Inst* const bits{
+        flip ? InstWithOpcode(flip->Arg(0), IR::Opcode::BitCastU32F32) : nullptr};
+    if (!bits || flip->Arg(1) != IR::Value{0x80000000U}) {
+        return value;
+    }
+    negative = !negative;
+    return bits->Arg(0);
+}
+
+struct PerspectiveDivide {
+    IR::F32 attribute;
+    bool negative;
+};
+
+/// Ampere's IPA has no multiplier operand, so native programs divide a varying by W themselves:
+/// IPA.PASS (translated as attribute * FragCoord.w), MUFU.RCP of W and an FMUL or FFMA of the two.
+/// Vulkan interpolates the attribute with the division done, so the product of both operands is
+/// the attribute, as it is for the Maxwell IPA that takes the reciprocal (FoldFPMul32 below).
+std::optional<PerspectiveDivide> MatchPerspectiveDivide(const IR::Value& lhs, const IR::Value& rhs) {
+    const auto is_w{[](const IR::Value& value) {
+        const IR::Inst* const inst{InstWithOpcode(value, IR::Opcode::GetAttribute)};
+        return inst && inst->Arg(0).Attribute() == IR::Attribute::PositionW;
+    }};
+    bool negative{};
+    const std::array operands{StripNegation(lhs, negative), StripNegation(rhs, negative)};
+    for (size_t index = 0; index < 2; ++index) {
+        const IR::Inst* const product{InstWithOpcode(operands[index], IR::Opcode::FPMul32)};
+        const IR::Inst* const recip{InstWithOpcode(operands[1 - index], IR::Opcode::FPRecip32)};
+        if (!product || !recip || !is_w(product->Arg(1)) || !is_w(recip->Arg(0))) {
+            continue;
+        }
+        const IR::Inst* const attribute{
+            InstWithOpcode(product->Arg(0), IR::Opcode::GetAttribute)};
+        if (attribute && IR::IsGeneric(attribute->Arg(0).Attribute())) {
+            return PerspectiveDivide{IR::F32{product->Arg(0)}, negative};
+        }
+    }
+    return std::nullopt;
+}
+
+bool FoldsNativePerspective(const Environment& env) {
+    return Switches().fold_perspective && env.ShaderStage() == Stage::Fragment &&
+           env.IsNativeProgram();
+}
+
+void FoldFPMul32(const Environment& env, IR::Block& block, IR::Inst& inst) {
     if (FoldWhenAllImmediates(inst, [](f32 a, f32 b) { return a * b; })) {
         return;
+    }
+    if (FoldsNativePerspective(env)) {
+        if (const auto divide{MatchPerspectiveDivide(inst.Arg(0), inst.Arg(1))}) {
+            IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+            inst.ReplaceUsesWith(divide->negative ? IR::F32{ir.FPNeg(divide->attribute)}
+                                                  : divide->attribute);
+            return;
+        }
     }
     const auto control{inst.Flags<IR::FpControl>()};
     if (control.no_contraction) {
@@ -540,6 +609,21 @@ void FoldFPMul32(IR::Inst& inst) {
     if (attr_a->Arg(0).Attribute() == attr_b->Arg(0).Attribute()) {
         inst.ReplaceUsesWith(lhs_op->Arg(0));
     }
+}
+
+void FoldFPFma32(const Environment& env, IR::Block& block, IR::Inst& inst) {
+    if (!FoldsNativePerspective(env)) {
+        return;
+    }
+    const auto divide{MatchPerspectiveDivide(inst.Arg(0), inst.Arg(1))};
+    if (!divide) {
+        return;
+    }
+    IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+    const IR::F32 attribute{divide->negative ? IR::F32{ir.FPNeg(divide->attribute)}
+                                             : divide->attribute};
+    inst.ReplaceUsesWith(
+        ir.FPAdd(attribute, IR::F32{inst.Arg(2)}, inst.Flags<IR::FpControl>()));
 }
 
 void FoldLogicalAnd(IR::Inst& inst) {
@@ -1101,7 +1185,9 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
         FoldFPAdd32(inst);
         return;
     case IR::Opcode::FPMul32:
-        return FoldFPMul32(inst);
+        return FoldFPMul32(env, block, inst);
+    case IR::Opcode::FPFma32:
+        return FoldFPFma32(env, block, inst);
     case IR::Opcode::LogicalAnd:
         return FoldLogicalAnd(inst);
     case IR::Opcode::LogicalOr:

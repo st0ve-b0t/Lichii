@@ -96,7 +96,8 @@ executable's statistics and internal representations. It reads a line-based desc
 | `binding <set> <binding> <VkDescriptorType> <count> <stage mask hex>` | a descriptor |
 | `push <stage mask hex> <size>` | the push constant range |
 | `color <VkFormat>`, `depth <VkFormat>` | attachments, one `color` line per location |
-| `samples`, `topology`, `patch`, `vertex_dynamic 0`, `attribute <loc> <binding> <VkFormat> <offset>`, `robust none` | the rest |
+| `samples`, `topology`, `patch`, `vertex_dynamic 0`, `attribute <loc> <binding> <VkFormat> <offset>`, `robust none`, `dynamic_state3 1` | the rest |
+| `link fast` | build a vertex and fragment pair from four pipeline libraries and link them without optimisation, as Lichii does |
 
 ## Run
 
@@ -122,7 +123,10 @@ python3 -I $RO foz capture.0123456789abcdef.1.foz --chip gfx1201 -o out
 python3 -I $RO check *.spv -o out
 ```
 
-The default is all six chips. `--variant NAME:VAR=VALUE,...` adds a compile with extra driver
+The default is all six chips. A vertex and fragment pair is linked from pipeline libraries as
+Lichii does it; `--link whole` builds it in one piece, as with the graphics pipeline library
+setting off, and `--vertex-input static` leaves the vertex input out of the dynamic state.
+`--variant NAME:VAR=VALUE,...` adds a compile with extra driver
 variables, for example `RADV_PERFTEST=pswave32,cswave32`, `RADV_DEBUG=nodcc` or `ACO_DEBUG=novn`,
 to A/B a suspected compiler path. Program hashes are the unique hashes Lichii logs and
 `EDEN_NX2_REJECT_HASH` takes. The cache listing has none, so `cache` translates every record to
