@@ -362,11 +362,11 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(based.configurations[0].on == zpass);
     CHECK(based.configurations[1].on == (zpass | uploads));
 
-    // The default list: "all" has every group before it but the longer valve, and none of the
-    // switches measured to help nothing.
+    // The default list: "all" has every group before it, and none of the switches
+    // measured to help nothing.
     const Plan every = Parse(Vulkan::default_ab_plan);
     CHECK(every.notes.empty());
-    REQUIRE(every.configurations.size() == 6);
+    REQUIRE(every.configurations.size() == 5);
     const u32 all = every.configurations.back().on;
     CHECK(every.configurations.back().name == "all");
     for (size_t index = 1; index < 4; ++index) {
@@ -374,7 +374,7 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     }
     for (const char* const name :
          {"EDEN_NX2_KEEP_GPU_PINS", "EDEN_NX2_PIN_BACK_ONLY", "EDEN_NX2_READBACK_EXACT",
-          "EDEN_NX2_READBACK_SUBMIT", "EDEN_NX2_ACQUIRE_VALVE_LONG"}) {
+          "EDEN_NX2_READBACK_SUBMIT"}) {
         CHECK((all & Bit(name)) == 0);
     }
     // What takes work off GPURender: "all" has every group before it.
@@ -526,7 +526,7 @@ TEST_CASE("AbCycle: hitches, pauses and a camera that moved and came back", "[vi
 TEST_CASE("AbCycle: a run finds what saves time and what doesn't", "[video_core]") {
     Game game{Vulkan::default_ab_plan};
     game.drift = 0.002; // 2 ms slower after 1000 s
-    game.savings = {{Bit("EDEN_NX2_UPLOAD_RUNS"), 1.0}, {Bit("EDEN_NX2_MACRO_DIRECT"), -1.0}};
+    game.savings = {{Bit("EDEN_NX2_UPLOAD_RUNS"), 1.0}, {Bit("EDEN_NX2_UNLENT_INPUT_DEDUP"), -1.0}};
     game.Run(600.0);
     CHECK(game.Lines("STARTED") == 1);
     CHECK(game.Lines("FINISHED") == 1);
@@ -539,13 +539,13 @@ TEST_CASE("AbCycle: a run finds what saves time and what doesn't", "[video_core]
     CHECK(game.Lines("RESULTS so far") >= 4);
     CHECK(game.Lines("Slices (") >= 6);
     CHECK(game.Row("work").find("FASTER") != std::string::npos);
-    CHECK(game.Row("macros").find("SLOWER") != std::string::npos);
+    CHECK(game.Row("draws").find("SLOWER") != std::string::npos);
     // A "probably" comes up by chance now and then, a plain verdict hardly ever.
     CHECK(game.Row("mesh").find("FASTER") == std::string::npos);
     CHECK(game.Row("mesh").find("SLOWER") == std::string::npos);
     CHECK(game.Row("off").find("compared with") != std::string::npos);
     // Every setting got its turn, for about as long.
-    CHECK(game.frames_by_setting.size() == 6);
+    CHECK(game.frames_by_setting.size() == 5);
 }
 
 TEST_CASE("AbCycle: it waits for the spot and starts over in another", "[video_core]") {

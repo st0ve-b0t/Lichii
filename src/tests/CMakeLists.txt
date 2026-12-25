@@ -447,7 +447,6 @@ add_executable(tests
     video_core/ampere_uniform_immediate_shift.cpp
     video_core/ampere_bindless_surfaces.cpp
     video_core/native_macro_fifo.cpp
-    video_core/turing_macro_direct.cpp
     video_core/turing_macro_effects.cpp
     video_core/turing_macro_ram.cpp
     video_core/ab_cycle.cpp

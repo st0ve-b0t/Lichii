@@ -2923,8 +2923,6 @@ void GpuSplit::ReportAcquire() {
         return;
     }
     next = now + std::chrono::seconds{10};
-    // Not taken: the cycle reads it as it grows.
-    static u64 valve_put_off_seen{};
     auto& stats = g_acquire_stats;
     const auto take = [](std::atomic<u64>& counter) {
         return counter.exchange(0, std::memory_order_relaxed);
@@ -3067,14 +3065,6 @@ void GpuSplit::ReportAcquire() {
              "already meets: {} of {}",
              sites.empty() ? "none" : sites, trigger_not_met, trigger_not_met_twice,
              queued_unknown_met, queued_unknown);
-    LOG_INFO(HW_GPU,
-             "Acquire valve in 10 s (now {} ms): {} drains, {} put off past 1 ms; {} acquires met "
-             "right after one, which had waited {:.1f} ms in all, {:.1f} ms at most",
-             (AcquireValveLongSwitch().On() ? AcquireValveLong : AcquireValve).count(),
-             valve_drains, stats.valve_put_off.load(std::memory_order_relaxed) - valve_put_off_seen,
-             take(stats.valve_met), static_cast<double>(take(stats.valve_met_ns)) / 1e6,
-             static_cast<double>(take(stats.valve_met_max_ns)) / 1e6);
-    valve_put_off_seen = stats.valve_put_off.load(std::memory_order_relaxed);
     const u64 qmd_valued = take(stats.qmd_valued);
     const u64 qmd_waits = take(stats.qmd_waits);
     const u64 qmd_late = take(stats.qmd_late);

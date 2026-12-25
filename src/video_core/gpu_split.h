@@ -133,12 +133,6 @@ struct AcquireStats {
     std::atomic<u64> trigger_not_met{};    ///< Acquire methods not met without a drain (NotMet)
     std::atomic<u64> trigger_not_met_twice{}; ///< ...still not met after it: fences drain again
     std::atomic<u64> valve_drains{}; ///< Of drained: polls of an unmet acquire, once per 1 ms
-    /// Drains EDEN_NX2_ACQUIRE_VALVE_LONG put off past 1 ms. Counted in every run.
-    std::atomic<u64> valve_put_off{};
-    /// Acquires found met right after a valve drain and its fences: at most those only it can end
-    std::atomic<u64> valve_met{};
-    std::atomic<u64> valve_met_ns{};     ///< How long those had waited in all
-    std::atomic<u64> valve_met_max_ns{}; ///< ...and the longest
     std::atomic<u64> polls{};     ///< Polls that keep waiting without a drain
     std::atomic<u64> acquire_polls{}; ///< Polls of suspended channels waiting on an acquire
     std::atomic<u64> list_polls{};    ///< ...and on a command list copy the GPU writes
@@ -201,15 +195,6 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(OrderedWrite::Count)> ordered{};
 };
 inline AcquireStats g_acquire_stats;
-/// EDEN_NX2_ACQUIRE_VALVE_LONG=1: a waiting acquire drains once per 4 ms, not once per 1 ms. It
-/// never passes one earlier. One that only a drain can end still ends, up to 3 ms later.
-inline LiveSwitch& AcquireValveLongSwitch() {
-    static LiveSwitch valve_long{"EDEN_NX2_ACQUIRE_VALVE_LONG"};
-    return valve_long;
-}
-inline constexpr std::chrono::milliseconds AcquireValve{1};
-inline constexpr std::chrono::milliseconds AcquireValveLong{4};
-
 /// Whether g_acquire_stats counts, as of the split's last start.
 inline bool g_acquire_counting{};
 /// EDEN_NX2_ACQUIRE_FENCED=1: an equal or mask acquire met by the last release sent to its word

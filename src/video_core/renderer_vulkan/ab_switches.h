@@ -16,7 +16,6 @@
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
-#include "video_core/nx2_front_macros.h"
 #include "video_core/query_cache/query_base.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/vertex_input_cache.h"
@@ -102,15 +101,6 @@ inline constexpr std::array ab_switches{
     // The front and the guest cores share the other cores instead of being pinned as well.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_PIN_BACK_ONLY", &PinBackOnlySwitch, nullptr,
                                  KeepGpuPinsName},
-    // The front, at each poll of a waiting acquire by itself: only when it drains next.
-    VideoCommon::AbCycle::Switch{
-        "EDEN_NX2_ACQUIRE_VALVE_LONG", &VideoCommon::AcquireValveLongSwitch,
-        [] { return VideoCommon::g_acquire_stats.valve_put_off.load(std::memory_order_relaxed); }},
-    // The front, which goes on while the switches flip: each macro call decides for itself, and
-    // both ways leave the same state.
-    VideoCommon::AbCycle::Switch{
-        "EDEN_NX2_MACRO_DIRECT", &VideoCommon::FrontMacros::DirectSwitch,
-        [] { return VideoCommon::FrontMacros::g_direct_calls.load(std::memory_order_relaxed); }},
     // The present thread and the guest's vsync timer, which go on while the switches flip: each
     // start decides for itself. Only with FPS Unlock and VSync Fifo.
     VideoCommon::AbCycle::Switch{
@@ -163,9 +153,9 @@ inline constexpr std::array ab_launch_only{
 /// Compute Fallback.
 inline constexpr const char* default_ab_plan =
     "mesh: UNLENT_MESH_EMULATION, work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
-    "macros: MACRO_DIRECT, valve: ACQUIRE_VALVE_LONG, "
+    "draws: UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
     "all: UNLENT_MESH_EMULATION + ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
-    "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + MACRO_DIRECT";
+    "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
 
 /// EDEN_NX2_AB_CYCLE=render: what takes work off GPURender (measured there, a ms added to it costs
 /// the frame about a ms).
