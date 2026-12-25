@@ -18,6 +18,23 @@ void CheckCopies(const std::vector<VkBufferCopy>& copies) {
         std::copy_n(source.begin() + copy.srcOffset, copy.size, expected.begin() + copy.dstOffset);
     }
     const auto normalized = Vulkan::NonOverlappingQueryCopies(copies);
+    // The way without a map gives the same, or nothing.
+    std::vector<std::pair<VkDeviceSize, VkDeviceSize>> scratch;
+    std::vector<VkBufferCopy> disjoint{{1, 2, 3}};
+    const bool taken = Vulkan::AppendDisjointQueryCopies(copies, disjoint, scratch);
+    REQUIRE(disjoint.size() == 1 + (taken ? normalized.size() : 0));
+    const auto same = [](const VkBufferCopy& a, const VkBufferCopy& b) {
+        return a.srcOffset == b.srcOffset && a.dstOffset == b.dstOffset && a.size == b.size;
+    };
+    REQUIRE((!taken || std::equal(normalized.begin(), normalized.end(), disjoint.begin() + 1, same)));
+    std::array<int, 128> writers{};
+    bool overlaps = false;
+    for (const auto& copy : copies) {
+        for (size_t i = copy.dstOffset; i < copy.dstOffset + copy.size; ++i) {
+            overlaps |= ++writers[i] > 1;
+        }
+    }
+    REQUIRE(taken == !overlaps);
     std::array<bool, 128> written{};
     for (const auto& copy : normalized) {
         REQUIRE(copy.size > 0);
@@ -51,6 +68,14 @@ TEST_CASE("Query copies preserve ordered writes without destination overlap", "[
             const VkDeviceSize size = 4 * (1 + random() % 4);
             copies.push_back({4 * (random() % 120), 4 * (random() % 29), size});
         }
+        CheckCopies(copies);
+        // Without overlaps, in any order.
+        copies.clear();
+        for (VkDeviceSize at = 0; at < 112; at += 4 * (1 + random() % 3)) {
+            copies.push_back({4 * (random() % 120), at, 4});
+        }
+        CheckCopies(copies);
+        std::shuffle(copies.begin(), copies.end(), random);
         CheckCopies(copies);
     }
 }
