@@ -125,7 +125,7 @@ struct GpuSplitTestAccess {
     }
 
     static bool FrontWaitRegistered(const GpuSplit& split) {
-        return split.front_waiting.load();
+        return split.front_sleep.Waiting();
     }
 
     static u64 Execute(GpuSplit& split, u64 position, u64 available) {

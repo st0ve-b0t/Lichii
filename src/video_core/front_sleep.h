@@ -74,6 +74,11 @@ public:
         waiting.store(false, std::memory_order_relaxed);
     }
 
+    /// Whether the front sleeps or is about to (tests).
+    [[nodiscard]] bool Waiting() const {
+        return waiting.load(std::memory_order_seq_cst);
+    }
+
 private:
     [[nodiscard]] static constexpr u64 Pack(const For& wait) {
         return wait.target << 2 | (wait.idle ? 2 : 0) | (wait.on_engine ? 1 : 0);
