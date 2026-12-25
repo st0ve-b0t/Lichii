@@ -377,12 +377,24 @@ void BufferArena::Play() {
     play.Clear();
 }
 
-void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
-                                u32 ensure_vertex_mask) {
+void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp) {
     PlayWriteWait(commands.WriteWait());
-    if (stamp != draw_stamp) {
-        clock.Map(stamp, scheduler.CurrentTick());
+    MapCollected(stamp);
+    if (!commands.Empty()) {
+        PlayRecords(commands);
     }
+}
+
+void BufferArena::MapCollected(u64 stamp) {
+    const u64 now = scheduler.CurrentTick();
+    clock.Map(stamp, now);
+    const u64 played = std::exchange(draw_commands_tick, 0);
+    draws_submitted_in += played != 0 && played != now ? 1 : 0;
+}
+
+void BufferArena::PlayDrawCommands(const VideoCommon::CommandArena& commands,
+                                   u32 ensure_vertex_mask) {
+    draw_commands_tick = scheduler.CurrentTick();
     std::optional<VertexReads> deferred_reads;
     if (!commands.Empty()) {
         PlayRecords(commands, ensure_vertex_mask != 0 ? &deferred_reads : nullptr);
@@ -393,21 +405,6 @@ void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 s
     if (deferred_reads) {
         Exec(*deferred_reads, {});
     }
-}
-
-BufferArena::DrawStamp::DrawStamp(BufferArena& arena_, u64 stamp_)
-    : arena{arena_}, stamp{stamp_}, tick{arena.scheduler.CurrentTick()} {
-    arena.draw_stamp = stamp;
-}
-
-void BufferArena::DrawStamp::Map() {
-    if (std::exchange(mapped, true)) {
-        return;
-    }
-    arena.draw_stamp = 0;
-    const u64 now = arena.scheduler.CurrentTick();
-    arena.clock.Map(stamp, now);
-    arena.draws_submitted_in += now != tick ? 1 : 0;
 }
 
 void BufferArena::MoveStamps(u64 tick) {

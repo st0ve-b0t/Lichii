@@ -30,4 +30,8 @@ bool WriteUploadSampleTrace(const std::filesystem::path& path);
 bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 draws,
                           bool with_mesh = false);
 
+/// Writes a synthetic trace whose frames each make the texture cache read an image back while it
+/// binds a draw's render target, so the host GPU gets a submission in the middle of that draw.
+bool WriteReadbackSampleTrace(const std::filesystem::path& path);
+
 } // namespace VideoCommon::GpuTrace

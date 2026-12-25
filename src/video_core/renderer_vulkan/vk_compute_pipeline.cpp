@@ -1038,7 +1038,7 @@ bool ComputePipeline::ConfigureRender(BackHalf& half, const VideoCommon::Compute
             uses_descriptor_buffer, device_memory, buffer_runtime.RenderInlineSpan());
     }
     guest_descriptor_queue.AddEntries({half.entries.data(), half.entries.size()});
-    buffer_runtime.Arena().PlayCollected(half.commands, half.stamp);
+    buffer_runtime.Arena().PlayDrawCommands(half.commands, 0); // Mapped once recorded
     if (!half.stream_uniforms.empty() && scheduler.CurrentTick() != uniform_resolve_tick)
         [[unlikely]] {
         buffer_runtime.ExtendRenderUniformsTick(uniform_resolve_tick);

@@ -2491,6 +2491,7 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
     Tegra::Engines::Maxwell3D* const query_engine = query_cache.SwapMaxwell3D(&view);
     auto* const flags = state_tracker.SwapFlags(&view.dirty.flags);
     SCOPE_EXIT {
+        buffer_cache_runtime.Arena().MapCollected(draw.half.stamp);
         if (draw.half.inline_ring_end != 0) {
             buffer_cache_runtime.ReleaseRenderInline(draw.half.inline_ring_end);
         }
@@ -2506,7 +2507,6 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         FlushWork();
         buffer_cache_runtime.Arena().PlayWriteWait(draw.half.commands.TakeWriteWait());
     }
-    BufferArena::DrawStamp stamp{buffer_cache_runtime.Arena(), draw.half.stamp};
     GraphicsPipeline& pipeline = *draw.pipeline;
     const bool emulated_mesh = pipeline.IsEmulatedMesh();
     SCOPE_EXIT {
@@ -4010,7 +4010,14 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     Profile::Scope profile_scope{Profile::Zone::Compute};
     FlushWork(true);
     buffer_cache_runtime.Arena().PlayWriteWait(dispatch.half.commands.TakeWriteWait());
-    BufferArena::DrawStamp stamp{buffer_cache_runtime.Arena(), dispatch.half.stamp};
+    auto map_stamp = [&, mapped = false]() mutable {
+        if (!std::exchange(mapped, true)) {
+            buffer_cache_runtime.Arena().MapCollected(dispatch.half.stamp);
+        }
+    };
+    SCOPE_EXIT {
+        map_stamp();
+    };
     auto& slots = buffer_cache_runtime.Nx2Slots();
     if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
         split.NoteUnlentSlotUnheld();
@@ -4072,7 +4079,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         if (dispatch.publish_collision_index) {
             texture_cache.PublishComputeCollisionImage(*dispatch.publish_collision_index);
         }
-        stamp.Map();
+        map_stamp();
         if (dispatch.early_download) {
             buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
         }
@@ -4120,7 +4127,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     if (dispatch.publish_collision_index) {
         texture_cache.PublishComputeCollisionImage(*dispatch.publish_collision_index);
     }
-    stamp.Map();
+    map_stamp();
     if (dispatch.early_download) {
         buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
     }
