@@ -64,3 +64,49 @@ TEST_CASE("HostVsync stays active while Nextendo is disabled", "[video_core][hos
     HostVsync::StartFrame();
     CHECK(starts == 1);
 }
+
+TEST_CASE("HostVsync leaves the frames to the timer when asked", "[video_core][host_vsync]") {
+    auto& timer_start = HostVsync::TimerStartSwitch();
+    const bool saved = timer_start.On();
+    SCOPE_EXIT {
+        timer_start.Set(saved);
+        HostVsync::Reset();
+    };
+    HostVsync::Reset();
+    const int owner = 0;
+    int starts = 0;
+    const auto tick = [&] { return HostVsync::TimerTick(&owner, 1s, [&] { ++starts; }); };
+    HostVsync::AddListener(&owner, [&] { ++starts; });
+    HostVsync::SetPacing(&owner, true, 0);
+
+    // Off: right after a start by the display the timer keeps quiet.
+    timer_start.Set(false);
+    HostVsync::StartFrame();
+    CHECK(HostVsync::NextStart(HostVsync::Clock::now()));
+    CHECK_FALSE(tick());
+    CHECK(starts == 1);
+
+    // On: every tick starts a frame and is counted, and the display starts none. The swapchain
+    // keeps its present ids (Active).
+    timer_start.Set(true);
+    const auto counted = HostVsync::g_timer_starts.load();
+    CHECK(HostVsync::Active());
+    CHECK_FALSE(HostVsync::NextStart(HostVsync::Clock::now()));
+    CHECK(tick());
+    CHECK(tick());
+    CHECK(starts == 3);
+    CHECK(HostVsync::g_timer_starts.load() == counted + 2);
+
+    // Off again: the display takes over at its next start.
+    timer_start.Set(false);
+    CHECK(HostVsync::NextStart(HostVsync::Clock::now()));
+    HostVsync::StartFrame();
+    CHECK_FALSE(tick());
+    CHECK(starts == 4);
+
+    // A listener the display does not pace had the timer anyway: not counted.
+    timer_start.Set(true);
+    HostVsync::SetPacing(&owner, false, 0);
+    CHECK(tick());
+    CHECK(HostVsync::g_timer_starts.load() == counted + 2);
+}
