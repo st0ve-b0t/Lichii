@@ -566,10 +566,13 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         // ldr/str of an S or D register: one XMM load or store instead of a trip through a GPR.
         config.fp_memory_in_xmm = true;
         // EDEN_NX2_JIT_LEAN_FP=1: scalar and by-element floating point without redundant clears,
-        // copies and trips through a GPR. Same results bit for bit.
+        // copies and trips through a GPR. Same results bit for bit, except that FPSR's sticky
+        // exception flags can differ.
         config.lean_scalar_fp = SwitchOn("EDEN_NX2_JIT_LEAN_FP");
         // EDEN_NX2_JIT_HOST_NAN=1: NaN results of arithmetic keep the host's sign and payload, so
-        // there is no check after each operation. Only code that looks at a NaN's bits can tell.
+        // there is no check after each operation. Code that looks at a NaN's bits can tell, and
+        // with FPCR.AHP, where half precision has no NaN, a NaN converted to half becomes a zero
+        // whose sign can differ.
         if (SwitchOn("EDEN_NX2_JIT_HOST_NAN")) {
             config.unsafe_optimizations = true;
             config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_HostNaNPayload;

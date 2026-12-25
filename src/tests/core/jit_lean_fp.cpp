@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// UserConfig::lean_scalar_fp must not change a bit of what guest code computes, and
+// UserConfig::lean_scalar_fp must not change a bit of what guest code computes (the
+// sticky FPSR flags may differ and are not compared), and
 // Unsafe_HostNaNPayload only the sign and payload of NaNs. Random blocks of floating-point
 // instructions on a few registers, so that results feed each other, run with and without them.
 
