@@ -113,6 +113,7 @@ add_library(video_core STATIC
     macro_turing_direct.h
     fence_manager.h
     frame_gen_choice.h
+    optical_flow_rules.h
     front_qmd.h
     gpu.cpp
     gpu.h
