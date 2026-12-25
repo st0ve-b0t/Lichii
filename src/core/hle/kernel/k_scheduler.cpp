@@ -374,7 +374,8 @@ void KScheduler::SwitchThread(KernelCore& kernel, KThread* next_thread) {
     }
     m_last_context_switch_time = cur_tick;
     if (Nx2ThreadStats::g_enabled) {
-        Nx2ThreadStats::OnSwitch(cur_thread, next_thread, cur_tick, tick_diff);
+        Nx2ThreadStats::OnSwitch(static_cast<size_t>(m_core_id), cur_thread, next_thread, cur_tick,
+                                 tick_diff);
     }
     if (Common::CriticalPath::Recording()) {
         TraceSwitch(cur_thread, next_thread);
@@ -574,7 +575,8 @@ void KScheduler::OnThreadStateChanged(KernelCore& kernel, KThread* thread, Threa
     if (const ThreadState cur_state = thread->GetRawState(); cur_state != old_state) {
         if (Nx2ThreadStats::g_enabled) {
             Nx2ThreadStats::OnStateChanged(
-                thread, kernel.System().CoreTiming().GetClockTicks(),
+                thread, GetCurrentThreadPointer(kernel),
+                kernel.System().CoreTiming().GetClockTicks(),
                 (old_state & ThreadState::Mask) == ThreadState::Waiting,
                 cur_state == ThreadState::Runnable,
                 (cur_state & ThreadState::Mask) == ThreadState::Waiting);

@@ -284,7 +284,11 @@ void EmitTwoOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[fpcr_controlled_arg_index].GetImmediateU1();
 
-    if (ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+    const bool any_nan = ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) ||
+                         (ctx.HasOptimization(OptimizationFlag::Unsafe_HostNaNPayload) &&
+                          (inst->GetOpcode() == IR::Opcode::FPVectorSqrt32 || inst->GetOpcode() == IR::Opcode::FPVectorSqrt64));
+
+    if (ctx.FPCR(fpcr_controlled).DN() || any_nan) {
         Xbyak::Xmm result;
 
         if constexpr (std::is_member_function_pointer_v<Function>) {
@@ -300,7 +304,7 @@ void EmitTwoOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
             });
         }
 
-        if (!ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        if (!any_nan) {
             ForceToDefaultNaN<fsize>(code, ctx.FPCR(fpcr_controlled), result);
         }
 
@@ -343,7 +347,11 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
 
-    if (ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+    // FMIN and FMAX (CheckInputNaN::Yes) need the check to return a NaN at all.
+    const bool any_nan = ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) ||
+                         (ctx.HasOptimization(OptimizationFlag::Unsafe_HostNaNPayload) && check_input_nan == CheckInputNaN::No);
+
+    if (ctx.FPCR(fpcr_controlled).DN() || any_nan) {
         const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -357,7 +365,7 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
             });
         }
 
-        if (!ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        if (!any_nan) {
             ForceToDefaultNaN<fsize>(code, ctx.FPCR(fpcr_controlled), xmm_a);
         }
 
@@ -1397,7 +1405,8 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     if constexpr (fsize != 16) {
         const bool fpcr_controlled = inst->GetArg(3).GetU1();
         const bool needs_rounding_correction = ctx.FPCR(fpcr_controlled).FZ();
-        const bool needs_nan_correction = !(ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN));
+        const bool needs_nan_correction = !(ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) ||
+                                            ctx.HasOptimization(OptimizationFlag::Unsafe_HostNaNPayload));
 
         if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
             auto args = ctx.reg_alloc.GetArgumentInfo(inst);

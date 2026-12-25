@@ -17,6 +17,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/hle/kernel/nx2_guest_chain.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
 
 namespace Kernel::Nx2ThreadStats {
@@ -24,7 +25,7 @@ namespace Kernel::Nx2ThreadStats {
 namespace {
 
 constexpr u64 ReportSeconds = 10;
-constexpr size_t ReportThreads = 8;
+constexpr size_t ReportThreads = 16;
 
 // A thread's totals: guest counter ticks, except the counts and HeldNs.
 enum ThreadField : size_t {
@@ -84,6 +85,9 @@ struct Counters {
     std::atomic<s64> wait_since{};  ///< 0 unless waiting
     std::atomic<u8> wait_kind{};
     std::atomic<u32> svc{}; ///< The thread's last SVC: what it waits in
+    std::atomic<u32> fpcr{}; ///< Its floating-point control bits, which decide what the JIT emits
+    bool application{};
+    GuestChain::Node chain;
     Totals<ThreadFields> totals{};
 };
 
@@ -98,6 +102,7 @@ std::mutex g_registry_mutex;
 std::vector<Entry> g_registry;
 
 std::array<Totals<CoreFields>, Core::Hardware::NUM_CPU_CORES> g_cores{};
+GuestChain g_chain;
 // PresentClientBuffer calls; unlike Core::g_nx2_present_count, a new session doesn't reset it.
 std::atomic<u64> g_presents{};
 
@@ -147,6 +152,8 @@ Counters* Get(KThread* thread) {
     auto made = std::make_unique<Counters>();
     made->thread_id = thread->GetThreadId();
     made->process = thread->GetOwnerProcess()->GetName();
+    made->application = thread->GetOwnerProcess()->IsApplication();
+    made->chain.thread = static_cast<u32>(made->thread_id);
     made->affinity = thread->GetAffinityMask().GetAffinityMask();
     made->priority = thread->GetPriority();
     Counters* expected = nullptr;
@@ -178,9 +185,11 @@ void Report(u64 now) {
         Snapshot<ThreadFields> delta;
     };
     std::vector<Row> rows;
+    std::vector<GuestChain::Node*> nodes;
     {
         std::scoped_lock lk{g_registry_mutex};
         for (auto& entry : g_registry) {
+            nodes.push_back(&entry.counters->chain);
             const auto delta = Delta(entry.counters->totals, entry.previous);
             if (delta[OnCore] != 0 || delta[Jit] != 0) {
                 rows.push_back({entry.counters.get(), delta});
@@ -219,13 +228,36 @@ void Report(u64 now) {
                  "  t{}{} {} prio {} mask {:#x}: on core {:.2f} (JIT {:.2f}: game code {:.2f}, "
                  "counter polling {:.2f} of it {:.2f} tight, hint spin {:.2f}, cached memory {:.2f} "
                  "in {:.1f} calls with read-back {:.2f} in {:.1f}; outside the JIT {:.2f} with "
-                 "{:.1f} SVCs), ready {:.2f}, waiting {:.2f} ({})",
+                 "{:.1f} SVCs), ready {:.2f}, waiting {:.2f} ({}), fpcr {:#x}",
                  c.thread_id, presenter, c.process, c.priority.load(std::memory_order_relaxed),
                  c.affinity, ms(d[OnCore]), ms(d[Jit]), ms(game), ms(d[Poll]), ms(d[TightPoll]),
                  ms(d[HintSpin]), ms(d[Memory]), per_frame(d[MemoryCalls]), ms(d[ReadBack]),
                  per_frame(d[ReadBacks]), ms(outside), per_frame(d[Svcs]), ms(d[Ready]),
-                 ms(waited), waits);
+                 ms(waited), waits, c.fpcr.load(std::memory_order_relaxed));
     }
+
+    const auto chain = g_chain.Take(nodes, static_cast<s64>(now));
+    const auto chain_ms = [&](s64 ticks) { return ms(static_cast<u64>(std::max<s64>(ticks, 0))); };
+    auto parts = std::vector(chain.woken.parts.begin(),
+                             chain.woken.parts.begin() + chain.woken.used);
+    std::sort(parts.begin(), parts.end(),
+              [](const auto& a, const auto& b) { return a.ticks > b.ticks; });
+    std::string chain_parts;
+    for (const auto& part : parts) {
+        chain_parts += fmt::format("t{} {:.2f}, ", part.thread, chain_ms(part.ticks));
+    }
+    LOG_INFO(Kernel,
+             "Guest chain over {:.1f} s, estimates in ms a frame of what the application's own code "
+             "needs, of a frame of {:.2f}: {:.2f} on the longest chain of threads waking each other "
+             "({}others {:.2f}; of it {:.2f} in SVCs; {:.1f} handoffs, whose wake-ups took {:.2f} "
+             "more), {:.2f} with the order in which threads shared cores and locks (wake-ups {:.2f} "
+             "more), {:.2f} with any thread on a core. YIELD and WFE loops, page faults and time "
+             "off the host's CPU count as work",
+             seconds, seconds * 1000.0 / frames, chain_ms(chain.woken.length), chain_parts,
+             chain_ms(chain.woken.other_parts), chain_ms(chain.woken.kernel),
+             per_frame(chain.woken.handoffs), chain_ms(chain.woken.latency),
+             chain_ms(chain.shared.length), chain_ms(chain.shared.latency),
+             chain_ms(chain.any_running));
 
     for (size_t core = 0; core < g_cores.size(); ++core) {
         const auto d = Delta(g_cores[core], g_cores_previous[core]);
@@ -324,8 +356,8 @@ void DumpStacks(KernelCore& kernel, KProcess* process) {
 }
 
 void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc,
-            u64 block_lookups, u64 blocks_compiled, u64 cache_clears, u64 fastmem_faults,
-            u64 fastmem_recompiles) {
+            u32 fpcr, u64 block_lookups, u64 blocks_compiled, u64 cache_clears,
+            u64 fastmem_faults, u64 fastmem_recompiles) {
     const RunTally& run = t_run;
     const u64 ticks = end - start;
     if (core < g_cores.size()) {
@@ -360,13 +392,25 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
             Add(t[Svcs], 1);
             counters->svc.store(svc, std::memory_order_relaxed);
         }
+        counters->fpcr.store(fpcr, std::memory_order_relaxed);
+        if (counters->application) {
+            GuestChain::NoteRun(counters->chain, static_cast<s64>(ticks),
+                                static_cast<s64>(run.read_back_ticks + run.tight_poll_ticks));
+        }
     }
     if (end >= g_next_report.load(std::memory_order_relaxed)) {
         MaybeReport(end);
     }
 }
 
-void OnSwitch(KThread* from, KThread* to, s64 now, s64 from_ticks) {
+namespace {
+GuestChain::Node* ChainNode(Counters* counters) {
+    return counters != nullptr && counters->application ? &counters->chain : nullptr;
+}
+} // Anonymous namespace
+
+void OnSwitch(size_t core, KThread* from, KThread* to, s64 now, s64 from_ticks) {
+    g_chain.Switch(core, ChainNode(Get(from)), ChainNode(Get(to)), now);
     if (Counters* c = Get(from)) {
         if (from_ticks > 0) {
             AddShared(c->totals[OnCore], static_cast<u64>(from_ticks));
@@ -385,8 +429,8 @@ void OnSwitch(KThread* from, KThread* to, s64 now, s64 from_ticks) {
     }
 }
 
-void OnStateChanged(KThread* thread, s64 now, bool was_waiting, bool now_runnable,
-                    bool now_waiting) {
+void OnStateChanged(KThread* thread, KThread* current, s64 now, bool was_waiting,
+                    bool now_runnable, bool now_waiting) {
     Counters* const c = Get(thread);
     if (c == nullptr) {
         return;
@@ -398,6 +442,10 @@ void OnStateChanged(KThread* thread, s64 now, bool was_waiting, bool now_runnabl
             AddShared(c->totals[WaitTicks + kind], static_cast<u64>(now - since));
         }
         AddShared(c->totals[WaitCounts + kind], 1);
+    }
+    if (was_waiting && now_runnable && c->application) {
+        const auto kind = static_cast<Wait>(c->wait_kind.load(std::memory_order_relaxed));
+        g_chain.Wake(ChainNode(Get(current)), c->chain, now, kind == Wait::Lock);
     }
     c->ready_since.store(now_runnable ? now : 0, std::memory_order_relaxed);
     if (now_waiting) {

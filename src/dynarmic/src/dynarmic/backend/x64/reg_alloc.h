@@ -121,6 +121,11 @@ public:
         return value.GetInst();
     }
 
+    /// In an XMM register, is this scalar known to be zero above its width?
+    inline bool IsZeroAboveInXmm() const noexcept {
+        return value.IsImmediate() || value.GetInst()->xmm_zero_above;
+    }
+
     bool FitsInImmediateU32() const noexcept;
     bool FitsInImmediateS32() const noexcept;
 

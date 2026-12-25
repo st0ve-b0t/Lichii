@@ -243,6 +243,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     }
     code.fp_memory_in_xmm = conf.fp_memory_in_xmm;
     code.elide_redundant_zext = conf.elide_redundant_zext;
+    code.lean_scalar_fp = conf.lean_scalar_fp && code.HasHostFeature(HostFeature::AVX);
     if (conf.far_code) {
         code.EnableFarCode(conf.code_cache_size / 4);
     }
@@ -365,6 +366,13 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
             case IR::Opcode::A64WriteMemory16:
             case IR::Opcode::A64WriteMemory32:
             case IR::Opcode::A64WriteMemory64:
+                break;
+            case IR::Opcode::A64ReadMemory128:
+            case IR::Opcode::A64WriteMemory128:
+                // From Lichii #3677 by Headchii.
+                if (!conf.lean_scalar_fp) {
+                    continue;
+                }
                 break;
             default:
                 continue;
