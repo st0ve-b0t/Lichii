@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
@@ -149,9 +150,10 @@ BufferArena::~BufferArena() {
     }
     LOG_INFO(Render_Vulkan,
              "Buffer arena: {} records in {} plays, {} run at once off the scheduler's owner, {} "
-             "immediate buffer side paths; {} buffer side records outside the arena (must be 0)",
+             "immediate buffer side paths, {} draws and dispatches with a submission inside; {} "
+             "buffer side records outside the arena (must be 0)",
              played_records, plays, direct_records, immediates.load(std::memory_order_relaxed),
-             outside_records.load(std::memory_order_relaxed));
+             draws_submitted_in, outside_records.load(std::memory_order_relaxed));
     if (unlend_seen || clock.OutOfOrderMaps() != 0) {
         LOG_INFO(Render_Vulkan,
                  "Buffer arena clock: must be 0: {} stamps taken on GPURender outside a lent call, "
@@ -352,7 +354,9 @@ void BufferArena::Play() {
 
 void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
                                 u32 ensure_vertex_mask) {
-    clock.Map(stamp, scheduler.CurrentTick());
+    if (stamp != draw_stamp) {
+        clock.Map(stamp, scheduler.CurrentTick());
+    }
     std::optional<VertexReads> deferred_reads;
     if (!commands.Empty()) {
         PlayRecords(commands, ensure_vertex_mask != 0 ? &deferred_reads : nullptr);
@@ -362,6 +366,32 @@ void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 s
     }
     if (deferred_reads) {
         Exec(*deferred_reads, {});
+    }
+}
+
+BufferArena::DrawStamp::DrawStamp(BufferArena& arena_, u64 stamp_)
+    : arena{arena_}, stamp{stamp_}, tick{arena.scheduler.CurrentTick()} {
+    arena.draw_stamp = stamp;
+}
+
+void BufferArena::DrawStamp::Map() {
+    if (std::exchange(mapped, true)) {
+        return;
+    }
+    arena.draw_stamp = 0;
+    const u64 now = arena.scheduler.CurrentTick();
+    arena.clock.Map(stamp, now);
+    arena.draws_submitted_in += now != tick ? 1 : 0;
+}
+
+void BufferArena::MoveStamps(u64 tick) {
+    const u64 now = scheduler.CurrentTick();
+    if (now == tick) [[likely]] {
+        return;
+    }
+    ++draws_submitted_in;
+    if (enabled) {
+        clock.Extend(now);
     }
 }
 
