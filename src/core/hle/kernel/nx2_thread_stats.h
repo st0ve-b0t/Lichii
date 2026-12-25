@@ -17,9 +17,10 @@ class KThread;
 // EDEN_NX2_GUEST_THREAD_STATS=1: every 10 s, per frame, the guest threads with the most time on a
 // core and where it went (game code in the JIT, counter polling, hint spins, GPU-cached memory,
 // SVCs), how long each was ready without a core and what it waited for; per core, why the JIT
-// returned and what its dispatcher, counter and hints did; and between which bounds the frame time
-// lies that the application's own code would need without outside waits (nx2_guest_chain.h). Times
-// are guest counter ticks (CoreTiming::GetClockTicks) until the report converts them.
+// returned and what its dispatcher, counter and hints did; and estimates of the frame time
+// that the application's own code would need without outside waits (nx2_guest_chain.h). Game code
+// includes YIELD and WFE loops (the JIT does not report hints), page faults and time off the host's
+// CPU. Times are guest counter ticks (CoreTiming::GetClockTicks) until the report converts them.
 namespace Kernel::Nx2ThreadStats {
 
 inline bool g_enabled = std::getenv("EDEN_NX2_GUEST_THREAD_STATS") != nullptr;
@@ -132,8 +133,8 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
             u32 fpcr, u64 block_lookups, u64 blocks_compiled, u64 cache_clears,
             u64 fastmem_faults, u64 fastmem_recompiles);
 
-/// KScheduler::SwitchThread: `from` ran `from_ticks` on its core until `now`.
-void OnSwitch(KThread* from, KThread* to, s64 now, s64 from_ticks);
+/// KScheduler::SwitchThread: `from` ran `from_ticks` on `core` until `now`.
+void OnSwitch(size_t core, KThread* from, KThread* to, s64 now, s64 from_ticks);
 /// KScheduler::OnThreadStateChanged, under the scheduler lock. `current`: the thread that made the
 /// change, a dummy thread when it came from outside the guest.
 void OnStateChanged(KThread* thread, KThread* current, s64 now, bool was_waiting,

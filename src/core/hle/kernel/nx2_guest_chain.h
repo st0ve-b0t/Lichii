@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -12,15 +13,15 @@
 
 namespace Kernel::Nx2ThreadStats {
 
-/// How long the guest's own code would need per frame if nothing outside it (the GPU, the display,
-/// timers, services) ever made it wait. Every thread carries the longest chain of guest work that
-/// led to where it is. Running makes the chain longer; a thread woken by another guest thread, or
-/// taking over a core from one, goes on from the longer of the two chains. A wait that something
-/// outside ends adds nothing. The longest chain of a window, divided by its frames, is the frame
-/// time the guest alone allows.
-///
-/// It is a lower bound: a thread that finds its result ready, or polls memory for it, leaves no
-/// trace here. The time in which any guest thread ran is the upper bound: a chain can't be longer.
+/// Estimates how long the guest's own code would need per frame if nothing outside it (the GPU, the
+/// display, timers, services) ever made it wait. Every thread carries the longest chain of guest
+/// work that led to where it is. Running makes the chain longer; a thread that another guest thread
+/// wakes goes on from the longer of the two chains. A wait that something outside ends adds nothing,
+/// and the time threads take to wake up is kept apart. Three figures for a window:
+/// - the longest chain through wake-ups alone. Too low where threads hand work over through memory
+///   or find it done already, too high where one spins with YIELD or WFE;
+/// - the same with the order in which threads shared a core or a lock, which may be chance;
+/// - the time in which any guest thread was on a core: the frames as they ran, without the gaps.
 class GuestChain {
 public:
     struct Path {
@@ -29,15 +30,17 @@ public:
             u32 thread;
             s64 ticks;
         };
-        s64 length{};
-        s64 latency{};      ///< Of it: from a wake-up until the thread ran on its idle core
-        u32 handoffs{};     ///< Wake-ups and core changes the chain goes through
-        s64 other_parts{};  ///< Of it: threads without a slot
+        s64 length{};      ///< Work
+        s64 kernel{};      ///< Of it: outside the JIT, in SVCs
+        s64 latency{};     ///< Not in it: from wake-ups until the threads ran on their idle cores
+        u32 handoffs{};    ///< Changes of thread the chain goes through
+        s64 other_parts{}; ///< Work of threads without a slot
         size_t used{};
         std::array<Part, Slots> parts{};
 
-        void Add(u32 thread, s64 ticks) {
+        void Add(u32 thread, s64 ticks, s64 kernel_ticks) {
             length += ticks;
+            kernel += kernel_ticks;
             for (size_t i = 0; i < used; ++i) {
                 if (parts[i].thread == thread) {
                     parts[i].ticks += ticks;
@@ -52,54 +55,74 @@ public:
         }
     };
 
-    /// A guest thread's place in the chains; under the tracker's lock.
+    /// A guest thread's place in the chains; under the tracker's lock, but for the tallies.
     struct Node {
-        u32 thread{};
+        explicit Node(u32 thread_ = 0) : thread{thread_} {}
+
+        u32 thread;
         u32 window{};
         bool running{};
-        s64 since{};       ///< Running: its chain counts up to here
+        size_t core{};     ///< Where, while running
+        s64 since{};       ///< Running: its chains count up to here
         s64 ready_since{}; ///< 0 unless woken and not run yet
-        s64 excluded{};    ///< Time since `since` that waited for the GPU after all
-        Path path;
+        Path woken;        ///< The longest chain of wake-ups
+        Path shared;       ///< ...and of threads sharing a core or a lock
+        // Of the time since `since`, from NoteRun.
+        std::atomic<s64> jit{};
+        std::atomic<s64> excluded{};
     };
 
     struct Report {
-        Path longest;
+        Path woken;
+        Path shared;
         s64 any_running{}; ///< Time in which at least one guest thread was on a core
     };
 
-    /// `from` leaves a core and `to` gets it; nullptr is the idle thread or a host thread.
-    void Switch(Node* from, Node* to, s64 now) {
+    /// `from` leaves `core` and `to` gets it; nullptr is the idle thread or a host thread.
+    void Switch(size_t core, Node* from, Node* to, s64 now) {
         std::scoped_lock lk{m_mutex};
-        if (from != nullptr && from->running) {
+        // A core lets go of a thread's context before it reports the switch, so another one may
+        // have reported the thread as its own by now. That report ended the run here.
+        const bool from_here = from != nullptr && from->running && from->core == core;
+        if (from_here) {
             Advance(*from, now);
             from->running = false;
             if (--m_running == 0) {
-                m_any_running += now - std::max(m_running_since, m_window_start);
+                AddAnyRunning(now);
             }
         }
-        if (to == nullptr || to->running) {
+        if (to == nullptr) {
+            return;
+        }
+        if (to->running) {
+            if (to->core != core) {
+                Advance(*to, now);
+                to->core = core;
+            }
             return;
         }
         Renew(*to);
-        if (from != nullptr) {
-            Inherit(*to, *from);
+        if (from_here) {
+            Inherit(to->shared, from->shared);
         } else if (to->ready_since != 0) {
             const s64 latency = std::max<s64>(now - std::max(to->ready_since, m_window_start), 0);
-            to->path.length += latency;
-            to->path.latency += latency;
+            to->woken.latency += latency;
+            to->shared.latency += latency;
         }
         to->ready_since = 0;
         to->running = true;
+        to->core = core;
         to->since = now;
-        to->excluded = 0;
+        to->jit.store(0, std::memory_order_relaxed);
+        to->excluded.store(0, std::memory_order_relaxed);
         if (m_running++ == 0) {
             m_running_since = now;
         }
     }
 
-    /// `waker` (nullptr: nobody in the guest) ended a wait of `woken`.
-    void Wake(Node* waker, Node& woken, s64 now) {
+    /// `waker` (nullptr: nobody in the guest) ended a wait of `woken`. `lock`: the wait was for a
+    /// lock the waker held, which says who came first, not who needed whom.
+    void Wake(Node* waker, Node& woken, s64 now, bool lock = false) {
         std::scoped_lock lk{m_mutex};
         if (woken.running) {
             // Woken before it left its core.
@@ -110,14 +133,20 @@ public:
         }
         if (waker != nullptr && waker != &woken && waker->running) {
             Advance(*waker, now);
-            Inherit(woken, *waker);
+            Inherit(woken.shared, waker->shared);
+            if (!lock) {
+                Inherit(woken.woken, waker->woken);
+            }
         }
     }
 
-    /// `ticks` of the running node's time went into waiting for something outside.
-    void Exclude(Node& node, s64 ticks) {
-        std::scoped_lock lk{m_mutex};
-        node.excluded += ticks;
+    /// The running node was in the JIT for `jit` ticks, `excluded` of them waiting for something
+    /// outside. Only the thread that runs it calls this.
+    static void NoteRun(Node& node, s64 jit, s64 excluded) {
+        node.jit.fetch_add(jit, std::memory_order_relaxed);
+        if (excluded != 0) {
+            node.excluded.fetch_add(excluded, std::memory_order_relaxed);
+        }
     }
 
     /// Ends the window and starts the next one. `nodes`: every node there is.
@@ -128,12 +157,18 @@ public:
             if (node->running) {
                 Advance(*node, now);
             }
-            if (node->window == m_window && node->path.length > report.longest.length) {
-                report.longest = node->path;
+            if (node->window != m_window) {
+                continue;
+            }
+            if (node->woken.length > report.woken.length) {
+                report.woken = node->woken;
+            }
+            if (node->shared.length > report.shared.length) {
+                report.shared = node->shared;
             }
         }
         if (m_running != 0) {
-            m_any_running += now - std::max(m_running_since, m_window_start);
+            AddAnyRunning(now);
         }
         report.any_running = m_any_running;
         m_any_running = 0;
@@ -143,28 +178,43 @@ public:
     }
 
 private:
-    /// A chain from an earlier window starts again at nothing.
+    void AddAnyRunning(s64 now) {
+        m_any_running += std::max<s64>(now - std::max(m_running_since, m_window_start), 0);
+    }
+
+    /// Chains from an earlier window start again at nothing.
     void Renew(Node& node) {
         if (node.window != m_window) {
             node.window = m_window;
-            node.path = {};
+            node.woken = {};
+            node.shared = {};
         }
+    }
+
+    /// Up to `limit` of a tally; the rest belongs to time not counted yet.
+    static s64 Use(std::atomic<s64>& tally, s64 limit) {
+        const s64 used = std::min(tally.load(std::memory_order_relaxed), limit);
+        tally.fetch_sub(used, std::memory_order_relaxed);
+        return used;
     }
 
     void Advance(Node& node, s64 now) {
         Renew(node);
-        const s64 ran = now - std::max(node.since, m_window_start) - node.excluded;
-        if (ran > 0) {
-            node.path.Add(node.thread, ran);
+        const s64 ran = std::max<s64>(now - std::max(node.since, m_window_start), 0);
+        const s64 jit = Use(node.jit, ran);
+        const s64 work = ran - Use(node.excluded, ran);
+        const s64 kernel = std::min(ran - jit, work);
+        if (work > 0) {
+            node.woken.Add(node.thread, work, kernel);
+            node.shared.Add(node.thread, work, kernel);
         }
         node.since = std::max(node.since, now);
-        node.excluded = 0;
     }
 
-    void Inherit(Node& to, const Node& from) {
-        if (from.window == m_window && from.path.length > to.path.length) {
-            to.path = from.path;
-            ++to.path.handoffs;
+    static void Inherit(Path& to, const Path& from) {
+        if (from.length > to.length) {
+            to = from;
+            ++to.handoffs;
         }
     }
 

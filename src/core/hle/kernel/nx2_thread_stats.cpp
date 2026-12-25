@@ -238,8 +238,8 @@ void Report(u64 now) {
 
     const auto chain = g_chain.Take(nodes, static_cast<s64>(now));
     const auto chain_ms = [&](s64 ticks) { return ms(static_cast<u64>(std::max<s64>(ticks, 0))); };
-    auto parts = std::vector(chain.longest.parts.begin(),
-                             chain.longest.parts.begin() + chain.longest.used);
+    auto parts = std::vector(chain.woken.parts.begin(),
+                             chain.woken.parts.begin() + chain.woken.used);
     std::sort(parts.begin(), parts.end(),
               [](const auto& a, const auto& b) { return a.ticks > b.ticks; });
     std::string chain_parts;
@@ -247,13 +247,17 @@ void Report(u64 now) {
         chain_parts += fmt::format("t{} {:.2f}, ", part.thread, chain_ms(part.ticks));
     }
     LOG_INFO(Kernel,
-             "Guest chain over {:.1f} s, ms a frame: the application's own code needs {:.2f} or "
-             "more ({}others {:.2f}, wake-ups {:.2f}; {:.1f} handoffs) and {:.2f} or less (time "
-             "with any of its threads on a core), of a frame of {:.2f}",
-             seconds, chain_ms(chain.longest.length), chain_parts,
-             chain_ms(chain.longest.other_parts), chain_ms(chain.longest.latency),
-             per_frame(chain.longest.handoffs), chain_ms(chain.any_running),
-             seconds * 1000.0 / frames);
+             "Guest chain over {:.1f} s, estimates in ms a frame of what the application's own code "
+             "needs, of a frame of {:.2f}: {:.2f} on the longest chain of threads waking each other "
+             "({}others {:.2f}; of it {:.2f} in SVCs; {:.1f} handoffs, whose wake-ups took {:.2f} "
+             "more), {:.2f} with the order in which threads shared cores and locks (wake-ups {:.2f} "
+             "more), {:.2f} with any thread on a core. YIELD and WFE loops, page faults and time "
+             "off the host's CPU count as work",
+             seconds, seconds * 1000.0 / frames, chain_ms(chain.woken.length), chain_parts,
+             chain_ms(chain.woken.other_parts), chain_ms(chain.woken.kernel),
+             per_frame(chain.woken.handoffs), chain_ms(chain.woken.latency),
+             chain_ms(chain.shared.length), chain_ms(chain.shared.latency),
+             chain_ms(chain.any_running));
 
     for (size_t core = 0; core < g_cores.size(); ++core) {
         const auto d = Delta(g_cores[core], g_cores_previous[core]);
@@ -389,9 +393,9 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
             counters->svc.store(svc, std::memory_order_relaxed);
         }
         counters->fpcr.store(fpcr, std::memory_order_relaxed);
-        if (const u64 outside = run.read_back_ticks + run.tight_poll_ticks;
-            outside != 0 && counters->application) {
-            g_chain.Exclude(counters->chain, static_cast<s64>(outside));
+        if (counters->application) {
+            GuestChain::NoteRun(counters->chain, static_cast<s64>(ticks),
+                                static_cast<s64>(run.read_back_ticks + run.tight_poll_ticks));
         }
     }
     if (end >= g_next_report.load(std::memory_order_relaxed)) {
@@ -405,8 +409,8 @@ GuestChain::Node* ChainNode(Counters* counters) {
 }
 } // Anonymous namespace
 
-void OnSwitch(KThread* from, KThread* to, s64 now, s64 from_ticks) {
-    g_chain.Switch(ChainNode(Get(from)), ChainNode(Get(to)), now);
+void OnSwitch(size_t core, KThread* from, KThread* to, s64 now, s64 from_ticks) {
+    g_chain.Switch(core, ChainNode(Get(from)), ChainNode(Get(to)), now);
     if (Counters* c = Get(from)) {
         if (from_ticks > 0) {
             AddShared(c->totals[OnCore], static_cast<u64>(from_ticks));
@@ -440,7 +444,8 @@ void OnStateChanged(KThread* thread, KThread* current, s64 now, bool was_waiting
         AddShared(c->totals[WaitCounts + kind], 1);
     }
     if (was_waiting && now_runnable && c->application) {
-        g_chain.Wake(ChainNode(Get(current)), c->chain, now);
+        const auto kind = static_cast<Wait>(c->wait_kind.load(std::memory_order_relaxed));
+        g_chain.Wake(ChainNode(Get(current)), c->chain, now, kind == Wait::Lock);
     }
     c->ready_since.store(now_runnable ? now : 0, std::memory_order_relaxed);
     if (now_waiting) {

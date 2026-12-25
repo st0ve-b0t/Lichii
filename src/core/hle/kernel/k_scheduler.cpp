@@ -374,7 +374,8 @@ void KScheduler::SwitchThread(KernelCore& kernel, KThread* next_thread) {
     }
     m_last_context_switch_time = cur_tick;
     if (Nx2ThreadStats::g_enabled) {
-        Nx2ThreadStats::OnSwitch(cur_thread, next_thread, cur_tick, tick_diff);
+        Nx2ThreadStats::OnSwitch(static_cast<size_t>(m_core_id), cur_thread, next_thread, cur_tick,
+                                 tick_diff);
     }
     if (Common::CriticalPath::Recording()) {
         TraceSwitch(cur_thread, next_thread);
