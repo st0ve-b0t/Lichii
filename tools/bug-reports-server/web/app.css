@@ -103,8 +103,6 @@ input[type="search"]::-webkit-search-cancel-button { filter: grayscale(1); }
 .select .icon:last-child { right: 15px; }
 .select .icon.lead { left: 15px; }
 .select .icon.lead ~ select { padding-left: 38px; }
-.select.status select { height: 32px; border-radius: 16px; padding-left: 30px; }
-.select.status .dot { position: absolute; left: 15px; pointer-events: none; }
 .chip { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 26px; padding: 0 10px; border-radius: 13px; background: var(--fill); font-size: 12px; line-height: 17px; font-weight: 600; white-space: nowrap; }
 .chip.accent { background: var(--accent); color: var(--on-accent); }
 .chip.sample { background: #ffd37a1f; color: var(--warning); }
@@ -185,7 +183,7 @@ abbr { text-decoration: none; }
 .problem-head .meta .icon { margin: 0; }
 .problem-head h1, .report-head h1 { font-size: 38px; line-height: 43px; }
 .problem-head h1 { padding-top: 8px; }
-.problem-head .tags { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 10px; }
+.problem-head .tags { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 10px; }
 .action-bar { display: flex; align-items: center; gap: 10px; padding: 0 var(--gutter) 28px; }
 .numbers { display: flex; padding: 0 var(--gutter) 32px; }
 .numbers > div { display: flex; flex-direction: column-reverse; gap: 2px; flex: 1 1 0; min-width: 0; padding-left: 24px; border-left: 1px solid var(--stroke-subtle); }
@@ -237,8 +235,30 @@ abbr { text-decoration: none; }
 .issue { display: grid; gap: 14px; }
 .linked { display: flex; align-items: center; gap: 10px; }
 .linked:hover { text-decoration: underline; text-underline-offset: 3px; }
-.progress { display: grid; gap: 12px; padding: 16px; }
-.progress hr { width: 100%; margin: 0; border: 0; border-top: 1px solid var(--divider); }
+.card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-height: 26px; }
+.card-head h2 { font-size: 20px; line-height: 22px; }
+.chip.public { background: #8fb5ff2e; color: var(--info); }
+.answer, .private { display: grid; gap: 14px; }
+.answer { padding: 24px; border-color: #8fb5ff52; background: #8fb5ff14; }
+.private { padding: 20px; border: 1px dashed var(--stroke); background: none; }
+.answer-columns { display: grid; grid-template-columns: minmax(0, 400fr) minmax(0, 390fr); gap: 36px; padding-top: 4px; }
+.answer label { display: grid; gap: 14px; }
+.answer label > span { display: flex; align-items: center; min-height: 36px; }
+.answer textarea, .private textarea { width: 100%; padding: 12px 14px; border: 1px solid var(--stroke); border-radius: 13px; background: var(--fill); resize: vertical; line-height: 21px; }
+.answer .hint { display: flex; gap: 12px; padding: 10px 0 18px; }
+.answer .failure, .private .failure { margin: 0 0 12px; }
+.preview { display: grid; gap: 14px; align-content: start; }
+.preview-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.preview h3 { font: 600 14px/20px "Lexend", system-ui, sans-serif; letter-spacing: 0; color: var(--soft); }
+.player-card { display: grid; gap: 18px; padding: 20px; border: 1px solid var(--stroke-subtle); border-radius: 18px; background: var(--dialog); }
+.player-game { display: flex; align-items: center; gap: 12px; }
+.player-game .display { font-size: 19px; line-height: 22px; }
+.player-status { display: flex; align-items: center; gap: 14px; padding: 14px 18px; border: 1px solid var(--stroke); border-radius: 14px; background: var(--fill-faint); }
+.player-status.success { border-color: #7ee2a852; background: #7ee2a81a; }
+.player-status.purple { border-color: #c9b3ff3d; background: #c9b3ff14; }
+.player-status.warning { border-color: #ffd37a52; background: #ffd37a1a; }
+.player-status.info { border-color: #8fb5ff52; background: #8fb5ff1a; }
+.private-foot { display: flex; align-items: center; gap: 12px; padding-top: 12px; border-top: 1px solid var(--divider); }
 .lines { white-space: pre-wrap; }
 .underline { text-decoration: underline; text-decoration-color: var(--stroke); text-underline-offset: 3px; }
 details > summary { cursor: pointer; padding: 6px 0; }
@@ -317,6 +337,9 @@ details[open] > summary { margin-bottom: 10px; }
 /* Menus, dialogs, messages */
 .menu { position: fixed; inset: auto; margin: 0; min-width: 220px; padding: 6px; border: 1px solid var(--stroke); border-radius: 16px; background: var(--menu); color: var(--text); box-shadow: 0 16px 48px #0009; }
 .menu button, .menu a { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 0 12px; border-radius: 10px; font-weight: 600; text-align: left; }
+.menu button:has(.two) { padding: 8px 12px; }
+.menu button .small { font-weight: 400; }
+.menu button[aria-checked="true"] { background: var(--fill); }
 .menu button:hover, .menu a:hover { background: var(--fill); }
 .menu button:focus-visible, .menu a:focus-visible { outline-offset: -2px; }
 dialog.sheet { width: 480px; max-width: calc(100vw - 32px); max-height: calc(100vh - 48px); padding: 24px; border: 1px solid var(--stroke-subtle); border-radius: 20px; background: var(--dialog); color: var(--text); overflow: auto; }
@@ -411,6 +434,9 @@ dialog textarea { min-height: 280px; resize: vertical; font: 400 12px/18px "IBM 
   .problem-head { display: block; padding: 8px 20px 20px; }
   .phone-game { display: flex; align-items: center; gap: 12px; }
   .problem-head h1 { padding-top: 14px; font-size: 30px; line-height: 34px; }
+  .answer { padding: 18px; }
+  .answer-columns { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .answer textarea, .private textarea { font-size: 16px; }
   .numbers { padding: 0 20px 20px; }
   .numbers > div { gap: 0; padding: 0; border: 0; }
   .numbers > div:last-child { flex-grow: 1.4; }

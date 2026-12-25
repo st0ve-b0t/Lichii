@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <bit>
 #include <string_view>
 #include <vector>
 #include "common/common_types.h"
@@ -149,7 +150,7 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             read_predicate(bits(index, 87, 3));
             write_predicate(bits(index, 81, 3));
             write_predicate(bits(index, 84, 3));
-        } else if (opcode == 0x381 || opcode == 0x981) {
+        } else if (opcode == 0x381 || opcode == 0x980 || opcode == 0x981) {
             const u32 address = bits(index, 24, 8), size = bits(index, 73, 3);
             if (opcode == 0x381) read_predicate(7 - bits(index, 64, 3));
             if (address != 255) {
@@ -165,9 +166,43 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             read_sources(true);
             if (family == 0x024 && bits(index, 74, 1)) read_predicate(bits(index, 87, 3));
             write_register(bits(index, 16, 8));
+        } else if (family == 0x108 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+            // MUFU: one source in operand b.
+            if (form == 1) read_register(bits(index, 32, 8));
+            write_register(bits(index, 16, 8));
+        } else if (opcode == 0xb60 && bits(index, 60, 1) && bits(index, 61, 3) != 6) {
+            // TEX.SCR: the coordinates, LOD, offsets and depth reference are split over a and b, and
+            // the components over Rd and the second destination in c, as lower_to_maxwell reads them.
+            constexpr u32 coordinate_count[8]{1, 2, 3, 3, 2, 3, 0, 4};
+            const u32 a = bits(index, 24, 8), b = bits(index, 32, 8), lod = bits(index, 87, 3);
+            const u32 coordinates = coordinate_count[bits(index, 61, 3)];
+            const u32 operands = coordinates + (lod == 2 || lod == 3 || lod == 6 || lod == 7) +
+                                 bits(index, 76, 1) + bits(index, 78, 1);
+            const u32 in_a = operands <= 4 ? (operands + 1) / 2 : coordinates;
+            for (u32 i = 0; i < operands; ++i) {
+                if (i < in_a && a != 255) read_register(a + i);
+                if (i >= in_a && b != 255) read_register(b + i - in_a);
+            }
+            const u32 rd = bits(index, 16, 8), second = bits(index, 64, 8);
+            const u32 components = std::popcount(bits(index, 72, 4));
+            const u32 results = bits(index, 79, 1) ? (components + 1) / 2 : components;
+            const u32 in_rd = second == 255 ? results : bits(index, 79, 1) ? 1 : 2;
+            for (u32 i = 0; i < results; ++i) write_register(i < in_rd ? rd + i : second + i - in_rd);
         } else if (family == 0x105 && (form == 1 || form == 5 || form == 6)) {
             // F2I: register, constant buffer or uniform source in operand b; a is unused.
             if (form == 1) read_register(bits(index, 32, 8));
+            write_register(bits(index, 16, 8));
+        } else if (family == 0x010 && form != 0) {
+            // IADD3 (.X reads the carries in, PT otherwise), optional carries out.
+            read_sources(true);
+            read_predicate(bits(index, 77, 3));
+            read_predicate(bits(index, 87, 3));
+            write_register(bits(index, 16, 8));
+            write_predicate(bits(index, 81, 3));
+            write_predicate(bits(index, 84, 3));
+        } else if (family == 0x019 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+            // SHF: the amount in operand b, the words in a and c.
+            read_sources(true);
             write_register(bits(index, 16, 8));
         } else if (family == 0x011 && form != 0) {
             // LEA (.X reads the carry predicate), optional carry out.

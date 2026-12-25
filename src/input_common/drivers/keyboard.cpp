@@ -41,6 +41,10 @@ void Keyboard::ReleaseKey(int key_code) {
     SetButton(key_identifier, key_code, false);
 }
 
+bool Keyboard::IsKeyBound(int key_code) const {
+    return IsButtonBound(key_identifier, key_code);
+}
+
 void Keyboard::PressKeyboardKey(int key_index) {
     if (key_index == Settings::NativeKeyboard::None) {
         return;

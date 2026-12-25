@@ -1,17 +1,18 @@
 import { publicIssue } from "./issue.js";
 import { call, get, query, zoned } from "./api.js";
-import { clean, h } from "./dom.js";
+import { clean, h, icon } from "./dom.js";
 import { plural } from "./format.js";
 import { buttonLink, copy, dialogActions, openDialog, openMenu, outside, tile, time, toast } from "./parts.js";
-import { buildDetail, buildName, gameName, issueName, NEXT_NIGHTLY, quote } from "./words.js";
+import { buildDetail, buildName, fixedIn, gameName, issueName, NEXT_NIGHTLY, playersRead, quote, STATUS } from "./words.js";
 
 const NEW_ISSUE = "https://github.com/zortos293/lichii/issues/new";
 const ISSUES = "https://github.com/zortos293/lichii/issues/";
 
 const field = (label, input) => h("label", {}, label, input);
 
-export async function patchProblem(ctx, problem, change, done) {
+export async function patchProblem(ctx, problem, change, done, saved) {
   await call("PATCH", zoned(`/problems/${problem.id}`), change);
+  saved?.();
   toast(done);
   await ctx.reload();
 }
@@ -31,6 +32,16 @@ export async function setStatus(ctx, problem, status) {
   return patchProblem(ctx, problem, { status }, words[status]);
 }
 
+/** The status as a button. Its menu says what players read for each one. */
+export function statusButton(ctx, problem) {
+  const label = problem.status === "fixed" && problem.fixed_in ? `Fixed in ${fixedIn(problem, ctx.builds)}` : STATUS[problem.status][0];
+  const dot = (tone) => h("span", { class: `dot tone-${tone}` });
+  const open = (event) => openMenu(event.currentTarget, Object.entries(STATUS).map(([key, [name, tone]]) =>
+    [name, dot(tone), quickly(() => key === problem.status && key !== "fixed" && !problem.reopened_in ? undefined : setStatus(ctx, problem, key)), playersRead(key), key === problem.status]));
+  return h("button", { type: "button", class: "button small-button status", "aria-label": `Status: ${label}`, "aria-haspopup": "menu", "aria-expanded": "false", "data-key": "status", on: { click: open } },
+    dot(STATUS[problem.status][1]), label, icon("caret-down", 12));
+}
+
 export function markFixed(ctx, problem) {
   const released = ctx.builds.filter((b) => b.channel === "nightly" || b.channel === "stable");
   const newest = released[0];
@@ -46,7 +57,9 @@ export function markFixed(ctx, problem) {
       choice("other", "Another build", "choose")),
     other,
     h("datalist", { id: "known-builds" }, released.map((b) => h("option", { value: b.tag }, buildDetail(b)))),
-    h("p", { class: "body" }, "If a matching report comes in from that build or a newer release, the problem opens again. Pick the next nightly once the fix is merged."),
+    h("p", { class: "body" }, "If a matching report comes in from that build or a newer release, the problem opens again. Pick the next nightly once the fix is merged. It changes to the real one by itself when that is out."),
+    h("p", { class: "body" }, problem.issue ? `Players read which build has the fix. The server looks for ${issueName(problem.issue)} in new builds, so if another pull request fixes it, link that one first.`
+      : "Players read which build has the fix. Link the pull request first, so the server can tell. Without one, it takes the first build made after now."),
     dialogActions(close, "Mark fixed", async () => {
       const picked = dialog.querySelector("input[name=build]:checked").value;
       const fixed_in = picked === "other" ? tag.value.trim() : picked;
@@ -118,15 +131,6 @@ function rename(ctx, problem) {
   openDialog("Rename this problem", (close) => [
     h("div", { class: "fields" }, field("Title", title)),
     dialogActions(close, "Save", () => patchProblem(ctx, problem, { title: title.value }, "Renamed")),
-  ]);
-}
-
-function editNote(ctx, problem) {
-  const note = h("textarea", { maxlength: 2000, rows: 6 });
-  note.value = clean(problem.note);
-  openDialog("Note", (close) => [
-    h("div", { class: "fields" }, field("For example what you found out so far", note)),
-    dialogActions(close, "Save", () => patchProblem(ctx, problem, { note: note.value }, "Saved the note")),
   ]);
 }
 
@@ -206,7 +210,6 @@ export function problemMenu(ctx, problem, anchor, phone) {
     problem.status !== "investigating" && ["Mark as in progress", "clock", quickly(() => setStatus(ctx, problem, "investigating"))],
     problem.status !== "new" && ["Mark as new", "arrow-counter-clockwise", quickly(() => setStatus(ctx, problem, "new"))],
     problem.status !== "ignored" && ["Ignore", "prohibit", quickly(() => setStatus(ctx, problem, "ignored"))],
-    [problem.note ? "Edit the note" : "Add a note", "chat-circle", () => editNote(ctx, problem)],
     ["Rename", "info", () => rename(ctx, problem)],
     ["Merge into another problem", "arrows-in", quickly(() => merge(ctx, problem))],
     problem.reports > 1 && ["Split off reports", "arrows-out", quickly(() => split(ctx, problem))],
@@ -236,7 +239,7 @@ export async function detachReport(ctx, report) {
 export function newProblem(ctx, report) {
   const title = h("input", { maxlength: 200, value: clean(report.description).replace(/\s+/g, " ").trim().slice(0, 120) });
   openDialog("Make this a problem", (close) => [
-    h("p", { class: "body" }, "It then shows up under Problems with a status of its own. You can move other reports into it."),
+    h("p", { class: "body" }, "It then shows up under Problems with a status of its own, and you can write an answer for players. You can move other reports into it."),
     h("div", { class: "fields" }, field("Title", title)),
     dialogActions(close, "Make it a problem", async () => {
       if (!title.value.trim()) throw new Error("Give the problem a title.");

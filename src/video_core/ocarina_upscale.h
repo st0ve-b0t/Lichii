@@ -52,6 +52,26 @@ constexpr OcarinaUpscalePass FindOcarinaUpscalePass(u64 native_key, u64 shader_h
     return None;
 }
 
+/// Whether a pass draws the scene at a size the upscaler takes. The full-size and scaled passes take
+/// any scene up to their target that is 16:9, or has the target's shape: 21:9 with an ultrawide mod
+/// (#1665). full_size_target: a full-size or scaled pass to 2560x1440.
+constexpr bool OcarinaUpscaleSizesMatch(OcarinaUpscalePass pass, bool full_size_target,
+                                        u32 scene_width, u32 scene_height, u32 target_width,
+                                        u32 target_height) {
+    if (full_size_target || pass == OcarinaUpscalePass::Scaled) {
+        const auto has_shape = [&](s64 width, s64 height) {
+            const s64 skew = scene_width * height - scene_height * width;
+            return (skew < 0 ? -skew : skew) <= width * 2;
+        };
+        return scene_width <= target_width && scene_height <= target_height &&
+               (has_shape(16, 9) || has_shape(target_width, target_height));
+    }
+    if (pass == OcarinaUpscalePass::OneToOne) {
+        return target_width == scene_width && target_height == scene_height;
+    }
+    return target_width == scene_width * 4 / 3 && target_height == scene_height * 4 / 3;
+}
+
 /// render_scaled: a DLSS render-scale patch shrank the scene to a size FSR 3.1 takes, so FSR 3.1
 /// reconstructs it when DLSS can't run.
 constexpr OcarinaUpscaleBackend SelectOcarinaUpscaler(bool fsr_enabled, bool dlss_enabled,

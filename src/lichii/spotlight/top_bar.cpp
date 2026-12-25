@@ -840,6 +840,12 @@ TopBar::TopBar(GameListSearchField* search, QMenu* multiplayer, QMenu* add, QAct
                                    row->contentsMargins().right());
 }
 
+void TopBar::SetSettingsDot(bool on) {
+    if (settings_button) {
+        settings_button->SetDot(on);
+    }
+}
+
 void TopBar::SetPhoneViews(QWidget* views, QAction* search) {
     phone_views = views;
     phone_search = new CircleButton(QStringLiteral("magnifying-glass"), 38, this);

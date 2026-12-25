@@ -1276,6 +1276,25 @@ private slots:
         QVERIFY(!home.menu.isVisible());
     }
 
+    // A window that opens during the start animation has chosen its own first control.
+    void openWindowKeepsItsFocus() {
+        Home home({1920, 1080}, GameGrid::Mode::Carousel);
+        QDialog dialog(&home);
+        dialog.setModal(true);
+        QPushButton first(u"Still happens"_s, &dialog);
+        QPushButton ok(u"OK"_s, &dialog);
+        first.setGeometry(0, 0, 200, 60);
+        ok.setGeometry(0, 100, 200, 60);
+        dialog.resize(300, 200);
+        dialog.show();
+        dialog.activateWindow();
+        QTRY_COMPARE(QApplication::activeModalWidget(), &dialog);
+        ok.setFocus(Qt::TabFocusReason);
+        QTRY_VERIFY(ok.hasFocus());
+        home.nav.FocusInitial();
+        QVERIFY(ok.hasFocus());
+    }
+
     void libraryTiles() {
         for (const auto mode : {GameGrid::Mode::Carousel, GameGrid::Mode::Grid}) {
             const bool grid = mode == GameGrid::Mode::Grid;

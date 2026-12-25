@@ -41,6 +41,7 @@ func (s *server) uploadHandler() http.Handler {
 	mux.Handle("GET /v1/reports/{id}", endpoint(s.progress))
 	mux.Handle("PUT /v1/reports/{id}/parts/{n}", endpoint(drained(s.putPart)))
 	mux.Handle("POST /v1/reports/{id}/complete", endpoint(s.complete))
+	mux.Handle("POST /v1/reports/{id}/still-happens", endpoint(s.stillHappens))
 	mux.Handle("DELETE /v1/reports/{id}", endpoint(s.cancel))
 	mux.Handle("/", endpoint(notFound))
 	return guard("sandbox; default-src 'none'", mux)
@@ -127,20 +128,28 @@ func (s *server) receivedParts(ctx context.Context, id string) ([]int64, error) 
 }
 
 func (s *server) replyProgress(ctx context.Context, w http.ResponseWriter, status int, u upload) error {
+	body, err := s.progressOf(ctx, u)
+	if err != nil {
+		return err
+	}
+	reply(w, status, body)
+	return nil
+}
+
+func (s *server) progressOf(ctx context.Context, u upload) (map[string]any, error) {
 	body := map[string]any{"id": u.id, "state": u.state}
 	switch u.state {
 	case "uploading":
 		received, err := s.receivedParts(ctx, u.id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body["part_bytes"], body["part_count"], body["received_parts"] = u.partSize, u.partCount(), received
 		body["upload_expires_at"] = timestamp(u.expiry)
 	case "received":
 		body["delete_after"] = timestamp(u.expiry)
 	}
-	reply(w, status, body)
-	return nil
+	return body, nil
 }
 
 func (s *server) progress(w http.ResponseWriter, r *http.Request) error {
@@ -152,7 +161,7 @@ func (s *server) progress(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.replyProgress(r.Context(), w, 200, u)
+	return s.replyOutcome(r.Context(), w, u)
 }
 
 type createRequest struct {

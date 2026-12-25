@@ -17,6 +17,8 @@
 namespace AudioCore {
 constexpr u32 CurrentRevision = 15;
 constexpr u32 NativeCurrentRevision = 16;
+/// Newest revision accepted from Switch 1 and Switch 2 programs
+constexpr u32 LatestRevision = 16;
 
 constexpr bool IsNativeRevision(u32 revision) {
     return (revision & 0xffffff) == Common::MakeMagic('R', 'E', 'v', '\0');
@@ -60,6 +62,7 @@ enum class SupportTags {
     SplitterBiquadFilterParameter,
     SplitterDestinationV2b,
     VoiceInParameterV2,
+    VoiceBiquadFilterCrossFadeCurve,
 
     // Not a real tag, just here to get the count.
     Size
@@ -111,6 +114,7 @@ constexpr bool CheckFeatureSupported(SupportTags tag, u32 user_revision) {
             {SupportTags::SplitterPrevVolumeReset, 13},
             {SupportTags::SplitterDestinationV2b, 15},
             {SupportTags::VoiceInParameterV2, 15},
+            {SupportTags::VoiceBiquadFilterCrossFadeCurve, 16},
         }};
 
     const auto& feature =
@@ -124,8 +128,7 @@ constexpr bool CheckFeatureSupported(SupportTags tag, u32 user_revision) {
 }
 
 constexpr bool CheckValidRevision(u32 user_revision) {
-    return GetRevisionNum(user_revision) <=
-           (IsNativeRevision(user_revision) ? NativeCurrentRevision : CurrentRevision);
+    return GetRevisionNum(user_revision) <= LatestRevision;
 };
 
 } // namespace AudioCore

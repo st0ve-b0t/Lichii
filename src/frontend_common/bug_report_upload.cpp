@@ -49,6 +49,10 @@ constexpr int MaxBackoffFactor = 150;
 constexpr size_t KeptSentReports = 50;
 constexpr auto GiveUpAfter = std::chrono::days{7};
 constexpr auto ProgressInterval = 100ms;
+constexpr auto AskAgainAfter = 24h;
+/// With the list open
+constexpr auto AskAgainSoon = 5min;
+constexpr auto KeptOnServer = std::chrono::days{90};
 /// Failures in a row before the player is told that the report waits. An automatic report has no
 /// progress to show, so its first failure is told.
 constexpr int QuietFailures = 3;
@@ -101,18 +105,6 @@ std::string NewKey() {
     std::ranges::replace(key, '+', '-');
     std::ranges::replace(key, '/', '_');
     return key;
-}
-
-/// The first `limit` characters of UTF-8 text.
-std::string Clip(std::string text, size_t limit) {
-    size_t characters = 0;
-    for (size_t i = 0; i < text.size(); ++i) {
-        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80 && ++characters > limit) {
-            text.resize(i);
-            break;
-        }
-    }
-    return text;
 }
 
 std::string Text(const json& object, const char* key, size_t limit = TextLimit) {
@@ -187,6 +179,18 @@ s64 UnixSeconds(SystemClock::time_point time) {
     return std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count();
 }
 
+json BuildToJson(const Build& build) {
+    return {{"tag", build.tag}, {"date", build.date}};
+}
+
+Build BuildFromJson(const json& build) {
+    return build.is_object() ? Build{build.value("tag", ""), build.value("date", s64{})} : Build{};
+}
+
+/// Held while records are read, replaced or removed. Windows refuses to replace a file that is
+/// open.
+std::mutex record_files;
+
 /// A report as its queue file keeps it. A sent one stays as the player's list of report IDs.
 struct Entry {
     std::filesystem::path record;
@@ -207,6 +211,15 @@ struct Entry {
     bool recreated{};
     bool resent{};
     bool cancelled{};
+    Build build;
+    // What is known about a sent report
+    json outcome;
+    s64 asked{};
+    bool gone{};
+    bool unseen{};
+    std::optional<Build> still_happens;
+    bool still_happens_told{};
+    Build closed_in;
     // Kept in memory only
     bool failed{};
     /// A cancel that could not be saved removed the record, which must not come back.
@@ -222,16 +235,28 @@ struct Entry {
             out["automatic"] = true;
             out["title"] = title;
         }
+        out["build"] = BuildToJson(build);
         if (sent == 0) {
             const std::u8string path = zip.generic_u8string();
             out["zip"] = std::string{path.begin(), path.end()};
             out["refusals"] = refusals;
             out["recreated"] = recreated;
             out["resent"] = resent;
+            return out;
         }
+        out["outcome"] = outcome;
+        out["asked"] = asked;
+        out["gone"] = gone;
+        out["unseen"] = unseen;
+        if (still_happens) {
+            out["still_happens"] = BuildToJson(*still_happens);
+            out["still_happens_told"] = still_happens_told;
+        }
+        out["closed_in"] = BuildToJson(closed_in);
         return out;
     }
 
+    /// With `record_files` held.
     static std::optional<Entry> Load(const std::filesystem::path& record) {
         std::ifstream file{record, std::ios::binary};
         const json data = json::parse(file, nullptr, false);
@@ -253,7 +278,17 @@ struct Entry {
                         .sent = data.at("sent").get<s64>(),
                         .refusals = data.value("refusals", 0),
                         .recreated = data.value("recreated", false),
-                        .resent = data.value("resent", false)};
+                        .resent = data.value("resent", false),
+                        .build = BuildFromJson(data.value("build", json{})),
+                        .outcome = data.value("outcome", json{}),
+                        .asked = data.value("asked", s64{}),
+                        .gone = data.value("gone", false),
+                        .unseen = data.value("unseen", false),
+                        .still_happens_told = data.value("still_happens_told", false),
+                        .closed_in = BuildFromJson(data.value("closed_in", json{}))};
+            if (const auto said = data.find("still_happens"); said != data.end()) {
+                entry.still_happens = BuildFromJson(*said);
+            }
             std::error_code error;
             entry.cancelled = std::filesystem::exists(entry.CancelMark(), error);
             if (!entry.id.empty() && !IsReportId(entry.id)) {
@@ -274,6 +309,7 @@ struct Entry {
     }
 
     void RemoveRecord() const {
+        std::scoped_lock lock{record_files};
         std::error_code error;
         std::filesystem::remove(record, error);
         std::filesystem::remove(CancelMark(), error);
@@ -285,6 +321,7 @@ struct Entry {
         }
         auto partial = record;
         partial += ".partial";
+        std::scoped_lock lock{record_files};
         {
             std::ofstream file{partial, std::ios::binary | std::ios::trunc};
             file << ToJson().dump(2, ' ', false, json::error_handler_t::replace);
@@ -302,6 +339,7 @@ struct Entry {
 std::vector<Entry> LoadEntries(const std::filesystem::path& directory) {
     std::vector<Entry> entries;
     std::error_code error;
+    std::scoped_lock lock{record_files};
     for (const auto& item : std::filesystem::directory_iterator{directory, error}) {
         if (item.path().extension() == ".json") {
             if (auto entry = Entry::Load(item.path())) {
@@ -313,6 +351,17 @@ std::vector<Entry> LoadEntries(const std::filesystem::path& directory) {
 }
 
 } // namespace
+
+std::string Clip(std::string text, size_t limit) {
+    size_t characters = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80 && ++characters > limit) {
+            text.resize(i);
+            break;
+        }
+    }
+    return text;
+}
 
 std::string_view Channel() {
     const std::string_view tag{Common::g_build_release_tag};
@@ -437,29 +486,122 @@ std::filesystem::path DefaultQueueDirectory() {
     return Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "bug-reports";
 }
 
+News SentReport::Tell(const Player& player) const {
+    if (gone) {
+        return {.kind = SystemClock::now() - sent > KeptOnServer ? News::Kind::Expired
+                                                                 : News::Kind::Deleted};
+    }
+    if (still_happens) {
+        return {.kind = News::Kind::StillHappens,
+                .build = *still_happens,
+                .answer = outcome ? outcome->answer : std::string{}};
+    }
+    return outcome ? BugReports::Tell(*outcome, player) : News{};
+}
+
+bool SentReport::CanStillHappen(const Player& player) const {
+    return Tell(player).kind == News::Kind::FixInstalled;
+}
+
+namespace {
+
+SentReport ToSentReport(const Entry& entry) {
+    const auto part = entry.summary.find("game");
+    const json game = part != entry.summary.end() && part->is_object() ? *part : json::object();
+    return {.id = entry.id,
+            .game = entry.automatic ? entry.title : Text(game, "title"),
+            .program_id = Text(game, "program_id"),
+            .sent = SystemClock::time_point{std::chrono::seconds{entry.sent}},
+            .build = entry.build,
+            .description = entry.automatic ? std::string{}
+                                           : Text(entry.summary, "description", DescriptionLimit),
+            .automatic = entry.automatic ? entry.summary : json{},
+            .outcome = ReadOutcome(entry.outcome),
+            .asked = SystemClock::time_point{std::chrono::seconds{entry.asked}},
+            .gone = entry.gone,
+            .unseen = entry.unseen,
+            .still_happens = entry.still_happens,
+            .still_happens_told = entry.still_happens_told,
+            .closed_in = entry.closed_in};
+}
+
+/// Held to change the record of a sent report, which the interface and both threads do.
+std::mutex sent_records;
+
+/// Calls `change` for every sent report, or for one, and saves those for which it returns true.
+template <typename Change>
+void ChangeSent(const std::filesystem::path& directory, std::string_view id, Change change) {
+    std::scoped_lock lock{sent_records};
+    for (Entry& entry : LoadEntries(directory)) {
+        if (entry.sent != 0 && (id.empty() || entry.id == id) && change(entry) && !entry.Save()) {
+            LOG_ERROR(Frontend, "Bug report {}: its record could not be saved", entry.id);
+        }
+    }
+}
+
+std::optional<Entry> FindSent(const std::filesystem::path& directory, const std::string& id) {
+    auto entries = LoadEntries(directory);
+    const auto entry = std::ranges::find_if(
+        entries, [&](const Entry& other) { return other.sent != 0 && other.id == id; });
+    return entry == entries.end() ? std::nullopt : std::optional{std::move(*entry)};
+}
+
+} // namespace
+
 std::vector<SentReport> SentReports(const std::filesystem::path& directory) {
     std::vector<SentReport> reports;
     for (const Entry& entry : LoadEntries(directory)) {
         if (entry.sent != 0) {
-            const auto game = entry.summary.find("game");
-            reports.push_back({.id = entry.id,
-                               .game = entry.automatic ? entry.title
-                                       : game != entry.summary.end() && game->is_object()
-                                           ? Text(*game, "title")
-                                           : std::string{},
-                               .sent = SystemClock::time_point{std::chrono::seconds{entry.sent}},
-                               .automatic = entry.automatic ? entry.summary : json{}});
+            reports.push_back(ToSentReport(entry));
         }
     }
     std::ranges::sort(reports, std::ranges::greater{}, &SentReport::sent);
     return reports;
 }
 
+void MarkSeen(const std::filesystem::path& directory) {
+    ChangeSent(directory, {}, [](Entry& entry) { return std::exchange(entry.unseen, false); });
+}
+
+std::vector<SentReport> FixedReports(const std::filesystem::path& directory, const Player& player) {
+    auto reports = SentReports(directory);
+    if (player.running.tag.empty() ||
+        std::ranges::find(reports, player.running, &SentReport::closed_in) != reports.end()) {
+        return {};
+    }
+    std::erase_if(reports, [&](const SentReport& report) {
+        // The fix didn't come with an update, or the player was told before.
+        return report.Tell(player).kind != News::Kind::FixInstalled ||
+               report.outcome->IsFixedIn(report.build) ||
+               report.outcome->IsFixedIn(report.closed_in);
+    });
+    return reports;
+}
+
+void CloseFixed(const std::filesystem::path& directory, const Player& player) {
+    ChangeSent(directory, {}, [&](Entry& entry) {
+        const auto kind = ToSentReport(entry).Tell(player).kind;
+        if (kind != News::Kind::FixInstalled && kind != News::Kind::StillHappens) {
+            return false;
+        }
+        entry.closed_in = player.running;
+        return true;
+    });
+}
+
+std::vector<SentReport> FixesIn(std::vector<SentReport> reports, const Build& release,
+                                const Player& player) {
+    std::erase_if(reports, [&](const SentReport& report) {
+        return report.gone || report.still_happens || !report.outcome ||
+               !report.outcome->IsFixedIn(release) || report.outcome->IsFixedIn(player.running);
+    });
+    return reports;
+}
+
 bool DeleteSentReport(const std::string& server, const std::filesystem::path& directory,
                       const std::string& id) {
-    const auto entries = LoadEntries(directory);
-    const auto entry = std::ranges::find(entries, id, &Entry::id);
-    if (entry == entries.end()) {
+    const auto entry = FindSent(directory, id);
+    if (!entry) {
         // Without its key, the server's copy can't be deleted.
         return false;
     }
@@ -474,8 +616,16 @@ bool DeleteSentReport(const std::string& server, const std::filesystem::path& di
     if (!reply.Ok() && reply.code != "not_found") {
         return false;
     }
+    std::scoped_lock lock{sent_records};
     entry->RemoveRecord();
     return true;
+}
+
+void ForgetSentReport(const std::filesystem::path& directory, const std::string& id) {
+    std::scoped_lock lock{sent_records};
+    if (const auto entry = FindSent(directory, id)) {
+        entry->RemoveRecord();
+    }
 }
 
 class Queue::Worker {
@@ -511,6 +661,7 @@ public:
             throw std::runtime_error{"the report's ZIP can't be read"};
         }
         entry->sha256 = std::move(*hash);
+        entry->build = RunningBuild();
         summary["file"] = {{"format", "lichii-bug-bundle"},
                            {"format_version", 1},
                            {"bytes", entry->bytes},
@@ -539,6 +690,13 @@ public:
         entry->automatic = true;
         entry->title = std::move(report.title);
         entry->summary = std::move(report.body);
+        // The report of a crash can be from the build before an update.
+        const auto made_in = entry->summary.find("build");
+        entry->build = RunningBuild();
+        if (made_in != entry->summary.end() && made_in->is_object() &&
+            Text(*made_in, "tag") != entry->build.tag) {
+            entry->build = {.tag = Text(*made_in, "tag")};
+        }
         entry->key = NewKey();
         // A part of its own for the name. The key stays secret.
         entry->zip = options.directory / ("auto-" + NewKey().substr(0, 16));
@@ -801,11 +959,14 @@ private:
             std::scoped_lock lock{mutex};
             std::erase(entries, entry);
         }
-        auto sent = LoadEntries(options.directory);
-        std::erase_if(sent, [](const Entry& other) { return other.sent == 0; });
-        std::ranges::sort(sent, std::ranges::greater{}, &Entry::sent);
-        for (size_t i = KeptSentReports; i < sent.size(); ++i) {
-            std::filesystem::remove(sent[i].record, error);
+        {
+            std::scoped_lock lock{sent_records};
+            auto sent = LoadEntries(options.directory);
+            std::erase_if(sent, [](const Entry& other) { return other.sent == 0; });
+            std::ranges::sort(sent, std::ranges::greater{}, &Entry::sent);
+            for (size_t i = KeptSentReports; i < sent.size(); ++i) {
+                sent[i].RemoveRecord();
+            }
         }
         Tell({.zip = entry->zip,
               .state = Update::State::Sent,
@@ -1009,7 +1170,11 @@ private:
         std::error_code error;
         if (std::filesystem::file_size(entry->zip, error) != entry->bytes || error) {
             // Another Lichii that runs on the same data may have sent it.
-            if (const auto now = Entry::Load(entry->record); now && now->sent != 0) {
+            const auto now = [&] {
+                std::scoped_lock lock{record_files};
+                return Entry::Load(entry->record);
+            }();
+            if (now && now->sent != 0) {
                 std::scoped_lock lock{mutex};
                 std::erase(entries, entry);
                 return;
@@ -1183,6 +1348,259 @@ void Queue::Retry(const std::filesystem::path& zip) {
 
 void Queue::Cancel(const std::filesystem::path& zip) {
     worker->Cancel(zip);
+}
+
+class OutcomeWatch::Worker {
+public:
+    Worker(Options options_, Listener listener_)
+        : options{std::move(options_)}, listener{std::move(listener_)}, player{options.player} {
+        for (const Entry& entry : LoadEntries(options.directory)) {
+            if (entry.sent != 0 && entry.still_happens && !entry.still_happens_told) {
+                said.push_back(entry.id);
+            }
+        }
+        FindDue(AskAgainAfter);
+        ask_at = say_at = Clock::now() + options.start;
+    }
+
+    void SetNightly(bool nightly) {
+        std::scoped_lock lock{mutex};
+        player.nightly = nightly;
+    }
+
+    Player GetPlayer() const {
+        std::scoped_lock lock{mutex};
+        return player;
+    }
+
+    State GetState() const {
+        std::scoped_lock lock{mutex};
+        return {.asking = hurry, .offline = offline};
+    }
+
+    void AskNow() {
+        std::scoped_lock lock{mutex};
+        FindDue(offline ? 0s : std::chrono::seconds{AskAgainSoon});
+        hurry = !due.empty() || !said.empty();
+        ask_at = say_at = Clock::now();
+        changed.notify_all();
+    }
+
+    void StillHappens(const std::string& id) {
+        const Build build = GetPlayer().running;
+        ChangeSent(options.directory, id, [&](Entry& entry) {
+            entry.still_happens = build;
+            entry.still_happens_told = false;
+            return true;
+        });
+        std::scoped_lock lock{mutex};
+        if (std::ranges::find(said, id) == said.end()) {
+            said.push_back(id);
+        }
+        say_at = Clock::now();
+        changed.notify_all();
+    }
+
+    void Stop() {
+        std::scoped_lock lock{mutex};
+        stopping = true;
+        if (client) {
+            client->stop();
+        }
+        changed.notify_all();
+    }
+
+    bool WaitEnded(std::chrono::milliseconds limit) {
+        std::unique_lock lock{mutex};
+        return changed.wait_for(lock, limit, [this] { return ended; });
+    }
+
+    void DropListener() {
+        std::scoped_lock lock{listener_mutex};
+        listener = nullptr;
+    }
+
+    void Run() {
+        Common::SetCurrentThreadName("BugReportNews");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+        std::unique_lock lock{mutex};
+        while (!stopping) {
+            const bool saying = !said.empty() && (due.empty() || say_at <= ask_at);
+            if (!saying && due.empty()) {
+                changed.wait(lock);
+                continue;
+            }
+            if (const auto at = saying ? say_at : ask_at; at > Clock::now()) {
+                changed.wait_until(lock, at);
+                continue;
+            }
+            const std::string id = saying ? said.front() : due.back();
+            lock.unlock();
+            const bool answered = Ask(id, saying);
+            lock.lock();
+            if (stopping) {
+                break;
+            }
+            offline = !answered;
+            if (saying) {
+                say_at = Clock::now() + (answered ? 0ms : options.retry);
+            }
+            if (answered) {
+                std::erase(saying ? said : due, id);
+                ask_at = Clock::now() + Pause();
+            } else {
+                // The other questions would fare no better.
+                due.clear();
+            }
+            hurry &= answered && (!due.empty() || !said.empty());
+            lock.unlock();
+            {
+                std::scoped_lock told{listener_mutex};
+                if (listener) {
+                    listener();
+                }
+            }
+            lock.lock();
+        }
+        ended = true;
+        changed.notify_all();
+    }
+
+private:
+    /// The reports that were not asked about for so long, in random order.
+    void FindDue(std::chrono::seconds age) {
+        due.clear();
+        const s64 now = UnixSeconds(SystemClock::now());
+        for (const Entry& entry : LoadEntries(options.directory)) {
+            if (entry.sent != 0 && !entry.gone &&
+                (entry.asked > now || now - entry.asked >= age.count())) {
+                due.push_back(entry.id);
+            }
+        }
+        std::ranges::shuffle(due, random);
+    }
+
+    std::chrono::milliseconds Pause() {
+        const auto pause = hurry ? options.short_pause : options.pause;
+        return std::chrono::milliseconds{
+            std::uniform_int_distribution<s64>{pause.count() / 2, pause.count() * 3 / 2}(random)};
+    }
+
+    /// Asks about one report, or tells that it still happens. False without a usable answer.
+    bool Ask(const std::string& id, bool still_happens) {
+        const auto entry = FindSent(options.directory, id);
+        if (!entry || entry->gone) {
+            return true;
+        }
+        httplib::Client http{options.server};
+        Configure(http);
+        http.set_keep_alive(false);
+        http.set_connection_timeout(5s);
+        http.set_max_timeout(10s);
+        {
+            std::scoped_lock lock{mutex};
+            if (stopping) {
+                return false;
+            }
+            client = &http;
+        }
+        const struct ClientGuard {
+            Worker& worker;
+            ~ClientGuard() {
+                std::scoped_lock lock{worker.mutex};
+                worker.client = nullptr;
+            }
+        } guard{*this};
+        const std::string path = "/v1/reports/" + id;
+        const httplib::Headers headers{{"Authorization", "Bearer " + entry->key}};
+        Reply reply;
+        if (still_happens && entry->still_happens) {
+            reply = Read(http.Post(path + "/still-happens", headers,
+                                   json{{"build", entry->still_happens->tag}}.dump(),
+                                   "application/json"));
+        }
+        // A server that doesn't know the call, or not this build, still tells what it knows.
+        if (!still_happens || reply.status == 404 || reply.status == 400) {
+            reply = Read(http.Get(path, headers));
+        }
+        const bool gone = reply.status == 404 && reply.code == "not_found";
+        if (!gone && (!reply.Ok() || Text(reply.body, "id") != id)) {
+            return false;
+        }
+        const Player now = GetPlayer();
+        ChangeSent(options.directory, id, [&](Entry& saved) {
+            // The player said so while this question was on its way.
+            if (!still_happens && saved.still_happens && !saved.still_happens_told) {
+                return false;
+            }
+            const News before = ToSentReport(saved).Tell(now);
+            saved.asked = UnixSeconds(SystemClock::now());
+            saved.gone = gone;
+            if (const auto outcome = reply.body.find("outcome");
+                outcome != reply.body.end() && ReadOutcome(*outcome)) {
+                saved.outcome = *outcome;
+                saved.still_happens_told = true;
+                if (ReadOutcome(*outcome)->status != Outcome::Status::NotFixed) {
+                    saved.still_happens.reset();
+                }
+            }
+            const News after = ToSentReport(saved).Tell(now);
+            saved.unseen |= after != before && !gone && after.kind != News::Kind::StillHappens &&
+                            (after.kind != News::Kind::Received || !after.answer.empty());
+            return true;
+        });
+        return true;
+    }
+
+    const Options options;
+    std::mutex listener_mutex;
+    Listener listener;
+    std::minstd_rand random{std::random_device{}()};
+
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    Player player;
+    std::vector<std::string> due;
+    std::vector<std::string> said;
+    Clock::time_point ask_at;
+    Clock::time_point say_at;
+    httplib::Client* client{};
+    bool hurry{};
+    bool offline{};
+    bool stopping{};
+    bool ended{};
+};
+
+OutcomeWatch::OutcomeWatch(Options options, Listener listener)
+    : worker{std::make_shared<Worker>(std::move(options), std::move(listener))} {
+    std::thread{[worker = worker] { worker->Run(); }}.detach();
+}
+
+OutcomeWatch::~OutcomeWatch() {
+    worker->Stop();
+    worker->DropListener();
+    // As with the queue, a connection attempt can't be cut short.
+    void(worker->WaitEnded(2s));
+}
+
+void OutcomeWatch::SetNightly(bool nightly) {
+    worker->SetNightly(nightly);
+}
+
+Player OutcomeWatch::GetPlayer() const {
+    return worker->GetPlayer();
+}
+
+OutcomeWatch::State OutcomeWatch::GetState() const {
+    return worker->GetState();
+}
+
+void OutcomeWatch::AskNow() {
+    worker->AskNow();
+}
+
+void OutcomeWatch::StillHappens(const std::string& id) {
+    worker->StillHappens(id);
 }
 
 } // namespace BugReports

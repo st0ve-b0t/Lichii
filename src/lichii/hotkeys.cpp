@@ -9,7 +9,6 @@
 #include <QTreeWidgetItem>
 #include <QtGlobal>
 
-#include "common/settings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "qt_common/config/uisettings.h"
 #include "lichii/hotkeys.h"
@@ -211,18 +210,7 @@ void ControllerShortcut::ControllerUpdateEvent(Core::HID::ControllerTriggerType 
     const bool matches = player_npad_buttons == button_sequence.npad.raw &&
                          player_capture_buttons == button_sequence.capture.raw &&
                          player_home_buttons == button_sequence.home.raw;
-    if (!Settings::values.enable_joycon2link_direct.GetValue()) {
-        if (matches && !active) {
-            // Force user to press the home or capture button again
-            active = true;
-            emit Activated();
-            return;
-        }
-        active = false;
-        return;
-    }
-    // JoyCon2Link Direct: fire once per press. A held combination (such as the Join/Split
-    // shortcut) would otherwise fire again on every other button update and undo itself.
+    // Fire once per press: a held button or combination must not fire again when others change.
     const bool activated = matches && !active;
     active = matches;
     if (activated) {

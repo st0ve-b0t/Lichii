@@ -21,6 +21,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QStandardItemModel>
+#include <QTimer>
 #include <QTreeView>
 #include <QtConcurrent/QtConcurrent>
 #include <qnamespace.h>
@@ -39,6 +40,7 @@
 #include "lichii/configuration/configure_profile_manager.h"
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/settings_page.h"
+#include "lichii/spotlight/startup_prompt.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "lichii/util/limitable_input_dialog.h"
@@ -198,6 +200,20 @@ ConfigureProfileManager::ConfigureProfileManager(Core::System& system_, QWidget*
 
 ConfigureProfileManager::~ConfigureProfileManager() = default;
 
+bool ConfigureProfileManager::ReloadUsers(Service::Account::ProfileManager& manager) {
+    const bool was_locked = manager.UserSaveFileLocked();
+    manager.ResetUserSaveFile();
+    return !was_locked && manager.UserSaveFileLocked();
+}
+
+void ConfigureProfileManager::ShowUsersUnreadable(QWidget* parent) {
+    Spotlight::StartupPrompt::Notify(
+        parent, Spotlight::StartupPrompt::Tone::Warning, tr("Your users could not be read"),
+        tr("Your saves are still on disk, but games won't find them in this session: Lichii is "
+           "using a temporary user. Close other programs that may be using Lichii's files, then "
+           "restart Lichii before you play."));
+}
+
 void ConfigureProfileManager::changeEvent(QEvent* event) {
     if (event->type() == QEvent::LanguageChange) {
         RetranslateUI();
@@ -221,8 +237,9 @@ void ConfigureProfileManager::SetConfiguration() {
 }
 
 void ConfigureProfileManager::PopulateUserList() {
-    if (!system.IsPoweredOn()) {
-        profile_manager.ResetUserSaveFile();
+    if (!system.IsPoweredOn() && ReloadUsers(profile_manager)) {
+        // The page is still being built here.
+        QTimer::singleShot(0, this, [this] { ShowUsersUnreadable(window()); });
     }
     const auto& profiles = profile_manager.GetAllUsers();
     for (const auto& user : profiles) {
@@ -560,12 +577,15 @@ void ConfigureProfileManager::DeleteUser(const int index) {
 
     Settings::values.current_user = current == index ? 0 : current - (current > index);
     profile_manager.WriteUserSaveFile();
-    profile_manager.ResetUserSaveFile();
+    const bool became_unreadable = ReloadUsers(profile_manager);
 
     UpdateCurrentUser();
 
     item_model->removeRows(index, 1);
     tree_view->clearSelection();
+    if (became_unreadable) {
+        ShowUsersUnreadable(window());
+    }
 }
 
 ConfigureProfileManagerDeleteDialog::ConfigureProfileManagerDeleteDialog(QWidget* parent)

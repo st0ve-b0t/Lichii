@@ -25,6 +25,7 @@ const (
 	silentUpload      = time.Hour
 	partSlots         = 24
 	partsPerReport    = 2
+	defaultGitHubAPI  = "https://api.github.com/repos/zortos293/lichii"
 )
 
 type config struct {
@@ -48,6 +49,8 @@ type config struct {
 	capyWebhook string
 	capyPerDay  int
 	capyTimeout time.Duration
+	// githubAPI is where the releases are looked up. Empty turns that off.
+	githubAPI string
 }
 
 var (
@@ -89,6 +92,11 @@ func configFromEnv() (config, error) {
 	c.capyPerDay = int(number("CAPY_PER_DAY", 5, 1, 100))
 	if c.capyWebhook != "" && !validWebhook(c.capyWebhook) {
 		errs = append(errs, errors.New("BUGREPORTS_CAPY_WEBHOOK_URL must look like https://api.capy.ai/webhooks/automations/..."))
+	}
+	if c.githubAPI = env("GITHUB_API", defaultGitHubAPI); c.githubAPI == "0" {
+		c.githubAPI = ""
+	} else if !validGitHubAPI(c.githubAPI) {
+		errs = append(errs, errors.New("BUGREPORTS_GITHUB_API must look like "+defaultGitHubAPI+", or be 0"))
 	}
 	flag := func(name string) bool {
 		value := env(name, "0")

@@ -2,7 +2,9 @@
 
 #pragma once
 
+#include <array>
 #include <span>
+#include <vector>
 
 #include "audio_core/renderer/voice/voice_channel_resource.h"
 #include "audio_core/renderer/voice/voice_info.h"
@@ -10,6 +12,16 @@
 #include "common/common_types.h"
 
 namespace AudioCore::Renderer {
+/**
+ * What a voice needs to fade between two sets of biquad filters. Kept out of VoiceInfo, whose size
+ * is part of the work buffer size reported to the game.
+ */
+struct VoiceBiquadFade {
+    BiquadFadeCurve curve{BiquadFadeCurve::None};
+    /// Filters of the last frame commands were generated for
+    std::array<VoiceInfo::BiquadFilterParameter2, MaxBiquadFilters> last_biquads{};
+};
+
 /**
  * Contains all voices, with utility functions for managing them.
  */
@@ -63,6 +75,14 @@ public:
     VoiceInfo& GetInfo(u32 index);
 
     /**
+     * Get the biquad filter fade of the voice with the given index.
+     *
+     * @param index - The voice index to get.
+     * @return The biquad filter fade.
+     */
+    VoiceBiquadFade& GetBiquadFade(u32 index);
+
+    /**
      * Get a host voice state with the given index.
      *
      * @param index - The host voice state index to get.
@@ -110,6 +130,8 @@ private:
     std::span<VoiceInfo*> sorted_voice_info{};
     /// Voices
     std::span<VoiceInfo> voices{};
+    /// Biquad filter fades, one per voice
+    std::vector<VoiceBiquadFade> biquad_fades{};
     /// Channel resources
     std::span<VoiceChannelResource> channel_resources{};
     /// Host-side voice states

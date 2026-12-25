@@ -715,6 +715,13 @@ bool GRenderWindow::event(QEvent* event) {
         QtCommon::system->HIDCore().SetNmouseHostActive(false);
         joycon2_last_cursor.reset();
     }
+    if (event->type() == QEvent::ShortcutOverride &&
+        static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape &&
+        input_subsystem->GetKeyboard()->IsKeyBound(Qt::Key_Escape)) {
+        // The Exit Fullscreen hotkey would take the key before the game gets it.
+        event->accept();
+        return true;
+    }
     if (event->type() == QEvent::TouchBegin) {
         TouchBeginEvent(static_cast<QTouchEvent*>(event));
         return true;

@@ -27,14 +27,22 @@
 #include "core/core.h"
 #include "core/file_sys/fssystem/fssystem_nca_header.h"
 #include "core/file_sys/nca_metadata.h"
+#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
+#include "core/file_sys/romfs.h"
+#include "core/file_sys/submission_package.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "frontend_common/play_time_manager.h"
+#include "qt_common/abstract/file_picker.h"
+#include "qt_common/abstract/frontend.h"
+#include "qt_common/abstract/progress.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/game_list_p.h"
 #include "qt_common/game_list/model.h"
+#include "qt_common/qt_common.h"
+#include "qt_common/util/content.h"
 
 #if !defined(QT_STATICPLUGIN) || defined(__APPLE__)
 #define VMA_IMPLEMENTATION
@@ -129,7 +137,7 @@ std::vector<u8> MakeSolidNcz(const std::vector<u8>& nca) {
     return out;
 }
 
-std::vector<u8> MakeGame(u64 title_id, u8 id, bool solid) {
+std::vector<u8> MakeGame(u64 title_id, u8 id, bool solid, const Files& more = {}) {
     CNMTHeader header{};
     header.title_id = title_id;
     header.type = TitleType::Application;
@@ -150,11 +158,13 @@ std::vector<u8> MakeGame(u64 title_id, u8 id, bool solid) {
     for (int i = 0; i < 16; ++i) {
         program_file += program_name;
     }
-    return MakePfs0({
+    Files files{
         {"meta.cnmt.nca", MakeNca(title_id, NcaHeader::ContentType::Meta,
                                   MakePfs0({{"title.cnmt", cnmt.Serialize()}}))},
         {program_file + (solid ? ".ncz" : ".nca"), solid ? MakeSolidNcz(program) : program},
-    });
+    };
+    files.insert(files.end(), more.begin(), more.end());
+    return MakePfs0(files);
 }
 
 int CountGames(const QStandardItem* parent) {
@@ -276,7 +286,96 @@ void CheckNonBootableNcaFoldersHidden(const QString& root) {
     Check(!provider.HasEntry(QLaunch, ContentRecordType::Program));
 }
 
+// A launch registers the files of the game's own container, whatever its type: an update's RomFS is
+// only applied over a registered base. The game list doesn't do it with the setting off.
+void CheckLaunchRegistersBaseForUpdate(const QString& root) {
+    constexpr u64 Base = 0x0100123456780000ULL;
+    const bool previous = Settings::values.ext_content_from_game_dirs.GetValue();
+    Settings::values.ext_content_from_game_dirs.SetValue(false);
+    QtCommon::vfs = std::make_shared<RealVfsFilesystem>();
+    const auto update = QtCommon::vfs->OpenFile(
+        std::string(LICHII_NX_FIXTURE_DIR) + "/external_update.nsp", OpenMode::Read);
+    Check(update != nullptr);
+    Files update_files;
+    for (const auto& file : NSP{update}.GetFiles()) {
+        update_files.emplace_back(file->GetName(), file->ReadAllBytes());
+    }
+
+    struct Case {
+        const char* extension;
+        bool solid;
+        bool update_inside;
+    };
+    for (const auto& [extension, solid, update_inside] :
+         {Case{"nsp", false, false}, Case{"nsz", true, false}, Case{"xcz", true, false},
+          Case{"nsp", false, true}, Case{"nsz", true, true}}) {
+        const QString path = root + QStringLiteral("/launch.") + QString::fromLatin1(extension);
+        WriteBytes(path, MakeGame(Base, 0x55, solid, update_inside ? update_files : Files{}));
+        QtCommon::provider = std::make_unique<ManualContentProvider>();
+        QtCommon::system = std::make_unique<Core::System>(Service::Account::ProfileStorage::Scratch);
+        auto& system = *QtCommon::system;
+        system.SetContentProvider(std::make_unique<ContentProviderUnion>());
+        system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual,
+                                       QtCommon::provider.get());
+        system.GetFileSystemController().CreateFactories(*QtCommon::vfs);
+        if (!update_inside) {
+            Check(QtCommon::provider->AddEntriesFromContainer(update));
+        }
+
+        QtCommon::Content::configureFilesystemProvider(path.toStdString());
+
+        const auto base = system.GetContentProvider().GetEntry(Base, ContentRecordType::Program);
+        Check(base != nullptr);
+        const PatchManager patches{Base, system.GetFileSystemController(),
+                                   system.GetContentProvider()};
+        const auto romfs = ExtractRomFS(
+            patches.PatchRomFS(base.get(), nullptr, ContentRecordType::Program, nullptr));
+        Check(romfs != nullptr);
+        const auto data = romfs->GetFile("data.bin");
+        Check(data != nullptr);
+        Check(data->ReadAllBytes() == std::vector<u8>(4096, 0x33));
+
+        QtCommon::system.reset();
+        QtCommon::provider.reset();
+    }
+    QtCommon::vfs.reset();
+    Settings::values.ext_content_from_game_dirs.SetValue(previous);
+}
+
 } // namespace
+
+// The application's dialogs, which linking content.cpp needs. No test here opens one.
+namespace QtCommon::Frontend {
+StandardButton ShowMessage(Icon, const QString&, const QString&, StandardButtons, QObject*) {
+    return NoButton;
+}
+bool ShowChoice(Icon, const QString&, const QString&, const QString&, const QString&, ChoiceKind,
+                QObject*) {
+    return false;
+}
+std::unique_ptr<QtProgressDialog> newProgressDialog(const QString&, const QString&, int, int,
+                                                    Qt::WindowFlags) {
+    return nullptr;
+}
+QtProgressDialog* newProgressDialogPtr(const QString&, const QString&, int, int, Qt::WindowFlags) {
+    return nullptr;
+}
+} // namespace QtCommon::Frontend
+
+namespace QtCommon::FilePicker {
+QString ChooseOpenFile(QWidget*, const QString&, const QString&, const QString&, QString*) {
+    return {};
+}
+QStringList GetOpenFileNames(QWidget*, const QString&, const QString&, const QString&, QString*) {
+    return {};
+}
+QString ChooseSaveFile(QWidget*, const QString&, const QString&, const QString&, QString*) {
+    return {};
+}
+QString GetExistingDirectory(QWidget*, const QString&, const QString&) {
+    return {};
+}
+} // namespace QtCommon::FilePicker
 
 int main(int argc, char** argv) {
     QTemporaryDir root;
@@ -350,5 +449,6 @@ int main(int argc, char** argv) {
     Check(rows_ready_while_scanning);
 
     CheckNonBootableNcaFoldersHidden(root.path());
+    CheckLaunchRegistersBaseForUpdate(root.path());
     return 0;
 }

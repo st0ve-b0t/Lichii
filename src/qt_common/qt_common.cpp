@@ -212,6 +212,8 @@ void Init(QWidget* root) {
 
     system = std::make_unique<Core::System>();
     vfs = std::make_unique<FileSys::RealVfsFilesystem>();
+    // System's factories keep files of vfs until it is destroyed, after the globals below it.
+    system->SetFilesystem(vfs);
     provider = std::make_unique<FileSys::ManualContentProvider>(Game::ReadHomeMenuArtwork);
 
     // initialization stuff

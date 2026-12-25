@@ -281,6 +281,7 @@ void WindowSystem::OnHomeButtonPressed(ButtonPressDuration type) {
 }
 
 void WindowSystem::PruneTerminatedAppletsLocked() {
+    bool removed_applet = false;
     for (auto it = m_applets.begin(); it != m_applets.end(); /* ... */) {
         const auto& [aruid, applet] = *it;
 
@@ -377,11 +378,17 @@ void WindowSystem::PruneTerminatedAppletsLocked() {
         m_event_observer->RequestUpdate();
 
         // Unlink and advance.
+        removed_applet |= applet->applet_id != AppletId::OverlayDisplay;
         it = m_applets.erase(it);
     }
 
+    // The overlay runs next to the other applets and never exits by itself. It is also tracked
+    // before the application, so being alone only counts once another applet has exited.
+    const bool only_overlay_left =
+        removed_applet && m_overlay_display != nullptr && m_applets.size() == 1;
+
     // If the last applet has exited, exit the system.
-    if (m_applets.empty() && !m_exit_sent) {
+    if ((m_applets.empty() || only_overlay_left) && !m_exit_sent) {
         m_exit_sent = true;
         m_system.Exit();
     }

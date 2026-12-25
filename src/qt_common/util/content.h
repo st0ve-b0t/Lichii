@@ -56,6 +56,4 @@ void ImportDataDir(FrontendCommon::DataManager::DataDir dir, const std::string& 
 // Loader //
 void configureFilesystemProvider(const std::string& filepath);
 
-// Profiles //
-void FixProfiles();
 } // namespace QtCommon::Content

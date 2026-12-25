@@ -193,6 +193,62 @@ TEST_CASE("Ampere geometry exit setup results must be dead before the body reads
     RequireRejected(code, reads, 0x90);
     code[9].words[2] = 0x00000009;
     RequireAccepted(code);
+    // MUFU.RCP R3, c[0x1f][0xac] (Super Mario Galaxy 2's geometry program): writes R3.
+    code = Program;
+    code[9] = Instruction{{0x00037b08, 0x07c02b00, 0x00001000, 0x000e6200}};
+    RequireAccepted(code);
+    // Under a guard R3 may survive it.
+    code[9].words[0] = 0x00031b08;
+    RequireRejected(code, unmodeled, 0xa0);
+    // MUFU.RCP R3, R7; with R3 as its source it reads R3.
+    code[9] = Instruction{{0x00037308, 0x00000007, 0x00001000, 0x000fe200}};
+    RequireAccepted(code);
+    code[9].words[1] = 0x00000003;
+    RequireRejected(code, reads, 0x90);
+    // SHF.R.U32.HI R4, RZ, 0x10, R69 (Kirby Air Riders), here writing R3; its high word is a source.
+    code = Program;
+    code[9] = Instruction{{0xff037819, 0x00000010, 0x00011645, 0x001fc800}};
+    RequireAccepted(code);
+    code[9].words[2] = 0x00011603;
+    RequireRejected(code, reads, 0x90);
+    // IADD3 R36, R8, 0x120, RZ (The Adventures of Elliot), here writing R3.
+    code[9] = Instruction{{0x08037810, 0x00000120, 0x07ffe0ff, 0x040fe400}};
+    RequireAccepted(code);
+    code[9].words[0] = 0x03037810;
+    RequireRejected(code, reads, 0x90);
+    // IADD3 R5, P0, R7, 0x120, RZ writes P0; IADD3.X R5, R7, R8, RZ, P0, !PT reads it.
+    code = Program;
+    code[8] = Instruction{{0x07057810, 0x00000120, 0x07f1e0ff, 0x000fe200}};
+    RequireAccepted(code);
+    code[8] = Instruction{{0x07057210, 0x00000008, 0x007fe4ff, 0x000fe200}};
+    RequireRejected(code, reads, 0x80);
+    // TEX.SCR.LZ RZ, R33, R0, R1, 0x2, 0x8, 2D, 0x1 (Xenoblade Chronicles 3's geometry programs):
+    // here R0 and R1 are overwritten, and it writes R3 instead of R33.
+    constexpr Instruction tex{{0x00037b60, 0x30800801, 0x009e01ff, 0x00014200}};
+    code = Program;
+    code[7] = tex;
+    RequireRejected(code, reads, 0x70); // R1 is still live
+    code = Program;
+    code[9] = tex;
+    RequireAccepted(code);
+    code[9].words[0] = 0x00217b60; // R33 leaves R3 live
+    RequireRejected(code, unmodeled, 0xa0);
+    code[9] = tex;
+    code[9].words[1] = 0x30800803; // y in R3
+    RequireRejected(code, reads, 0x90);
+    code[9].words[1] = 0x30800802;
+    code[9].words[2] |= 0x00001000; // offsets: x and y in R0 and R1, the offsets in R2
+    RequireAccepted(code);
+    code[9].words[0] = 0x02037b60; // x and y in R2 and R3
+    RequireRejected(code, reads, 0x90);
+    code[9] = tex;
+    code[9].words[0] = 0x00057b60;
+    code[9].words[2] = 0x009e0f03; // four components in R5, R6, R3 and R4
+    RequireAccepted(code);
+    code[9].words[2] = 0x009e0303; // two components, both in R5 and R6
+    RequireRejected(code, unmodeled, 0xa0);
+    code[9].words[1] = 0x20800801; // without .SCR
+    RequireRejected(code, unmodeled, 0x90);
     // FSETP P0, PT, R7, R8, PT writes P0; with P0 as its combining predicate it reads it.
     code = Program;
     code[8] = Instruction{{0x0700720b, 0x00000008, 0x03f0e000, 0x000fe200}};
@@ -317,6 +373,22 @@ TEST_CASE("Ampere geometry exit lowering branches body exits to the handler",
     REQUIRE(std::count_if(code.begin(), code.end(), [](u64 word) {
                 return (word & 0xfff0000000000000ULL) == 0xe300000000000000ULL;
             }) == 1);
+}
+
+TEST_CASE("Ampere geometry exit programs take a reciprocal of a root table word",
+          "[video_core][ampere]") {
+    auto code = Program;
+    // MUFU.RCP R3, c[0x1f][0xac]: root table 7 is at byte 0x700 of bank 17.
+    code[9] = Instruction{{0x00037b08, 0x07c02b00, 0x00001000, 0x000e6200}};
+    const auto lowered = Shader::Ampere::LowerToMaxwell(code, true);
+    INFO(lowered.error << " at " << lowered.error_offset);
+    REQUIRE(static_cast<bool>(lowered));
+    const u32 first = lowered.source_instruction_offsets[9];
+    REQUIRE(lowered.source_instruction_offsets[10] == first + 2);
+    CHECK(lowered.instructions[first] ==
+          (0x4c98078000070000ULL | 251 | (u64{0x7ac / 4} << 20) | (u64{17} << 34)));
+    CHECK(lowered.instructions[first + 1] ==
+          (0x5080000000070003ULL | (u64{251} << 8) | (u64{4} << 20)));
 }
 
 TEST_CASE("Kirby geometry calls return before the exit handler", "[video_core][ampere][kirby]") {

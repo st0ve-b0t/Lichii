@@ -31,6 +31,7 @@ void VoiceContext::Initialize(std::span<VoiceInfo*> sorted_voice_infos_,
                               const u32 voice_count_) {
     sorted_voice_info = sorted_voice_infos_;
     voices = voice_infos_;
+    biquad_fades.assign(voice_count_, {});
     channel_resources = voice_channel_resources_;
     cpu_states = cpu_states_;
     dsp_states = dsp_states_;
@@ -50,6 +51,13 @@ VoiceInfo& VoiceContext::GetInfo(const u32 index) {
         LOG_ERROR(Service_Audio, "Invalid voice info index {:04X}", index);
     }
     return voices[index];
+}
+
+VoiceBiquadFade& VoiceContext::GetBiquadFade(const u32 index) {
+    if (index >= biquad_fades.size()) {
+        LOG_ERROR(Service_Audio, "Invalid voice biquad fade index {:04X}", index);
+    }
+    return biquad_fades[index];
 }
 
 VoiceState& VoiceContext::GetState(const u32 index) {

@@ -17,7 +17,7 @@ This handbook covers setup, configuration, storage, multiplayer and troubleshoot
 - **[NVIDIA DLSS Presets and Quality](./DLSS.md)**
 - **[Installing Mods](./Mods.md)**
 - **[Data, Savefiles, Cheats and Storage](./Storage.md)**
-- **[Orphaned Profiles](./Orphaned.md)**
+- **[Saves that aren't linked to a user](./Orphaned.md)**
 - **[Troubleshooting](./Troubleshoot.md)**
 - **[Using Amiibo](./UsingAmiibo.md)**
 - **[Installing Updates & DLCs](./InstallingUpdatesDLC.md)**

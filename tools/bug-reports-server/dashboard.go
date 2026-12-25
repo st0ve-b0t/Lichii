@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata"
+	"unicode/utf8"
 )
 
 const (
@@ -956,7 +957,7 @@ func (s *server) listProblems(w http.ResponseWriter, r *http.Request) error {
 		if !has("program_id", func(f fact) string { return f.program }) || !has("gpu_vendor", func(f fact) string { return f.vendor }) {
 			continue
 		}
-		if term != "" && !strings.Contains(strings.ToLower(p.title+" "+p.reason+" "+p.note+" "+p.issue), term) &&
+		if term != "" && !strings.Contains(strings.ToLower(p.title+" "+p.reason+" "+p.note+" "+p.players.Answer+" "+p.issue), term) &&
 			!slices.ContainsFunc(p.facts, func(f fact) bool {
 				return strings.Contains(strings.ToLower(f.id+" "+f.title+" "+f.program+" "+f.description), term)
 			}) {
@@ -1017,6 +1018,7 @@ func (s *server) editProblem(w http.ResponseWriter, r *http.Request) error {
 		labels
 		Title   *string `json:"title"`
 		Note    *string `json:"note"`
+		Answer  *string `json:"answer"`
 		FixedIn *string `json:"fixed_in"`
 	}
 	if err := readEdit(r, &edit); err != nil {
@@ -1034,12 +1036,18 @@ func (s *server) editProblem(w http.ResponseWriter, r *http.Request) error {
 	if edit.Note != nil {
 		*edit.Note = clean(*edit.Note, maxProblemNote)
 	}
+	if edit.Answer != nil {
+		if *edit.Answer = clean(strings.TrimSpace(*edit.Answer), maxAnswer+1); utf8.RuneCountInString(*edit.Answer) > maxAnswer {
+			return invalid("answer must have at most 280 characters")
+		}
+	}
 	if edit.FixedIn != nil && (edit.Status == nil || *edit.Status != "fixed" || !buildTagPattern.MatchString(*edit.FixedIn)) {
 		return invalid("fixed_in must be a build tag and needs status fixed")
 	}
 	if err := s.change(r, func(ctx context.Context, tx *sql.Tx) error {
 		if err := expectOne(tx.ExecContext(ctx, `UPDATE problems SET title=coalesce(?,title), note=coalesce(?,note),
-		    issue=coalesce(?,issue) WHERE id=?`, edit.Title, edit.Note, edit.Issue, id)); err != nil || edit.Status == nil {
+		    issue=coalesce(?,issue), answer_at=iif(answer=coalesce(?,answer),answer_at,?), answer=coalesce(?,answer) WHERE id=?`,
+			edit.Title, edit.Note, edit.Issue, edit.Answer, s.now().Unix(), edit.Answer, id)); err != nil || edit.Status == nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, "UPDATE problems SET status=?, status_at=?, fixed_in=?, reopened_in='' WHERE id=?",

@@ -314,7 +314,8 @@ json Report(const SessionFacts& facts) {
 std::string Code(std::string_view text) {
     constexpr auto names = std::to_array<std::string_view>({"SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE",
                                                             "SIGTRAP", "SIGABRT", "abort()",
-                                                            "CRT invalid-parameter failure"});
+                                                            "CRT invalid-parameter failure",
+                                                            "queries_missing"});
     const bool exception = text.size() == 10 && text.starts_with("0x") && IsHex(text.substr(2));
     return exception || Holds(names, text) ? std::string{text} : std::string{};
 }

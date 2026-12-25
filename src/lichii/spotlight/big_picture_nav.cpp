@@ -517,6 +517,10 @@ void BigPictureNav::RestoreFocus() {
 
 void BigPictureNav::FocusInitial() {
     if (QWidget* root = ActiveRoot(); root != nullptr && root != main_window) {
+        // A window that opened meanwhile can have chosen its own first control.
+        if (root->isAncestorOf(QApplication::focusWidget())) {
+            return;
+        }
         if (QWidget* target = FindBestFocusableInside(root)) {
             FocusWidget(target);
             return;

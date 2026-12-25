@@ -307,6 +307,13 @@ private:
 
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();
 
+    /// CurrentGraphicsPipeline by the key alone.
+    [[nodiscard]] GraphicsPipeline* LookupGraphicsPipeline(bool key_unchanged);
+
+    /// The translation of a SamplesRectTextures pipeline for the textures bound now, made when
+    /// there is none. Null when its build is pending and the draw is skipped.
+    [[nodiscard]] GraphicsPipeline* PipelineForRectTextures(GraphicsPipeline* pipeline);
+
     [[nodiscard]] bool SkipPendingMeshDraw() const;
 
     /// Evaluates whether the current draw waits, timed-waits, or skips when its pipeline is

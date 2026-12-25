@@ -160,6 +160,11 @@ public:
     /// Adds a hand-built widget, such as a list or a card grid, to the section that lists `key`.
     bool AddAdvancedWidget(int category, const QString& key, QWidget* widget,
                            const QString& search_text);
+    /// Adds a widget with its own surfaces at the end of a tab. The search finds it by its
+    /// "searchText" property.
+    void AddToTab(int category, const QString& tab, QWidget* widget);
+    /// Shows how much is new on the category and, once that is built, on its tab.
+    void SetBadge(int category, const QString& tab, int count);
     void AddAdvancedNote(int category, const QString& key, const QString& text,
                          const QAbstractButton* toggle = nullptr);
     QSize minimumSizeHint() const override;
@@ -229,6 +234,8 @@ public:
 
 signals:
     void BackRequested();
+    /// Before the search looks at the rows. Empty when it ends.
+    void Searched(const QString& text);
 
 protected:
     void showEvent(QShowEvent* event) override;

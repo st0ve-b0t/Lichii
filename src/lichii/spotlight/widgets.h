@@ -89,6 +89,8 @@ public:
     }
     void SetTrailingGlyph(std::optional<ControllerGlyph> glyph);
     void SetForegroundColor(const QColor& color);
+    /// A dot in the corner, for something new behind the button.
+    void SetDot(bool on);
     QSize sizeHint() const override;
 
 protected:
@@ -102,6 +104,7 @@ private:
     QColor foreground;
     std::optional<ControllerGlyph> trailing_glyph;
     bool external_focus_ring = false;
+    bool dot = false;
     int height;
     HoverFade hover{this};
 };

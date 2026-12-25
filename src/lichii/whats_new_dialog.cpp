@@ -108,7 +108,8 @@ QWidget* Divider() {
     auto* const line = new QWidget;
     line->setFixedHeight(1);
     line->setAttribute(Qt::WA_StyledBackground);
-    line->setStyleSheet(QStringLiteral("background-color: rgba(255, 255, 255, 18);"));
+    line->setStyleSheet(QStringLiteral("background-color: %1;")
+                            .arg(Spotlight::CssColor(Spotlight::Color::Divider())));
     layout->addWidget(line);
     return holder;
 }
@@ -123,16 +124,17 @@ QToolButton* NavigationButton(const QString& name, const QString& icon, bool fil
     button->setIconSize(QSize(15, 15));
     button->setFixedHeight(34);
     button->setFont(Spotlight::Font(12, 600));
+    using namespace Spotlight::Color;
+    const QColor clear = Qt::transparent;
     button->setStyleSheet(
         QStringLiteral("QToolButton { background-color: %1; border: 1px solid transparent; "
-                       "border-radius: 17px; padding: 0 13px; color: #ffffff; }"
-                       "QToolButton:hover { background-color: rgba(255, 255, 255, 31); }"
-                       "QToolButton:disabled { background-color: %2; "
-                       "color: rgba(255, 255, 255, 89); }"
-                       "QToolButton[keyboardFocus=\"true\"] { border-color: #ffffff; }")
-            .arg(filled ? QStringLiteral("rgba(255, 255, 255, 20)") : QStringLiteral("transparent"),
-                 filled ? QStringLiteral("rgba(255, 255, 255, 15)")
-                        : QStringLiteral("transparent")));
+                       "border-radius: 17px; padding: 0 13px; color: %3; }"
+                       "QToolButton:hover { background-color: %4; }"
+                       "QToolButton:disabled { background-color: %2; color: %5; }"
+                       "QToolButton[keyboardFocus=\"true\"] { border-color: %3; }")
+            .arg(Spotlight::CssColor(filled ? Fill() : clear),
+                 Spotlight::CssColor(filled ? Field() : clear), Spotlight::CssColor(Text()),
+                 Spotlight::CssColor(Ink(0x1f, 0x25)), Spotlight::CssColor(Ink(0x59, 0x70))));
     return button;
 }
 
@@ -268,8 +270,10 @@ WhatsNewDialog::WhatsNewDialog(quint32 build, QDate build_date, bool include_pen
         highlights->setSpacing(look.Px(7, 5, 5));
     } else {
         highlight_card->setStyleSheet(
-            QStringLiteral("#highlightCard { background-color: rgba(255, 255, 255, 13); "
-                           "border: 1px solid rgba(255, 255, 255, 20); border-radius: 18px; }"));
+            QStringLiteral("#highlightCard { background-color: %1; border: 1px solid %2; "
+                           "border-radius: 18px; }")
+                .arg(Spotlight::CssColor(Spotlight::Color::FillFaint()),
+                     Spotlight::CssColor(Spotlight::Color::StrokeSubtle())));
         highlights->setSpacing(0);
     }
     content_layout->addWidget(highlight_card);

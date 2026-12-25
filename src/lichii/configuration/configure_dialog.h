@@ -72,6 +72,8 @@ namespace Ui {
 class ConfigureDialog;
 }
 
+class ReportNews;
+
 class ConfigureDialog : public QDialog {
     Q_OBJECT
 
@@ -80,11 +82,13 @@ public:
                              InputCommon::InputSubsystem* input_subsystem_,
                              std::vector<VkDeviceInfo::Record>& vk_device_records,
                              Core::System& system_, QtConfig& config_,
-                             bool enable_web_config = true);
+                             bool enable_web_config = true, ReportNews* news = nullptr);
     ~ConfigureDialog() override;
 
     void ApplyConfiguration();
     void ShowProfiles();
+    /// Opens Diagnostics on the sent bug reports.
+    void ShowBugReports();
     /// Runs the Get Started wizard; returns true if the user asked to map Player 1's buttons.
     bool RunGetStarted(QWidget* wizard_parent = nullptr);
     void SetGameScope(const QString& title, std::function<void()> open);
@@ -92,7 +96,13 @@ public:
     /// Drop the controller edits that were not applied; the Controls tab changes them live.
     void RestoreInputConfiguration();
 
-    enum class FollowUp { Close, Reopen, ReviewRecommendedSettings };
+    enum class FollowUp {
+        Close,
+        Reopen,
+        ReviewRecommendedSettings,
+        CheckForUpdates,
+        ReportBug,
+    };
     FollowUp NextAction() const {
         return follow_up;
     }
@@ -165,6 +175,10 @@ private:
     int system_category = -1;
     int controls_category = -1;
     int general_category = -1;
+    int diagnostics_category = -1;
+    ReportNews* const news;
+    /// Keeps the dot on Diagnostics right until its list is built.
+    QMetaObject::Connection news_dot;
     QList<Spotlight::PresetCard*> get_started_presets;
     QVBoxLayout* profile_rows = nullptr;
     QAbstractButton* add_profile = nullptr;

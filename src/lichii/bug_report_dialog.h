@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <QImage>
 #include <QPointer>
 #include <QString>
@@ -20,6 +22,12 @@ namespace Spotlight {
 class CircleButton;
 class PillButton;
 } // namespace Spotlight
+
+class ReportNews;
+
+namespace BugReports {
+struct SentReport;
+}
 
 /// The Report a Bug panel in the corner of the game (Paper: 08 · Lichii · Ctrl+F12): the
 /// screenshot, one optional line of text and Send, or Save in a build without a report server. The
@@ -98,6 +106,10 @@ public:
     /// Takes the place of ShowStuck if the player hasn't closed it.
     void ShowMovesAgain(const QString& heading, const QString& body);
     void HideStuck();
+    /// The fixes that came with an update (Paper: 18). Stays until the player closes it.
+    void ShowFixed(ReportNews& news, const std::vector<BugReports::SentReport>& reports);
+    void ShowThanks(const QString& body);
+    bool IsAboutFixes() const;
 
 signals:
     void CancelRequested();
@@ -105,6 +117,9 @@ signals:
     void OpenFolderRequested();
     void ViewRequested();
     void ReportRequested();
+    void FixedClosed();
+    void StillHappensRequested();
+    void SeeReportsRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -124,7 +139,9 @@ private:
         Reporting,
         Reported,
         Stuck,
-        MovesAgain
+        MovesAgain,
+        Fixed,
+        Thanks,
     };
 
     void Present(Kind kind, const QString& title, const QString& text, const QString& id);
@@ -150,4 +167,8 @@ private:
     Spotlight::PillButton* view{};
     Spotlight::PillButton* report{};
     Spotlight::PillButton* cancel{};
+    /// For several fixes
+    QWidget* fixes{};
+    Spotlight::PillButton* still_happens{};
+    Spotlight::PillButton* see_reports{};
 };

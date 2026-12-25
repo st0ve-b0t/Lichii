@@ -30,6 +30,7 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/gpu.h"
+#include "video_core/nx2.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 #include "video_core/texture_cache/descriptor_table.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -105,6 +106,13 @@ struct TestRuntime {
         staging.assign(download_staging_offset + size, download_staging_fill);
         return {staging, download_staging_offset};
     }
+    std::optional<TestAsyncBuffer> TryDownloadStagingBuffer(size_t size) {
+        if (no_download_memory || downloads >= max_downloads) {
+            ++refused_downloads;
+            return std::nullopt;
+        }
+        return DownloadStagingBuffer(size, true);
+    }
     void FreeDeferredStagingBuffer(TestAsyncBuffer&) {
         if (separate_downloads) {
             REQUIRE(reserved_downloads > 0);
@@ -150,6 +158,9 @@ struct TestRuntime {
     bool immediate_staging{};
     bool immediate_downloads{};
     bool staging_throws{};
+    bool no_download_memory{};
+    u32 max_downloads{std::numeric_limits<u32>::max()};
+    u32 refused_downloads{};
     u32 transitions{};
     u32 defined_calls{};
     bool defined_may_allocate{};
@@ -227,6 +238,9 @@ struct TestRuntime {
 
 // Makes TestImage::UploadMemory throw bad_alloc (the upload's out-of-memory catches).
 bool g_upload_throws = false;
+
+// Lets TestImage::ScaleUp and ScaleDown change the image's scale.
+bool g_images_scale = false;
 
 struct TestImage : VideoCommon::ImageBase {
     TestImage(TestRuntime& runtime_, const VideoCommon::ImageInfo& image_info, GPUVAddr gpu_address,
@@ -319,10 +333,18 @@ struct TestImage : VideoCommon::ImageBase {
         return info.resources.levels;
     }
     bool ScaleUp(bool = false) {
-        return false;
+        if (!g_images_scale || True(flags & VideoCommon::ImageFlagBits::Rescaled)) {
+            return false;
+        }
+        flags |= VideoCommon::ImageFlagBits::Rescaled;
+        return true;
     }
     bool ScaleDown(bool = false) {
-        return false;
+        if (!g_images_scale || False(flags & VideoCommon::ImageFlagBits::Rescaled)) {
+            return false;
+        }
+        flags &= ~VideoCommon::ImageFlagBits::Rescaled;
+        return true;
     }
     bool CanPackDepthStencil() const noexcept {
         if (!can_pack_depth_stencil || info.num_samples > 1) {
@@ -503,6 +525,19 @@ struct TextureCacheTestAccess {
         return cache.JoinImages(info, gpu_addr, cpu_addr);
     }
     template <class C>
+    static void Arm(C& cache, DAddr page) {
+        cache.read_trapped_ranges.Arm(page, 0x1000);
+    }
+    /// Whether the next GPU write to this page would make the core trap reads of it again.
+    template <class C>
+    static bool WouldArm(C& cache, DAddr page) {
+        const bool arms = cache.read_trapped_ranges.Arm(page, 0x1000);
+        if (arms) {
+            cache.read_trapped_ranges.Subtract(page, 0x1000);
+        }
+        return arms;
+    }
+    template <class C>
     static void WriteGpu(C& cache, ImageId id, std::vector<u8> bytes) {
         auto& image = cache.slot_images[id];
         image.gpu_bytes = std::move(bytes);
@@ -524,6 +559,17 @@ struct TextureCacheTestAccess {
     static void CollectOutOfMemory(C& cache) {
         cache.frame_tick += 1000;
         cache.RunGarbageCollector(true, false);
+    }
+    /// The write-back of `overlap` that making `made` over it starts.
+    template <class C>
+    static void WriteBackOverlap(C& cache, ImageId made, ImageId overlap) {
+        cache.join_bad_overlap_ids.assign(1, overlap);
+        cache.WriteBackBadOverlaps(made);
+        cache.join_bad_overlap_ids.clear();
+    }
+    template <class C>
+    static size_t WaitingWritebacks(const C& cache) {
+        return cache.async_overlap_downloads.size();
     }
     template <class C>
     static void PollWritebacks(C& cache) {
@@ -646,6 +692,10 @@ struct TextureCacheTestAccess {
         cache.render_targets.depth_buffer_id = depth;
         cache.maxwell3d->dirty.flags[Dirty::RenderTargets] = false;
         cache.UpdateRenderTargets(true, 1);
+    }
+    template <class C>
+    static void SetRescaling(C& cache, bool rescaling) {
+        cache.is_rescaling = rescaling;
     }
     template <class C>
     static void QueueDownload(C& cache, ImageId id) {
@@ -1274,6 +1324,73 @@ TEST_CASE("A plain texture array uploads only the layers that are dirty",
     CHECK(uploads_by_layer(image));
 }
 
+TEST_CASE("A CPU read lands every small GPU-written image on its page",
+          "[video_core][texture_cache][read_trap_page]") {
+    Fixture f;
+    f.runtime.immediate_downloads = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.allow_finish = true;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {4, 4, 1};
+    constexpr DAddr base = 0x10000;
+    constexpr u32 second_offset = 0x400;
+    const auto first = Access::Insert(cache, info, 0x100000, base);
+    const auto second = Access::Insert(cache, info, 0x100000 + second_offset, base + second_offset);
+    const auto write = [&](VideoCommon::ImageId id, u8 value) {
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, value));
+    };
+    // The core drops the trap of the whole page before it asks, so nothing asks again for the
+    // rest of the page.
+    const auto trapped_read = [&](DAddr addr) {
+        const auto area = cache.GetFlushArea(addr, sizeof(u32));
+        if (area && !area->preemtive) {
+            cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+        }
+    };
+    write(first, 0x11);
+    write(second, 0x22);
+    trapped_read(base);
+    CHECK(f.bytes[0] == 0x11);
+    CHECK(f.bytes[second_offset] == 0x22);
+
+    write(first, 0x33);
+    write(second, 0x44);
+    trapped_read(base);
+    CHECK(f.bytes[0] == 0x33);
+    CHECK(f.bytes[second_offset] == 0x44);
+}
+
+TEST_CASE("A read of an image already copied back lets the next GPU write trap its page",
+          "[video_core][texture_cache][read_trap_landed]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {4, 4, 1};
+    constexpr DAddr base = 0x10000;
+    const auto id = Access::Insert(cache, info, 0x100000, base);
+    const auto bytes = [&](u8 value) {
+        return std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, value);
+    };
+    Access::WriteGpu(cache, id, bytes(0x11));
+    // What a GPU write to a tracked image does.
+    Access::Arm(cache, base);
+    REQUIRE_FALSE(Access::WouldArm(cache, base));
+    Access::QueueDownload(cache, id);
+    cache.CommitAsyncFlushes();
+    f.runtime.completed_tick = 1;
+    cache.PopAsyncFlushes();
+    CHECK(f.bytes[0] == 0x11);
+    CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                             VideoCommon::ImageFlagBits::GpuModified));
+
+    // The core drops its trap, then asks.
+    const auto area = cache.GetFlushArea(base, sizeof(u32));
+    CHECK_FALSE(area.has_value());
+    CHECK(Access::WouldArm(cache, base));
+}
+
 TEST_CASE("Async image downloads and the delete tick both hold the image alive",
           "[video_core][texture_cache][image_lifetime]") {
     Fixture f;
@@ -1867,6 +1984,23 @@ TEST_CASE("A clear refreshes a target bound at a slot it does not name and a 3D 
     CHECK(clear(volume_bound, 0) == std::vector<GPUVAddr>{volume_addr});
 }
 
+TEST_CASE("Xenoblade Chronicles 2 reads copies of the colour targets a draw samples and writes",
+          "[video_core][texture_cache]") {
+    using VideoCommon::CopiesColorFeedback;
+    using VideoCore::Surface::PixelFormat;
+    constexpr u64 xenoblade2 = 0x0400E95004038001ULL;
+    constexpr u64 other = 0x0400F2C0115B6001ULL;
+    for (const auto format : {PixelFormat::A8B8G8R8_UNORM, PixelFormat::R16G16B16A16_FLOAT,
+                              PixelFormat::R16_FLOAT}) {
+        CHECK(CopiesColorFeedback(format, xenoblade2));
+        CHECK_FALSE(CopiesColorFeedback(format, other));
+    }
+    CHECK(CopiesColorFeedback(PixelFormat::A2B10G10R10_UNORM, xenoblade2));
+    CHECK(CopiesColorFeedback(PixelFormat::A2B10G10R10_UNORM, other));
+    // Depth targets have a path of their own.
+    CHECK_FALSE(CopiesColorFeedback(PixelFormat::D32_FLOAT, xenoblade2));
+}
+
 TEST_CASE("The Xenoblade GOB selector covers XC2, DE, X and XC3",
           "[video_core][texture_cache][gob_layout]") {
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400E95004038001ULL));
@@ -1968,6 +2102,119 @@ TEST_CASE("The collector writes its victims back after one GPU wait",
         for (size_t i = 0; i < ids.size(); ++i) {
             CHECK(Access::ImagesIn(cache, 0x10000 + i * GuestSize, GuestSize) == 1);
         }
+    }
+}
+
+TEST_CASE("Without memory for staging, the collector keeps what it can't write back",
+          "[video_core][texture_cache][collector_writeback]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_finish = true;
+    f.runtime.separate_downloads = true;
+    const auto info = MakeInfo();
+    constexpr size_t GuestSize = 0x4000;
+    std::array<VideoCommon::ImageId, 3> ids{};
+    for (size_t i = 0; i < ids.size(); ++i) {
+        ids[i] = Access::Insert(cache, info, 0x100000 + i * GuestSize, 0x10000 + i * GuestSize);
+        const auto size = Access::Image(cache, ids[i]).unswizzled_size_bytes;
+        Access::WriteGpu(cache, ids[i], std::vector<u8>(size, 0xA1));
+    }
+    const auto guest_filled = [&](u8 value) {
+        return std::all_of(f.bytes, f.bytes + ids.size() * GuestSize,
+                           [value](u8 byte) { return byte == value; });
+    };
+
+    f.runtime.no_download_memory = true;
+    REQUIRE_NOTHROW(Access::CollectOutOfMemory(cache));
+    // Each failed request waits for the GPU, so the others aren't tried.
+    CHECK(f.runtime.refused_downloads == 1);
+    CHECK(f.runtime.reserved_downloads == 0);
+    CHECK(Access::ImagesIn(cache, 0x10000, ids.size() * GuestSize) == ids.size());
+    CHECK(guest_filled(0));
+
+    f.runtime.no_download_memory = false;
+    Access::CollectOutOfMemory(cache);
+    CHECK(Access::ImagesIn(cache, 0x10000, ids.size() * GuestSize) == 0);
+    CHECK(guest_filled(0xA1));
+}
+
+TEST_CASE("Without memory for staging, an overlapped image goes without its write-back",
+          "[video_core][texture_cache][collector_writeback]") {
+    const u64 program_id = Settings::GetCurrentProgramID();
+    const bool ampere = Tegra::g_nx2_ampere.load();
+    SCOPE_EXIT {
+        Settings::SetCurrentProgramID(program_id);
+        Tegra::g_nx2_ampere = ampere;
+    };
+    Settings::SetCurrentProgramID(
+        VideoCommon::WritebackSwitches::KirbyForgottenLandNs2eProgramId);
+    Tegra::g_nx2_ampere = true;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_finish = true;
+    f.runtime.separate_downloads = true;
+    constexpr size_t GuestSize = 0x4000;
+    const auto id = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+    Access::WriteGpu(cache, id,
+                     std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0xA1));
+    Access::Image(cache, id).flags |= VideoCommon::ImageFlagBits::BadOverlap;
+    const auto guest_filled = [&](u8 value) {
+        return std::all_of(f.bytes, f.bytes + GuestSize,
+                           [value](u8 byte) { return byte == value; });
+    };
+
+    SECTION("The collector drops it") {
+        f.runtime.no_download_memory = true;
+        REQUIRE_NOTHROW(Access::CollectOutOfMemory(cache));
+        CHECK(f.runtime.refused_downloads == 1);
+        CHECK(Access::WaitingWritebacks(cache) == 0);
+        CHECK(Access::ImagesIn(cache, 0x10000, GuestSize) == 0);
+        CHECK(Access::IsStale(cache, 0x10000, GuestSize));
+        CHECK(guest_filled(0));
+    }
+    SECTION("The collector writes it back with memory") {
+        Access::CollectOutOfMemory(cache);
+        CHECK(Access::WaitingWritebacks(cache) == 1);
+        CHECK(Access::ImagesIn(cache, 0x10000, GuestSize) == 0);
+        f.runtime.completed_tick = f.runtime.current_tick;
+        Access::PollWritebacks(cache);
+        CHECK(guest_filled(0xA1));
+        CHECK(f.runtime.reserved_downloads == 0);
+    }
+    SECTION("An older write-back leaves the bytes of one that was dropped") {
+        const bool same_pass = GENERATE(false, true);
+        CAPTURE(same_pass);
+        if (!same_pass) {
+            Access::CollectOutOfMemory(cache);
+            REQUIRE(Access::WaitingWritebacks(cache) == 1);
+        }
+        // Newer, over the second half.
+        const auto newer = Access::Insert(cache, MakeInfo(), 0x102000, 0x12000);
+        Access::WriteGpu(cache, newer,
+                         std::vector<u8>(Access::Image(cache, newer).unswizzled_size_bytes, 0xB2));
+        Access::Image(cache, newer).flags |= VideoCommon::ImageFlagBits::BadOverlap;
+        f.runtime.max_downloads = 1;
+        Access::CollectOutOfMemory(cache);
+        CHECK(f.runtime.refused_downloads == 1);
+        REQUIRE(Access::WaitingWritebacks(cache) == 1);
+        CHECK(Access::ImagesIn(cache, 0x10000, 0x6000) == 0);
+        f.runtime.completed_tick = f.runtime.current_tick;
+        Access::PollWritebacks(cache);
+        const auto filled = [&](size_t begin, size_t end, u8 value) {
+            return std::all_of(f.bytes + begin, f.bytes + end,
+                               [value](u8 byte) { return byte == value; });
+        };
+        CHECK(filled(0, 0x2000, 0xA1));
+        CHECK(filled(0x2000, 0x6000, 0));
+    }
+    SECTION("An image made over it is made without it") {
+        const auto made = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+        f.runtime.no_download_memory = true;
+        REQUIRE_NOTHROW(Access::WriteBackOverlap(cache, made, id));
+        REQUIRE_NOTHROW(Access::WriteBackOverlap(cache, made, id));
+        CHECK(f.runtime.refused_downloads == 1);
+        CHECK(Access::WaitingWritebacks(cache) == 0);
+        CHECK(Access::ImagesIn(cache, 0x10000, GuestSize) == 2);
     }
 }
 
@@ -2300,6 +2547,161 @@ TEST_CASE("Xenoblade hints the rest of its colour formats in the Maxwell GOB ord
     CHECK(CoversGuestRange(0x1000, 0x2000, 0x1800, 0x800));
     CHECK_FALSE(CoversGuestRange(0x1000, 0x2000, 0x1800, 0x900));
     CHECK_FALSE(CoversGuestRange(0x1100, 0x2000, 0x1000, 0x100));
+}
+
+TEST_CASE("Skyrim's textures are read in the order its headers ask for",
+          "[video_core][texture_cache][gob_layout]") {
+    using namespace Tegra::Texture;
+    const u64 saved_program_id = Settings::GetCurrentProgramID();
+    const bool saved_ampere = Tegra::g_nx2_ampere;
+    SCOPE_EXIT {
+        Settings::SetCurrentProgramID(saved_program_id);
+        Tegra::g_nx2_ampere = saved_ampere;
+    };
+    Tegra::g_nx2_ampere = true;
+    constexpr u64 program_id = 0x04008C6024BB4000ULL;
+    Settings::SetCurrentProgramID(program_id);
+
+    Fixture f;
+    f.runtime.allow_cpu_uploads = true;
+    Tegra::Control::ChannelState channel{1};
+    channel.memory_manager = f.memory.get();
+    channel.Init(f.system, program_id);
+
+    // The 32x32x32 R8 texture Skyrim samples, as its log prints the header, at another address.
+    constexpr GPUVAddr gpu_addr = 0x200000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr u32 size = 32;
+    TICEntry tic{};
+    tic.raw = {0x34f1d0007012491dULL, 0x0007010001600081ULL, 0x801f001fe900001fULL,
+               0x0000000003000000ULL};
+    tic.address_low = static_cast<u32>(gpu_addr);
+    tic.address_high.Assign(0);
+    REQUIRE(tic.load_store_hint == 1);
+    REQUIRE(tic.block_depth == 4);
+
+    std::vector<u8> texels(size_t{size} * size * size);
+    for (size_t i = 0; i < texels.size(); ++i) {
+        texels[i] = static_cast<u8>(i * 7 + (i >> 8));
+    }
+    const size_t guest_size = CalculateGuestSizeInBytes(VideoCommon::ImageInfo{tic});
+    f.memory->Map(gpu_addr, cpu_addr, 0x20000, Tegra::PTEKind::PITCH, true);
+    SwizzleTexture(std::span<u8>{f.bytes, guest_size}, texels, 1, size, size, size, 0, 4, 1, false);
+
+    std::vector<u8> sampled(texels.size());
+    f.runtime.inspect_upload = [&](std::span<const u8> data, auto copies) {
+        for (const auto& copy : copies) {
+            for (u32 z = 0; z < copy.image_extent.depth; ++z) {
+                for (u32 y = 0; y < copy.image_extent.height; ++y) {
+                    const auto row = data.subspan(copy.buffer_offset +
+                                                      (size_t{z} * copy.buffer_image_height + y) *
+                                                          copy.buffer_row_length,
+                                                  copy.image_extent.width);
+                    const size_t texel =
+                        ((size_t{z} + copy.image_offset.z) * size + copy.image_offset.y + y) *
+                            size +
+                        copy.image_offset.x;
+                    std::ranges::copy(row, sampled.begin() + texel);
+                }
+            }
+        }
+    };
+    REQUIRE(Access::ImageForView(*f.cache, tic));
+    REQUIRE(f.runtime.uploaded.size() == 1);
+    CHECK(std::ranges::equal(sampled, texels));
+}
+
+TEST_CASE("A Xenoblade Switch 2 render target reads back in the order its saves are read in",
+          "[video_core][texture_cache][gob_layout]") {
+    using namespace Tegra::Texture;
+    const u64 saved_program_id = Settings::GetCurrentProgramID();
+    const bool saved_ampere = Tegra::g_nx2_ampere;
+    SCOPE_EXIT {
+        Settings::SetCurrentProgramID(saved_program_id);
+        Tegra::g_nx2_ampere = saved_ampere;
+    };
+    Tegra::g_nx2_ampere = true;
+    // Xenoblade Chronicles 3 and, with the console's own order, Mario Kart World.
+    const bool native = GENERATE(false, true);
+    CAPTURE(native);
+    const u64 program_id = native ? 0x0400C3F00006E000ULL : 0x040074F013262001ULL;
+    Settings::SetCurrentProgramID(program_id);
+
+    Fixture f;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.immediate_downloads = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.allow_finish = true;
+    Tegra::Control::ChannelState channel{1};
+    channel.memory_manager = f.memory.get();
+    channel.Init(f.system, program_id);
+    CHECK(f.memory->UsesNativeTiling());
+    CHECK(f.memory->UsesNativeGobOrder() == native);
+
+    // The save picture: 320x180 RGBA8, drawn by the GPU and read by the guest CPU.
+    constexpr GPUVAddr gpu_addr = 0x200000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr u32 width = 320;
+    constexpr u32 height = 180;
+    constexpr u32 block_height = 3;
+    f.memory->Map(gpu_addr, cpu_addr, 0x40000, Tegra::PTEKind::PITCH, true);
+    TICEntry tic{};
+    tic.address_low = static_cast<u32>(gpu_addr);
+    tic.format.Assign(TextureFormat::A8B8G8R8);
+    tic.r_type.Assign(ComponentType::UNORM);
+    tic.g_type.Assign(ComponentType::UNORM);
+    tic.b_type.Assign(ComponentType::UNORM);
+    tic.a_type.Assign(ComponentType::UNORM);
+    tic.texture_type.Assign(TextureType::Texture2D);
+    tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+    tic.block_height.Assign(block_height);
+    tic.load_store_hint.Assign(native ? 0 : 1);
+    tic.width_minus_one.Assign(width - 1);
+    tic.height_minus_1.Assign(height - 1);
+
+    auto target_info = VideoCommon::ImageInfo{tic};
+    target_info.maxwell_gob_layout = false;
+    bool retry = false;
+    const auto target = Access::FindOrInsert(*f.cache, target_info, gpu_addr, retry);
+    REQUIRE(target);
+    CHECK(Access::Info(*f.cache, target).native_tiling == native);
+    std::vector<u8> drawn(size_t{width} * height * 4);
+    for (size_t i = 0; i < drawn.size(); ++i) {
+        drawn[i] = static_cast<u8>(i * 7 + (i >> 8));
+    }
+    Access::WriteGpu(*f.cache, target, drawn);
+
+    // Sampling it before it is read back takes the same image.
+    CHECK(Access::ImageForView(*f.cache, tic) == target);
+
+    const size_t guest_size = Access::Image(*f.cache, target).guest_size_bytes;
+    REQUIRE(guest_size == 245760);
+    f.cache->DownloadMemory(cpu_addr, guest_size);
+    std::vector<u8> expected(guest_size);
+    SwizzleTexture(expected, drawn, 4, width, height, 1, block_height, 0, 1, native);
+    CHECK(std::ranges::equal(std::span<const u8>{f.bytes, guest_size}, expected));
+
+    // Loading the save: the guest writes the bytes back and samples them.
+    f.cache->WriteMemory(cpu_addr, guest_size);
+    const auto loaded = Access::ImageForView(*f.cache, tic);
+    REQUIRE(loaded);
+    CHECK(Access::Info(*f.cache, loaded).native_tiling == native);
+    CHECK_FALSE(Access::Info(*f.cache, loaded).maxwell_gob_layout);
+    std::vector<u8> sampled(drawn.size());
+    f.runtime.inspect_upload = [&](std::span<const u8> data, auto copies) {
+        for (const auto& copy : copies) {
+            for (u32 y = 0; y < copy.image_extent.height; ++y) {
+                const auto row = data.subspan(copy.buffer_offset + y * copy.buffer_row_length * 4,
+                                              copy.image_extent.width * 4);
+                const size_t texel = (copy.image_offset.y + y) * width + copy.image_offset.x;
+                std::ranges::copy(row, sampled.begin() + texel * 4);
+            }
+        }
+    };
+    const auto uploads = f.runtime.uploaded.size();
+    Access::PrepareRead(*f.cache, loaded);
+    CHECK(f.runtime.uploaded.size() == uploads + 1);
+    CHECK(std::ranges::equal(sampled, drawn));
 }
 
 TEST_CASE("Xenoblade Switch 2 preserves native-order provenance across DMA, blits, flushes, and CPU writes",
@@ -3969,4 +4371,116 @@ TEST_CASE("TextureCache DmaImageId rejects non-packable Vulkan depth-stencil dow
             CHECK(Access::CallDmaImageId(*f.cache, op, copy, buf, false) == id);
         }
     }
+}
+
+TEST_CASE("An image with a fragment shader's state for each pixel takes the render targets' scale",
+          "[video_core][texture_cache][rescaling]") {
+    using namespace Tegra::Texture;
+    using VideoCommon::ImageFlagBits;
+    using VideoCommon::ImageViewInOut;
+    using VideoCommon::NULL_IMAGE_VIEW_ID;
+    Fixture f;
+    f.runtime.allow_cpu_uploads = true;
+    SCOPE_EXIT { g_images_scale = false; };
+    g_images_scale = true;
+
+    TICEntry tic{};
+    tic.address_low = 0x108000;
+    tic.format.Assign(TextureFormat::R32);
+    tic.r_type.Assign(ComponentType::UINT);
+    tic.g_type.Assign(ComponentType::UINT);
+    tic.b_type.Assign(ComponentType::UINT);
+    tic.a_type.Assign(ComponentType::UINT);
+    tic.texture_type.Assign(TextureType::Texture2D);
+    tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+    tic.width_minus_one.Assign(63);
+    tic.height_minus_1.Assign(7);
+    std::memcpy(f.bytes + 0xC000, &tic, sizeof(tic));
+    Access::ImageTable(*f.cache).Refresh(0x10C000, 4);
+
+    const auto resolve = [&](auto... views) {
+        std::array list{views...};
+        f.cache->FillImageViews(list, false, true);
+        REQUIRE(list[0].id != NULL_IMAGE_VIEW_ID);
+        return f.cache->GetImageView(list[0].id).image_id;
+    };
+    const ImageViewInOut follows{.index = 0, .follow_targets = true, .id = NULL_IMAGE_VIEW_ID};
+    const ImageViewInOut written{.index = 0, .blacklist = true, .id = NULL_IMAGE_VIEW_ID};
+
+    const auto id = resolve(follows);
+    auto& image = Access::Image(*f.cache, id);
+    const auto scaled = [&] { return True(image.flags & ImageFlagBits::Rescaled); };
+    CHECK_FALSE(scaled());
+
+    // An image that can't be scaled keeps its size.
+    Access::SetRescaling(*f.cache, true);
+    CHECK(resolve(follows) == id);
+    CHECK_FALSE(scaled());
+
+    image.info.rescaleable = true;
+    CHECK(resolve(follows) == id);
+    CHECK(scaled());
+
+    // Another shader that writes it at the guest's positions, also in the same draw
+    CHECK(resolve(written) == id);
+    CHECK_FALSE(scaled());
+    CHECK(resolve(follows, written) == id);
+    CHECK_FALSE(scaled());
+
+    CHECK(resolve(follows) == id);
+    CHECK(scaled());
+    Access::SetRescaling(*f.cache, false);
+    CHECK(resolve(follows) == id);
+    CHECK_FALSE(scaled());
+}
+
+TEST_CASE("Every image with a fragment shader's state for each pixel follows the targets' scale",
+          "[video_core][texture_cache][rescaling]") {
+    using namespace Tegra::Texture;
+    using VideoCommon::ImageFlagBits;
+    using VideoCommon::ImageViewInOut;
+    using VideoCommon::NULL_IMAGE_VIEW_ID;
+    constexpr u32 NumImages = 6;
+    Fixture f;
+    f.runtime.allow_cpu_uploads = true;
+    SCOPE_EXIT { g_images_scale = false; };
+    g_images_scale = true;
+
+    std::array<ImageViewInOut, NumImages> views{};
+    for (u32 index = 0; index < NumImages; ++index) {
+        TICEntry tic{};
+        tic.address_low = 0x102000 + index * 0x1000;
+        tic.format.Assign(TextureFormat::R32);
+        tic.r_type.Assign(ComponentType::UINT);
+        tic.g_type.Assign(ComponentType::UINT);
+        tic.b_type.Assign(ComponentType::UINT);
+        tic.a_type.Assign(ComponentType::UINT);
+        tic.texture_type.Assign(TextureType::Texture2D);
+        tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+        tic.width_minus_one.Assign(63);
+        tic.height_minus_1.Assign(7);
+        std::memcpy(f.bytes + 0xC000 + index * sizeof(tic), &tic, sizeof(tic));
+        views[index] = {.index = index, .follow_targets = true, .id = NULL_IMAGE_VIEW_ID};
+    }
+    Access::ImageTable(*f.cache).Refresh(0x10C000, NumImages - 1);
+
+    const auto image_of = [&](const ImageViewInOut& view) -> auto& {
+        REQUIRE(view.id != NULL_IMAGE_VIEW_ID);
+        return Access::Image(*f.cache, f.cache->GetImageView(view.id).image_id);
+    };
+    const auto count_scaled = [&] {
+        return std::ranges::count_if(views, [&](const ImageViewInOut& view) {
+            return True(image_of(view).flags & ImageFlagBits::Rescaled);
+        });
+    };
+    f.cache->FillImageViews(views, false, true);
+    for (const ImageViewInOut& view : views) {
+        image_of(view).info.rescaleable = true;
+    }
+    Access::SetRescaling(*f.cache, true);
+    f.cache->FillImageViews(views, false, true);
+    CHECK(count_scaled() == NumImages);
+    Access::SetRescaling(*f.cache, false);
+    f.cache->FillImageViews(views, false, true);
+    CHECK(count_scaled() == 0);
 }

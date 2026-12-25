@@ -113,6 +113,9 @@ public:
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
+    /// A deferred one, or nothing when there is no memory for it.
+    std::optional<StagingBufferRef> TryDownloadStagingBuffer(size_t size);
+
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
     void TickFrame();
@@ -499,6 +502,7 @@ public:
     struct ColorFeedbackSnapshot {
         vk::Image image;
         vk::ImageView view;
+        VkFormat format;
         VideoCommon::Extent3D size;
         VkComponentMapping swizzle;
         u64 tick{};

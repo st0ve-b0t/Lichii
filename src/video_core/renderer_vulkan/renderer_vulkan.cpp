@@ -148,14 +148,22 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
 
 } // Anonymous namespace
 
-Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld, VkSurfaceKHR surface) {
+VkPhysicalDevice SelectPhysicalDevice(const vk::Instance& instance) {
     const std::vector<VkPhysicalDevice> devices = instance.EnumeratePhysicalDevices();
-    const u32 device_index = Settings::values.vulkan_device.GetValue();
-    if (device_index >= u32(devices.size())) {
-        LOG_ERROR(Render_Vulkan, "Invalid device index {}!", device_index);
+    if (devices.empty()) {
+        LOG_ERROR(Render_Vulkan, "No Vulkan devices were found");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
     }
-    const vk::PhysicalDevice physical_device(devices[device_index], dld);
+    const u32 device_index = Settings::values.vulkan_device.GetValue();
+    if (device_index >= devices.size()) {
+        LOG_WARNING(Render_Vulkan, "Device index {} is out of range, using device 0", device_index);
+        return devices.front();
+    }
+    return devices[device_index];
+}
+
+Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld, VkSurfaceKHR surface) {
+    const vk::PhysicalDevice physical_device(SelectPhysicalDevice(instance), dld);
     return Device(*instance, physical_device, surface, dld);
 }
 

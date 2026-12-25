@@ -269,6 +269,9 @@ struct ImageDescriptor {
     /// Format a typeless read declares, and its storage view takes, on hosts without formatless
     /// storage image reads (see TypelessReadFormat)
     std::optional<TexturePixelFormat> read_format{};
+    /// A fragment shader keeps state for each of its pixels in the image: it only accesses it with
+    /// atomics at the pixel's own position. The image needs the render targets' resolution scale.
+    bool is_pixel_state{};
 
     auto operator<=>(const ImageDescriptor&) const = default;
 };
@@ -428,6 +431,9 @@ struct Info {
     /// and storage buffer words (see EvaluateHandleProgram), evaluated for each draw.
     std::vector<std::vector<u32>> handle_programs;
     ImageDescriptors image_descriptors;
+    /// Textures sampled at pixel coordinates, as their headers were rectangles at translation. A
+    /// draw can bind a normalized one instead (see VideoCommon::RectTextureHeaders).
+    std::vector<TextureDescriptor> rect_textures;
 
     bool operator==(const Info&) const = default;
 };

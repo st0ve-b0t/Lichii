@@ -29,7 +29,24 @@ CREATE TABLE IF NOT EXISTS problems (
     status_at INTEGER NOT NULL,
     fixed_in TEXT NOT NULL DEFAULT '',
     reopened_in TEXT NOT NULL DEFAULT '',
-    issue TEXT NOT NULL DEFAULT ''
+    issue TEXT NOT NULL DEFAULT '',
+    answer TEXT NOT NULL DEFAULT '',
+    answer_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE IF NOT EXISTS releases (
+    tag TEXT PRIMARY KEY,
+    commit_sha TEXT NOT NULL,
+    name TEXT NOT NULL,
+    at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS fixes (
+    problem_id INTEGER PRIMARY KEY REFERENCES problems(id) ON DELETE CASCADE,
+    status_at INTEGER NOT NULL,
+    issue TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    commit_at INTEGER NOT NULL,
+    nightly TEXT NOT NULL,
+    stable TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS rules (
     fingerprint TEXT PRIMARY KEY,
@@ -191,9 +208,11 @@ func openServer(c config) (*server, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := addFailedBuild(db); err != nil {
-		db.Close()
-		return nil, err
+	for _, upgrade := range []func(*sql.DB) error{addFailedBuild, addAnswer} {
+		if err := upgrade(db); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if err := s.reconcile(context.Background()); err != nil {
 		db.Close()
@@ -206,8 +225,21 @@ func openServer(c config) (*server, error) {
 // log. It is null when the failure counts for the report's own build, and empty when that log doesn't name one. Stored
 // ZIPs are read again and fill it in. Without its ZIP, a report keeps an unknown build.
 func addFailedBuild(db *sql.DB) error {
+	return addColumn(db, "reports", "failed_build",
+		"ALTER TABLE reports ADD COLUMN failed_build TEXT",
+		"UPDATE reports SET failed_build='' WHERE matched_line<>'' AND json_extract(summary, '$.log.failure') IS NULL")
+}
+
+// addAnswer upgrades a database from before problems had an answer for players.
+func addAnswer(db *sql.DB) error {
+	return addColumn(db, "problems", "answer",
+		"ALTER TABLE problems ADD COLUMN answer TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE problems ADD COLUMN answer_at INTEGER NOT NULL DEFAULT 0")
+}
+
+func addColumn(db *sql.DB, table, column string, queries ...string) error {
 	var known bool
-	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM pragma_table_info('reports') WHERE name='failed_build')").Scan(&known); err != nil || known {
+	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name=?)", table, column).Scan(&known); err != nil || known {
 		return err
 	}
 	tx, err := db.Begin()
@@ -215,10 +247,7 @@ func addFailedBuild(db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, query := range []string{
-		"ALTER TABLE reports ADD COLUMN failed_build TEXT",
-		"UPDATE reports SET failed_build='' WHERE matched_line<>'' AND json_extract(summary, '$.log.failure') IS NULL",
-	} {
+	for _, query := range queries {
 		if _, err := tx.Exec(query); err != nil {
 			return err
 		}
@@ -514,7 +543,7 @@ func (s *server) sweep(ctx context.Context) error {
 		log.Printf("%s: expired", id)
 	}
 	_, err = s.db.ExecContext(ctx, `DELETE FROM builds WHERE NOT EXISTS (SELECT 1 FROM reports r WHERE builds.tag IN (r.build_tag, r.failed_build))
-	    AND NOT EXISTS (SELECT 1 FROM problems p WHERE p.fixed_in=builds.tag)`)
+	    AND NOT EXISTS (SELECT 1 FROM problems p WHERE builds.tag IN (p.fixed_in, p.reopened_in))`)
 	return err
 }
 

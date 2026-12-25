@@ -290,6 +290,23 @@ checked in Kakariko by restoring the original bytes at about 86 fps, which sped 
 The drifting dust fog (full-screen shader `3ddfb1d7a854c849`) needs no fix: its time, written at
 `0x478338`, already advances by wind speed / 120 times the frame step.
 
+## FPS Unlock menu visibility
+
+The item menu (`UI_ShortCutBG_00`) covers the stopped world with two copies of the scene. Its
+10-frame animation plays backwards when the menu closes: the blurred copy fades (frame / 8) and
+the sharp one under it is visible from frame 1 up and hidden below. The game's own step is a whole
+number, so it never shows a frame between 1 and 0. FPS Unlock's does: the sharp copy was gone while
+the blurred one was nearly faded out, and the scene behind the menu went black until the world's
+first frame, which is a slow one. Measured in the Great Deku Tree on an L4 at 1440p with the speed
+limit off (the menu alone runs at up to 170 fps, a step of about 0.4): black in at least 18 of 40
+closings before, 0 of 120 with the fix. None were black at 60 fps or with both FPS built-ins off.
+
+`Menu visibility (FPS Unlock)` branches at `0x154FF48`, in the evaluator of the menus' layout
+animation curves (`0x154FEC0`, called only from the layout code at `0x14E5EA0..0x14E72EC`), to 16
+bytes in the zero-filled alignment slot at `0x177F1E4`. On/off curves (type 0) read the frame
+rounded up to a whole one; fades, positions and texture indices keep the exact frame. It is applied
+only with FPS Unlock, and a mod that uses the site or the slot leaves out just this fix.
+
 ## Tests
 
 The `[patch_manager]` tests call production `PatchManager::PatchNSO` with

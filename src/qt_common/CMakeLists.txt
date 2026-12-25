@@ -68,6 +68,8 @@ if (LICHII_TESTS)
     add_executable(game_list_worker_tests
         ../../tools/integration/game_list_worker_test.cpp)
     target_include_directories(game_list_worker_tests PRIVATE ..)
+    target_compile_definitions(game_list_worker_tests PRIVATE
+        LICHII_NX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tests/core/nx_fixtures")
     target_link_libraries(game_list_worker_tests PRIVATE qt_common core frontend_common
         video_core Qt6::Widgets zstd::zstd ${PLATFORM_LIBRARIES})
     if (NOT MSVC)

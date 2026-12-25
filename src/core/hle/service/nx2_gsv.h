@@ -78,6 +78,7 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/textures/texture.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -2129,6 +2130,12 @@ inline std::optional<Nx2DecoderImageLayout> Nx2CheckedDecoderPool(const u32* pre
     return layout;
 }
 
+// The GOB order the GPU reads the application's block-linear surfaces in.
+inline bool Nx2NativeGobOrder(Core::System& system) {
+    const auto* const process = system.ApplicationProcess();
+    return process == nullptr || !Tegra::Texture::UsesMaxwellGobOrder(process->GetProgramId());
+}
+
 // Rewrites a decoder image holding a pitch-linear frame in the layout GPU reads use (RGBA,
 // native block-linear, 16-GOB blocks). For frames decoded before the client's first 428/426.
 inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
@@ -2147,7 +2154,7 @@ inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
     }
     std::vector<u8> tiled(layout.size);
     Tegra::Texture::SwizzleTexture(tiled, linear, 4, static_cast<u32>(layout.pitch / 4),
-                                   layout.height, 1, 4, 0, 1, true);
+                                   layout.height, 1, 4, 0, 1, Nx2NativeGobOrder(system));
     memory.WriteBlock(address, tiled.data(), tiled.size());
     if (const auto device = Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
         system.GPU().InvalidateRegion(*device, tiled.size());
@@ -3188,7 +3195,7 @@ private:
                                                          : android::BufferTransformFlags::Unset,
             .crop_rect = {0, 0, static_cast<int>(crop_width), static_cast<int>(crop_height)},
             .blending = Tegra::BlendMode::Opaque,
-            .native_tiling = true,
+            .native_tiling = Nx2NativeGobOrder(system),
             .color_space = Nx2NativeImageColorSpace(image_format, m_hdr_notifications.ToldHdr()),
             .linear_unit_luminance = image_format == Nx2NativeImageFormat::Rgba16Float
                                          ? static_cast<u16>((image_word7 >> 8) & 0xFFFF)
@@ -4659,7 +4666,7 @@ private:
             DumpFrame(image_id, bytes, layout, width, height);
             m_tiled.resize(layout.size);
             Tegra::Texture::SwizzleTexture(m_tiled, bytes, 4, static_cast<u32>(layout.pitch / 4),
-                                           layout.height, 1, 4, 0, 1, true);
+                                           layout.height, 1, 4, 0, 1, Nx2NativeGobOrder(system));
             memory.WriteBlock(address, m_tiled.data(), m_tiled.size());
             if (const auto device =
                     Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {

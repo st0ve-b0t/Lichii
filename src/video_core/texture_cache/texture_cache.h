@@ -77,9 +77,7 @@ inline constexpr u64 SuperMarioOdysseyNs2ProgramId = 0x0400000000010000ULL;
 }
 
 [[nodiscard]] inline bool UsesXenobladeLutLayout(u64 program_id) {
-    return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL ||
-           program_id == 0x0400453019AA8001ULL || program_id == 0x0100453019AA8000ULL ||
-           program_id == 0x040074F013262001ULL;
+    return Tegra::Texture::UsesMaxwellGobOrder(program_id) || program_id == 0x0100453019AA8000ULL;
 }
 
 /// The Zelda Switch 2 Editions (TotK, BotW) copy their Switch 1 files' texels into texture storage
@@ -343,7 +341,6 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     // was made again, the outfit, blade or enemy drew zeros (black) or, before the image
     // loaded stale pages, leftover host memory (rainbow noise). Download them, all with one
     // wait, oldest modification first so the newest data wins where they overlap.
-    using DownloadMap = decltype(runtime.DownloadStagingBuffer(size_t{}));
     struct OverlapDownload {
         u64 tick;
         GPUVAddr gpu_addr;
@@ -378,6 +375,9 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         }
         const bool must_download =
             IsDownloadable(image) && False(image.flags & ImageFlagBits::BadOverlap);
+        if (must_download && frame_tick < download_oom_retry_frame) {
+            return false;
+        }
         if (out_must_download != nullptr) {
             *out_must_download = must_download;
         }
@@ -544,21 +544,24 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         // Room first: once the buffer is reserved, nothing but the copy may throw before the
         // entry that gives it back is queued.
         pending_write_backs.reserve(pending_write_backs.size() + 1);
-        auto map = [&] {
-            try {
-                return runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
-            } catch (...) {
-                // No staging memory while the batch holds its own: write the batch back, which
-                // gives its buffers back, and try once more with this image alone.
-                if (pending_write_backs.empty()) {
-                    throw;
+        auto map = [&]() -> std::optional<DownloadMap> {
+            if (!pending_write_backs.empty()) {
+                try {
+                    return runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
+                } catch (...) {
+                    // No staging memory while the batch holds its own: write the batch back, which
+                    // gives its buffers back, and try once more with this image alone.
                 }
+                FlushWriteBacks();
             }
-            FlushWriteBacks();
-            return runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
+            return TryDownloadStagingBuffer(image.unswizzled_size_bytes);
         }();
+        if (!map) {
+            // The image stays for a later pass.
+            return;
+        }
         PendingWriteBack& queued = pending_write_backs.emplace_back(
-            PendingWriteBack{image_id, std::move(copies), std::move(map), DeleteReason()});
+            PendingWriteBack{image_id, std::move(copies), std::move(*map), DeleteReason()});
         // Queued first, so the guard above gives the buffer back if the copy throws.
         image.DownloadMemory(queued.map, queued.copies);
         pending_write_back_bytes += image.unswizzled_size_bytes;
@@ -601,14 +604,26 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                 IsDownloadable(image) && HasGuestRange(image);
             const bool covered =
                 overlap_writeback && OverlapHasNewerData(image_id, image, keep, &keep_ticks);
+            // Deferred also when waiting: a later image's synchronous download in this pass
+            // finishes the GPU work, after which the pool would hand this buffer out again.
+            std::optional<DownloadMap> map;
             if (overlap_writeback && !covered) {
+                map = TryDownloadStagingBuffer(image.unswizzled_size_bytes);
+                if (!map) {
+                    // Nothing lands over what older write-backs already queued put there.
+                    const DAddr end = image.cpu_addr + image.guest_size_bytes;
+                    for (auto& download : overlap_downloads) {
+                        WritebackRanges::KeepNewerBytes(download, image.cpu_addr, end,
+                                                        image.modification_tick);
+                    }
+                    KeepInWaitingWritebacks(image, image.modification_tick);
+                }
+            }
+            if (map) {
                 download_queued = true;
                 NoteOverlapWriteback(image);
-                // Deferred also when waiting: a later image's synchronous download in this pass
-                // finishes the GPU work, after which the pool would hand this buffer out again.
-                auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
                 auto copies = FullDownloadCopies(image.info);
-                image.DownloadMemory(map, copies);
+                image.DownloadMemory(*map, copies);
                 overlap_downloads.push_back(OverlapDownload{
                     .tick = image.modification_tick,
                     .gpu_addr = image.gpu_addr,
@@ -616,7 +631,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                     .size = image.guest_size_bytes,
                     .info = image.info,
                     .copies = std::move(copies),
-                    .map = std::move(map),
+                    .map = std::move(*map),
                     .keep = keep,
                     .keep_ticks = keep_ticks,
                     .address_space = image.address_space,
@@ -1263,7 +1278,6 @@ void TextureCache<P>::WriteBackBadOverlaps(ImageId new_image_id) {
             }
         }
     }
-    using DownloadMap = decltype(runtime.DownloadStagingBuffer(size_t{}));
     if constexpr (std::is_trivially_destructible_v<DownloadMap>) {
         std::vector<ImageId> ids;
         for (const ImageId overlap_id : join_bad_overlap_ids) {
@@ -1307,9 +1321,12 @@ void TextureCache<P>::WriteBackBadOverlaps(ImageId new_image_id) {
                     if (OverlapHasNewerData(id, overlap, keep, &keep_ticks)) {
                         continue;
                     }
-                    auto map = runtime.DownloadStagingBuffer(overlap.unswizzled_size_bytes, true);
+                    auto map = TryDownloadStagingBuffer(overlap.unswizzled_size_bytes);
+                    if (!map) {
+                        break;
+                    }
                     auto copies = FullDownloadCopies(overlap.info);
-                    overlap.DownloadMemory(map, copies);
+                    overlap.DownloadMemory(*map, copies);
                     device_memory.UpdatePagesCachedCount(overlap.cpu_addr,
                                                          overlap.guest_size_bytes, 1);
                     async_overlap_downloads.push_back(AsyncOverlapDownload{
@@ -1319,7 +1336,7 @@ void TextureCache<P>::WriteBackBadOverlaps(ImageId new_image_id) {
                         .size = overlap.guest_size_bytes,
                         .info = overlap.info,
                         .copies = std::move(copies),
-                        .map = map,
+                        .map = std::move(*map),
                         .cancelled = false,
                         .keep = keep,
                         .keep_ticks = keep_ticks,
@@ -1511,7 +1528,6 @@ template <class P>
 bool TextureCache<P>::OverlapWritebacksEnabled() {
     // As RunGarbageCollector and WriteBackBadOverlaps: staging maps that release themselves
     // (OpenGL) cannot wait, so neither writes back there.
-    using DownloadMap = decltype(std::declval<Runtime&>().DownloadStagingBuffer(size_t{}));
     if constexpr (std::is_trivially_destructible_v<DownloadMap>) {
         return WritebackSwitches::AnyWritebackOn();
     }
@@ -2529,6 +2545,8 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
         table = visit_table.get();
     }
     bool has_blacklisted = false;
+    // Images that another view of the draw keeps at the guest's resolution
+    boost::container::small_vector<ImageId, 4> guest_scale_images;
     do {
         has_deleted_images = false;
         if (blacklist) {
@@ -2581,8 +2599,21 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                         continue;
                     }
                     auto& image = slot_images[image_view.image_id];
-                    has_blacklisted |= ScaleDown(image);
+                    if (ScaleDown(image)) {
+                        has_blacklisted = true;
+                        guest_scale_images.push_back(image_view.image_id);
+                    }
                     image.scale_rating = 0;
+                } else if (view.follow_targets && view.id != NULL_IMAGE_VIEW_ID) {
+                    const ImageId image_id = slot_image_views[view.id].image_id;
+                    if (image_id == NULL_IMAGE_ID) {
+                        continue;
+                    }
+                    auto& image = slot_images[image_id];
+                    const bool scales =
+                        is_rescaling && ImageCanRescale(image) &&
+                        std::ranges::find(guest_scale_images, image_id) == guest_scale_images.end();
+                    has_blacklisted |= scales ? ScaleUp(image) : ScaleDown(image);
                 }
             }
         }
@@ -3114,15 +3145,15 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear, u32 clear_layers, u32 b
     }
 
     rt_active_mask = 0;
-    has_a2b10g10r10_color_rt = false;
+    has_copied_color_rt = false;
     rt_image_id = {};
     for (size_t i = 0; i < rt_image_id.size(); ++i) {
         if (ImageViewId const view = render_targets.color_buffer_ids[i]; view) {
             rt_active_mask |= 1u << i;
             const auto& view_obj = slot_image_views[view];
             rt_image_id[i] = view_obj.image_id;
-            has_a2b10g10r10_color_rt |=
-                view_obj.format == VideoCore::Surface::PixelFormat::A2B10G10R10_UNORM;
+            has_copied_color_rt |=
+                CopiesColorFeedback(view_obj.format, Settings::GetCurrentProgramID());
         }
     }
     if (depth_buffer_id) {
@@ -3780,18 +3811,34 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
                                                                                u64 size) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::GetFlushArea");
     std::optional<VideoCore::RasterizerDownloadArea> area{};
-    ForEachImageInRegion(cpu_addr, size, [&](ImageId, ImageBase& image) {
+    const DAddr page_begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+    const DAddr page_end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+    const DAddr read_end = cpu_addr + size;
+    const auto ensure_area = [&] {
+        if (!area) {
+            area.emplace();
+            area->start_address = page_begin;
+            area->end_address = page_end;
+        }
+        area->preemtive = false;
+    };
+    ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
         if (False(image.flags & ImageFlagBits::GpuModified)) {
             return;
         }
-        if (!area) {
-            area.emplace();
-            area->start_address = cpu_addr;
-            area->end_address = cpu_addr + size;
-            area->preemtive = true;
+        const bool is_sparse = True(image.flags & ImageFlagBits::Sparse);
+        const bool overlaps_read =
+            is_sparse || (image.cpu_addr < read_end && cpu_addr < image.cpu_addr_end);
+        // Sub-page sibling images on the same 4 KiB page lose their read trap when
+        // DisarmReadTraps clears the page, so prepare and flush them alongside the read target.
+        if (!overlaps_read && image.guest_size_bytes > Core::DEVICE_PAGESIZE) {
+            return;
         }
-        area->start_address = (std::min)(area->start_address, image.cpu_addr);
-        area->end_address = (std::max)(area->end_address, image.cpu_addr_end);
+        ensure_area();
+        if (!is_sparse) {
+            area->start_address = (std::min)(area->start_address, image.cpu_addr);
+            area->end_address = (std::max)(area->end_address, image.cpu_addr_end);
+        }
         for (auto image_view_id : image.image_view_ids) {
             auto& image_view = slot_image_views[image_view_id];
             image_view.flags |= ImageViewFlagBits::PreemtiveDownload;
@@ -3800,26 +3847,24 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
             auto& image_view = slot_image_views[image_view_id];
             image_view.flags |= ImageViewFlagBits::PreemtiveDownload;
         }
-        area->preemtive &= image.info.forced_flushed;
         image.info.forced_flushed = true;
     });
     // Write-backs still on the GPU: DownloadMemory lands them.
     for (const AsyncOverlapDownload& download : async_overlap_downloads) {
-        if (download.cancelled || download.cpu_addr + download.size <= cpu_addr ||
-            cpu_addr + size <= download.cpu_addr) {
+        if (download.cancelled || download.cpu_addr + download.size <= page_begin ||
+            page_end <= download.cpu_addr) {
             continue;
         }
-        if (!area) {
-            area.emplace();
-            area->start_address = cpu_addr;
-            area->end_address = cpu_addr + size;
-            area->preemtive = true;
-        }
+        ensure_area();
         area->start_address = (std::min)(area->start_address, download.cpu_addr);
         area->end_address = (std::max)(area->end_address, download.cpu_addr + download.size);
     }
     if (area) {
         ForgetReadTraps(area->start_address, area->end_address - area->start_address);
+    } else {
+        // The core already disarmed [page_begin, page_end) before calling GetFlushArea:
+        // forget it when every image on the page is clean so the next GPU write rearms it.
+        ForgetReadTraps(page_begin, page_end - page_begin);
     }
     return area;
 }
@@ -4510,7 +4555,7 @@ void TextureCache<P>::PopAsyncFlushes() {
             auto& download_info = download_ids[i - 1];
             auto& download_buffer = download_map[download_info.async_buffer_id];
             if (download_info.is_swizzle) {
-                const ImageBase& image = download_info.GetImage(slot_images);
+                ImageBase& image = download_info.GetImage(slot_images);
                 if constexpr (requires { runtime.IsFree(u64{}); }) {
                     if (download_info.retired_image &&
                         !runtime.IsFree(download_info.retired_tick)) {
@@ -4537,6 +4582,12 @@ void TextureCache<P>::PopAsyncFlushes() {
                 KeepNewerLanded(image, download_info.tick, keep);
                 if (WriteBackImage(image, copies, download_span, keep)) {
                     NoteFlushed(image, download_info.tick);
+                    if (!download_info.retired_image &&
+                        image.modification_tick == download_info.tick &&
+                        image.load_tick < download_info.tick &&
+                        False(image.flags & ImageFlagBits::CpuModified)) {
+                        image.flags &= ~ImageFlagBits::GpuModified;
+                    }
                 }
             } else {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
@@ -4595,10 +4646,14 @@ void TextureCache<P>::PopAsyncFlushes() {
             if (!download_info.is_swizzle) {
                 continue;
             }
-            const ImageBase& image = download_info.GetImage(slot_images);
+            ImageBase& image = download_info.GetImage(slot_images);
             const auto copies = FullDownloadCopies(image.info);
             if (WriteBackImage(image, copies, download_span)) {
                 NoteFlushed(image);
+                if (!download_info.retired_image &&
+                    False(image.flags & ImageFlagBits::CpuModified)) {
+                    image.flags &= ~ImageFlagBits::GpuModified;
+                }
             }
             download_map.offset += image.unswizzled_size_bytes;
             download_span = download_span.subspan(image.unswizzled_size_bytes);
@@ -4686,7 +4741,7 @@ template <class P>
 bool TextureCache<P>::UsesMaxwellGobLayoutAt(GPUVAddr gpu_addr, size_t size) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::UsesMaxwellGobLayoutAt");
     const u64 current_program_id = Settings::GetCurrentProgramID();
-    if (!gpu_memory->UsesNativeTiling() || !UsesHintedMaxwellGob(current_program_id)) {
+    if (!gpu_memory->UsesNativeGobOrder() || !UsesHintedMaxwellGob(current_program_id)) {
         return false;
     }
     const bool all_format_gob = UsesAllFormatHintedMaxwellGob(current_program_id);
@@ -4743,7 +4798,7 @@ template <class P>
 void TextureCache<P>::MarkNativeOrderAt(GPUVAddr gpu_addr, size_t size) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::MarkNativeOrderAt");
     const u64 current_program_id = Settings::GetCurrentProgramID();
-    if (!gpu_memory->UsesNativeTiling() || !UsesHintedMaxwellGob(current_program_id)) {
+    if (!gpu_memory->UsesNativeGobOrder() || !UsesHintedMaxwellGob(current_program_id)) {
         return;
     }
     const bool all_format_gob = UsesAllFormatHintedMaxwellGob(current_program_id);
@@ -4905,6 +4960,23 @@ void TextureCache<P>::DownloadImageIntoBuffer(typename TextureCache<P>::Image* i
         }
     } else {
         image->DownloadMemory(buffer, buffer_offset, copies);
+    }
+}
+
+template <class P>
+auto TextureCache<P>::TryDownloadStagingBuffer(size_t size) -> std::optional<DownloadMap> {
+    if (frame_tick < download_oom_retry_frame) {
+        return std::nullopt;
+    }
+    if constexpr (requires { runtime.TryDownloadStagingBuffer(size); }) {
+        auto map = runtime.TryDownloadStagingBuffer(size);
+        if (!map) {
+            // Each failed request waits for the GPU.
+            download_oom_retry_frame = frame_tick + 60;
+        }
+        return map;
+    } else {
+        return runtime.DownloadStagingBuffer(size, true);
     }
 }
 
@@ -5781,7 +5853,13 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& raw_config, bool& r
     ImageId image_id{};
     const u64 current_program_id = Settings::GetCurrentProgramID();
     const bool any_format = UsesAllFormatHintedMaxwellGob(current_program_id);
-    bool xenoblade_gob = native && UsesHintedMaxwellGob(current_program_id) &&
+    // With every surface in one GOB order there is no layout to pick per texture, nor any write to
+    // wait for in another order.
+    const bool native_gob = gpu_memory->UsesNativeGobOrder();
+    if (native && !native_gob) {
+        info.maxwell_gob_layout = false;
+    }
+    bool xenoblade_gob = native_gob && UsesHintedMaxwellGob(current_program_id) &&
                          IsMaxwellGobUpload(info, config, any_format);
     bool native_provenance_override = false;
     if (xenoblade_gob) {
@@ -5826,7 +5904,7 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& raw_config, bool& r
         info.maxwell_gob_layout = !image_id;
     }
     bool xenoblade_gob_copy = false;
-    if (native && !image_id && !xenoblade_gob && !native_provenance_override &&
+    if (native_gob && !image_id && !xenoblade_gob && !native_provenance_override &&
         info.type != ImageType::e3D && config.load_store_hint != 0 && config.IsBlockLinear() &&
         info.num_samples == 1 && IsXenobladeColourGobFormat(info.format) &&
         IsXenobladeSwitch2Title(current_program_id)) {
@@ -5914,7 +5992,7 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
     const bool broken_views =
         runtime.HasBrokenTextureViewFormats() || True(options & RelaxedOptions::ForceBrokenViews);
     const bool native_bgr = runtime.HasNativeBgr();
-    const bool native_tiling = gpu_memory->UsesNativeTiling() && !info.maxwell_gob_layout;
+    const bool native_tiling = gpu_memory->UsesNativeGobOrder() && !info.maxwell_gob_layout;
     const bool flexible_formats = True(options & RelaxedOptions::Format);
     ImageId image_id{};
     boost::container::small_vector<ImageId, 8> image_ids;
@@ -6363,7 +6441,7 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
     }
     ASSERT_MSG(cpu_addr, "Tried to insert an image to an invalid gpu_addr={:#x}", gpu_addr);
     ImageInfo storage_info = info;
-    storage_info.native_tiling = gpu_memory->UsesNativeTiling() && !info.maxwell_gob_layout;
+    storage_info.native_tiling = gpu_memory->UsesNativeGobOrder() && !info.maxwell_gob_layout;
     if (storage_info.native_tiling && info.type == ImageType::e3D) {
         // Switch 2 3D images (lighting/fog volumes) are rare: log each one's shape.
         LOG_DEBUG(HW_GPU, "3D image at {:#x}: {}x{}x{} levels {} format {} block {}x{}x{}",
@@ -7806,7 +7884,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     detach_views(image.alternate_image_view_ids);
     if (any_rt_dirty) {
         dirty[Dirty::RenderTargets] = true;
-        has_a2b10g10r10_color_rt = false;
+        has_copied_color_rt = false;
     }
 
     for (const AliasedImage& alias : image.aliased_images) {

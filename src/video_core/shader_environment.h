@@ -580,6 +580,28 @@ public:
     u32 bank;
 };
 
+/// What the headers bound now say about the textures that a pipeline's translation samples at
+/// pixel coordinates (Shader::Info::rect_textures), one bit each in the order of its stages.
+struct RectTextureHeaders {
+    u32 count{};
+    u32 rect{};  ///< The coordinates are pixels
+    u32 bound{}; ///< Not the null texture, whose coordinates don't matter
+
+    /// Whether a translation made with `translated_rect` as its rect bits fits these headers.
+    [[nodiscard]] bool Fit(u32 translated_rect) const noexcept {
+        return ((rect ^ translated_rect) & bound) == 0;
+    }
+    /// The rect bits of the translation that recorded the textures.
+    [[nodiscard]] u32 AllRect() const noexcept {
+        return static_cast<u32>((u64{1} << count) - 1);
+    }
+};
+
+/// Adds a stage's textures to the headers; those past 32 are left out.
+void ReadRectTextureHeaders(RectTextureHeaders& headers, const Shader::Info& info,
+                            const Tegra::Engines::Maxwell3D& maxwell3d,
+                            Tegra::MemoryManager& gpu_memory, size_t stage);
+
 /// Throws ComputeHandleBankError when a compute program's texture or image descriptor reads its
 /// handle from a constant buffer past the eight compute has (KeplerCompute::NumConstBuffers): the
 /// pipeline reads the handle from that bank of the launch's eight at dispatch time.

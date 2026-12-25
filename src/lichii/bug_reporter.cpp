@@ -21,6 +21,7 @@
 #include "lichii/automatic_reports_dialog.h"
 #include "lichii/bug_report_dialog.h"
 #include "lichii/bug_reporter.h"
+#include "lichii/sent_reports.h"
 #include "lichii/spotlight/big_picture.h"
 #include "video_core/renderer_base.h"
 
@@ -55,7 +56,8 @@ QString WhatHappened(const BugReports::AutomaticReport& report) {
 
 } // namespace
 
-BugReporter::BugReporter(Core::System& system_, QWidget* area_, QWidget* window_, bool automatic_)
+BugReporter::BugReporter(Core::System& system_, QWidget* area_, QWidget* window_, bool automatic_,
+                         bool nightly)
     : QObject(window_), system{system_}, area{area_}, window{window_},
       server{BugReports::BuiltInServer()}, card{new BugReportCard(area_, window_)} {
     connect(&writer, &QFutureWatcher<Written>::finished, this, &BugReporter::OnWritten);
@@ -104,6 +106,29 @@ BugReporter::BugReporter(Core::System& system_, QWidget* area_, QWidget* window_
             QMetaObject::invokeMethod(
                 this, [this, update] { OnUpdate(update); }, Qt::QueuedConnection);
         });
+    news = new ReportNews(server, BugReports::DefaultQueueDirectory(),
+                          {.nightly = nightly, .running = BugReports::RunningBuild()}, this);
+    connect(card, &BugReportCard::FixedClosed, news, &ReportNews::CloseFixed);
+    connect(card, &BugReportCard::StillHappensRequested, this, [this] {
+        news->StillHappens(fixed_report);
+        news->CloseFixed();
+    });
+    connect(card, &BugReportCard::SeeReportsRequested, this, [this] {
+        card->hide();
+        news->CloseFixed();
+        SeeReport(fixed_report);
+    });
+    connect(news, &ReportNews::Changed, this, [this] {
+        const auto* const fixed = news->Find(fixed_report);
+        if (!card->isVisible() || !card->IsAboutFixes() || !fixed || !fixed->still_happens) {
+            return;
+        }
+        card->ShowThanks((fixed->still_happens_told
+                              ? tr("We can see that it still happens in this version.")
+                          : news->State().offline ? tr("Lichii tells us when you’re back online.")
+                                                  : tr("Lichii is telling us now.")) +
+                         QLatin1Char(' ') + ReportText::HelpMore(*news));
+    });
     ticker.setInterval(1000);
     connect(&ticker, &QTimer::timeout, this, &BugReporter::Tick);
     connect(card, &BugReportCard::ViewRequested, this, &BugReporter::ViewAutomatic);
@@ -217,6 +242,8 @@ void BugReporter::Close() {
     captures.waitForFinished();
     ticker.stop();
     card->hide();
+    fixed_waits = false;
+    delete std::exchange(news, nullptr);
     queue.reset();
 }
 
@@ -333,6 +360,11 @@ void BugReporter::SetAutomatic(bool on) {
 void BugReporter::SetGame(u64 program_id, std::string title, std::string version,
                           std::string gpu) {
     facts.in_game = true;
+    if (news && card->IsAboutFixes()) {
+        // It is back when the game closes.
+        card->hide();
+        fixed_waits = true;
+    }
     facts.program_id = program_id;
     facts.game_title = std::move(title);
     facts.game_version = std::move(version);
@@ -353,6 +385,9 @@ void BugReporter::SetGame(u64 program_id, std::string title, std::string version
 void BugReporter::ClearGame() {
     SetGame(0, {}, {});
     facts.in_game = false;
+    if (fixed_waits) {
+        ticker.start();
+    }
     if (automatic) {
         Common::CrashRecord::SetContext(BugReports::SessionContext(facts));
     }
@@ -427,7 +462,9 @@ void BugReporter::Tick() {
         }
     }
     ShowNext();
-    if (pending.empty() && (!shown || shown->seconds == 0)) {
+    PresentFixed();
+    const bool fixed_soon = fixed_waits && !facts.in_game;
+    if (pending.empty() && !fixed_soon && (!shown || shown->seconds == 0)) {
         ticker.stop();
     }
 }
@@ -469,6 +506,7 @@ void BugReporter::ViewAutomatic() {
         new AutomaticReportView(shown->report.body, QString::fromStdString(shown->report.title),
                                 shown->id, window);
     connect(view, &AutomaticReportView::Deleted, this, [this, item = shown] {
+        news->Reload();
         if (shown == item) {
             card->hide();
             shown.reset();
@@ -494,6 +532,45 @@ void BugReporter::DeleteAutomaticReport(AutomaticReportView* view, const QString
             [view, watcher] { view->SetDeleted(watcher->result()); });
     watcher->setFuture(QtConcurrent::run(BugReports::DeleteSentReport, BugReports::BuiltInServer(),
                                          BugReports::DefaultQueueDirectory(), id.toStdString()));
+}
+
+void BugReporter::ShowFixed() {
+    if (news && !news->Fixed().empty()) {
+        fixed_waits = true;
+        ticker.start();
+    }
+}
+
+void BugReporter::PresentFixed() {
+    const bool free = !card->isVisible() && pending.empty() && (!shown || shown->seconds == 0);
+    const bool covered = Spotlight::IsBigPictureActive() && QApplication::activeModalWidget();
+    if (!fixed_waits || !free || covered || dialog || writing || !may_show_fixed()) {
+        return;
+    }
+    fixed_waits = false;
+    const auto reports = news->Fixed();
+    if (reports.empty()) {
+        return;
+    }
+    fixed_report = reports.size() == 1 ? QString::fromStdString(reports.front().id) : QString{};
+    if (!Spotlight::IsBigPictureActive()) {
+        shown.reset();
+        card->ShowFixed(*news, reports);
+        return;
+    }
+    auto* const message = new FixedReportsDialog(*news, reports, window);
+    connect(message, &FixedReportsDialog::SeeRequested, this, &BugReporter::SeeReport);
+    message->ShowWithControllerFocus();
+}
+
+void BugReporter::SeeReport(const QString& id) {
+    if (id.isEmpty()) {
+        emit SeeReportsRequested();
+        return;
+    }
+    auto* const view = new SentReportDialog(*news, id, window);
+    connect(view, &SentReportDialog::UpdateRequested, this, &BugReporter::UpdateRequested);
+    view->ShowWithControllerFocus();
 }
 
 void BugReporter::OnFreeze(const FreezeWatch::Notice& notice) {
@@ -565,6 +642,9 @@ void BugReporter::OnAutomaticUpdate(const Update& update) {
 }
 
 void BugReporter::OnUpdate(const Update& update) {
+    if (update.state == Update::State::Sent && news) {
+        news->Reload();
+    }
     // An automatic report has no ZIP, so its name has no extension.
     if (!update.zip.has_extension()) {
         OnAutomaticUpdate(update);
