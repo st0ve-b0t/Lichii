@@ -704,8 +704,9 @@ HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
                                  ? Stats::Exit::CacheInvalidation
                                  : Stats::Exit::Other;
     const auto& jit = g_jit_counters[m_core_index];
-    Stats::EndRun(thread, m_core_index, start, end, exit, m_svc, jit.block_lookups,
-                  jit.blocks_compiled, jit.cache_clears, jit.fastmem_faults, jit.fastmem_recompiles);
+    Stats::EndRun(thread, m_core_index, start, end, exit, m_svc, m_jit->GetFpcr(),
+                  jit.block_lookups, jit.blocks_compiled, jit.cache_clears, jit.fastmem_faults,
+                  jit.fastmem_recompiles);
     if (VideoCommon::StutterTrace::Enabled()) {
         TraceJit(m_core_index);
     }
