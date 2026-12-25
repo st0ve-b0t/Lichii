@@ -63,6 +63,14 @@ namespace Vulkan {
     return value;
 }
 
+/// EDEN_NX2_UNLENT_FEWER_FENCES=1: an unlent draw whose pipeline has no separate set does not count
+/// itself for one. The count is a locked add right after the draw's uniforms went to
+/// write-combined memory, so it waits until they left the CPU.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentFewerFencesSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_FEWER_FENCES"};
+    return value;
+}
+
 /// Whether the back may send a draw of this pipeline to GPURender unlent, as far as task and mesh
 /// programs go. `native`: the device runs them (and EDEN_NX2_RENDER_UNLEND_MESH is on).
 [[nodiscard]] constexpr bool UnlendsMeshPipeline(bool mesh, bool emulated, bool native,
@@ -141,6 +149,7 @@ struct UnlentDrawCosts {
     u64 mesh_emulations{}; ///< draws on the compute fallback (EDEN_NX2_UNLENT_MESH_EMULATION)
     u64 mesh_hoisted{};    ///< emulated mesh draws, lent or not, that left the pass open
     u64 mesh_in_place{};   ///< ...and those whose dispatches ran outside any pass, in their place
+    u64 set_counts_left_out{}; ///< EDEN_NX2_UNLENT_FEWER_FENCES
     u64 dynamic_unchanged{}; ///< nothing to record, left early with the switch on
     u64 window_start{};
 };

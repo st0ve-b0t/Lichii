@@ -97,6 +97,7 @@ bool TimerTick(const void* owner, std::chrono::nanoseconds interval,
     std::scoped_lock lock{state.mutex};
     Listener* const listener = state.Find(owner);
     const auto now = Clock::now();
+    bool instead_of_display = false;
     // Read under the lock StartFrame writes last_start under, after any start it made.
     if (listener != nullptr) {
         const bool locked = Settings::OnlineSpeedLocked();
@@ -106,11 +107,18 @@ bool TimerTick(const void* owner, std::chrono::nanoseconds interval,
             if (!was_locked && listener->last_signal && now - *listener->last_signal < interval) {
                 return false;
             }
+        } else if (listener->active && TimerStartSwitch().On()) {
+            // Off again, the timer goes on until the display's first start.
+            listener->last_start.reset();
+            instead_of_display = true;
         } else if (!Service::TimerVsyncSignals(listener->last_start, listener->rate, now, interval)) {
             return false;
         }
     }
     signal();
+    if (instead_of_display) {
+        g_timer_starts.fetch_add(1, std::memory_order_relaxed);
+    }
     if (listener != nullptr) {
         listener->last_signal = now;
     }
@@ -120,7 +128,7 @@ bool TimerTick(const void* owner, std::chrono::nanoseconds interval,
 std::optional<Clock::time_point> NextStart(Clock::time_point displayed) {
     State& state = GetState();
     std::scoped_lock lock{state.mutex};
-    if (Settings::OnlineSpeedLocked()) {
+    if (Settings::OnlineSpeedLocked() || TimerStartSwitch().On()) {
         return std::nullopt;
     }
     std::optional<Clock::time_point> next;

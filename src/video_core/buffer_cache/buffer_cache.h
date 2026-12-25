@@ -3600,6 +3600,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
             const u32 uniform_alignment = runtime.GetUniformBufferAlignment();
             const bool uniform_align_pow2 =
                 uniform_alignment <= 1 || (uniform_alignment & (uniform_alignment - 1)) == 0;
+            const bool stream_here = BackDrawCosts::BackStreamUniformsSwitch().On();
             u32 deferred_mask = 0;
             u32 shots = 0;
             while (mask != 0) {
@@ -3629,7 +3630,8 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                                 auto& costs = BackDrawCosts::g_counts;
                                 costs.uniforms_kept += unchanged ? 1 : 0;
                                 costs.uniform_bytes_kept += unchanged ? size : 0;
-                                const bool keeps = unchanged && BackDrawCosts::BackUniformKeep() &&
+                                const bool keeps = unchanged && !stream_here &&
+                                                   BackDrawCosts::BackUniformKeep() &&
                                                    VideoCommon::UniformStreamReuseEnabled();
                                 if (keeps && !ubo_keep_verify) {
                                     shader_read_pages.Mark(device_addr, size);
@@ -3650,21 +3652,36 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                                         });
                                     continue;
                                 }
-                                const auto [dst, ring_off] = runtime.AllocRenderInline(size);
-                                if (dst != nullptr) [[likely]] {
+                                const auto copy_to = [&](u8* dst) {
                                     const u32 page_off =
                                         static_cast<u32>(device_addr & Core::DEVICE_PAGEMASK);
-                                    if (page_off + size <= Core::DEVICE_PAGESIZE) [[likely]] {
-                                        if (const u8* const p =
-                                                device_memory.template GetPointer<u8>(device_addr))
-                                            [[likely]] {
-                                            std::memcpy(dst, p, size);
-                                        } else {
-                                            device_memory.ReadBlockUnsafe(device_addr, dst, size);
-                                        }
+                                    const u8* const p =
+                                        page_off + size <= Core::DEVICE_PAGESIZE
+                                            ? device_memory.template GetPointer<u8>(device_addr)
+                                            : nullptr;
+                                    if (p != nullptr) [[likely]] {
+                                        std::memcpy(dst, p, size);
                                     } else {
                                         device_memory.ReadBlockUnsafe(device_addr, dst, size);
                                     }
+                                };
+                                if (stream_here) {
+                                    // Adds the descriptor where the deferred bind would reserve it.
+                                    copy_to(runtime.BindMappedUniformBuffer(stage, 0, size).data());
+                                    shader_read_pages.Mark(device_addr, size);
+                                    ++shots;
+                                    TouchBufferOnce(stage_touches[index], binding.buffer_id);
+                                    deferred_mask |= 1u << index;
+                                    if constexpr (HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS) {
+                                        channel_state->uniform_buffer_binding_sizes[stage][0] =
+                                            size;
+                                    }
+                                    ++costs.uniforms_streamed;
+                                    continue;
+                                }
+                                const auto [dst, ring_off] = runtime.AllocRenderInline(size);
+                                if (dst != nullptr) [[likely]] {
+                                    copy_to(dst);
                                     shader_read_pages.Mark(device_addr, size);
                                     ++shots;
                                     TouchBufferOnce(stage_touches[index], binding.buffer_id);

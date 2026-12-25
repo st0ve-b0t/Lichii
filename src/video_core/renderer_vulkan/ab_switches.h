@@ -11,11 +11,13 @@
 #include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/buffer_cache/read_back_waits.h"
 #include "video_core/gpu_split.h"
+#include "video_core/host_vsync.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_front_macros.h"
+#include "video_core/query_cache/query_base.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/vertex_input_cache.h"
 
@@ -109,6 +111,29 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_MACRO_DIRECT", &VideoCommon::FrontMacros::DirectSwitch,
         [] { return VideoCommon::FrontMacros::g_direct_calls.load(std::memory_order_relaxed); }},
+    // The present thread and the guest's vsync timer, which go on while the switches flip: each
+    // start decides for itself. Only with FPS Unlock and VSync Fifo.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_TIMER_START", &VideoCore::HostVsync::TimerStartSwitch,
+        [] { return VideoCore::HostVsync::g_timer_starts.load(std::memory_order_relaxed); }},
+    // The back and GPURender, each time they could wake the front, which goes on while the switches
+    // flip: a wake-up left out is one after which the front would have slept again.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_FRONT_WAKE_DUE", &VideoCommon::FrontWakeDueSwitch,
+        [] { return VideoCommon::g_front_wakes_spared.load(std::memory_order_relaxed); }},
+    // Back. Where each bind's bytes go, which it tells GPURender per bind. What it kept for
+    // BACK_UNIFORM_KEEP goes stale meanwhile: SwitchKeeps::uniforms.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_BACK_STREAM_UNIFORMS", &VideoCommon::BackDrawCosts::BackStreamUniformsSwitch,
+        [] { return VideoCommon::BackDrawCosts::g_counts.uniforms_streamed; }},
+    // GPURender. A count nothing reads for those draws.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_FEWER_FENCES", &UnlentFewerFencesSwitch,
+                                 [] { return g_unlent_draw_costs.set_counts_left_out; }},
+    // GPURender. Each report decides where its operation finds what it needs, and the copies come
+    // out the same.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_LEAN_REPORTS", &VideoCommon::LeanReportsSwitch,
+        [] { return VideoCommon::g_lean_reports.load(std::memory_order_relaxed); }},
     // They only make it slower: for a plan that names them.
     delay_switch<VideoCommon::DelayProbe::Place::Back>,
     delay_switch<VideoCommon::DelayProbe::Place::Render>,
@@ -141,6 +166,14 @@ inline constexpr const char* default_ab_plan =
     "macros: MACRO_DIRECT, valve: ACQUIRE_VALVE_LONG, "
     "all: UNLENT_MESH_EMULATION + ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
     "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + MACRO_DIRECT";
+
+/// EDEN_NX2_AB_CYCLE=render: what takes work off GPURender (measured there, a ms added to it costs
+/// the frame about a ms).
+inline constexpr const char* render_ab_plan =
+    "wake: FRONT_WAKE_DUE, stream: BACK_STREAM_UNIFORMS, fences: UNLENT_FEWER_FENCES, "
+    "reports: LEAN_REPORTS, walks: UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
+    "all: FRONT_WAKE_DUE + BACK_STREAM_UNIFORMS + UNLENT_FEWER_FENCES + LEAN_REPORTS + "
+    "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

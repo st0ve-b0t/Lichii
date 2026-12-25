@@ -257,6 +257,7 @@ add_executable(tests
     video_core/split_fence_wait.cpp
     video_core/nx2_written_pages.cpp
     video_core/command_snapshot_suspensions.cpp
+    video_core/nx2_compute_writes.cpp
     video_core/nx2_list_reads.cpp
     video_core/nx2_list_slot_reads.cpp
     video_core/render_follower_sessions.cpp
@@ -339,6 +340,7 @@ add_executable(tests
     video_core/virtual_range_cache.cpp
     video_core/ocarina_upscale.cpp
     video_core/ocarina_camera.cpp
+    video_core/front_sleep.cpp
     video_core/fsr4_support.cpp
     common/bit_field.cpp
     common/bit_util.cpp

@@ -25,6 +25,7 @@
 #include "common/critical_path.h"
 #include "common/critical_path_position.h"
 #include "common/spin_recursive_mutex.h"
+#include "video_core/front_sleep.h"
 #include "video_core/live_switch.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_list_wait_trace.h"
@@ -183,6 +184,11 @@ struct AcquireStats {
     std::atomic<u64> stream_superseded{}; ///< Releases kept from landing over a newer one
     std::atomic<u64> stream_reductions{}; ///< Reductions that waited for a release to land
     std::atomic<u64> stream_short{};  ///< Not met by it: they wait for a later one, undrained
+    /// Without AcquiresByStream: what it would do with the equal and mask acquires that drain
+    /// because a release has yet to land
+    std::atomic<u64> preview_passes{};
+    std::atomic<u64> preview_short{};     ///< Their release has yet to be sent
+    std::atomic<u64> preview_undecided{}; ///< Drain as now
     std::atomic<u64> stream_checks{}; ///< Releases passed on whose word was read once they landed
     std::atomic<u64> stream_wrong{};  ///< ...and held less than the acquire passed on
     /// Channels that waited for the host GPU's copy of a command list, and how long
@@ -1480,6 +1486,7 @@ public:
     void NoteSync(u64 queued_release = 0) {
         last_sync_position = write_position;
         synced_writer_position = last_writer_position;
+        synced_placed_position = last_placed_position;
         if (list_trace) [[unlikely]] {
             synced_writer = last_writer;
         }
@@ -1769,9 +1776,12 @@ public:
     /// the writers a command list fetched now is ordered after. Returns whether any of it was
     /// still queued.
     bool WaitForSyncedWriters();
-    /// Whether WaitForSyncedWriters may need to synchronize with the back thread.
+    /// Whether WaitForSyncedWriters or WaitForSyncedListWrites may need to synchronize with the
+    /// back thread: writers sent anywhere or placed.
     [[nodiscard]] bool SyncedWritersPending() const noexcept {
-        return waits_e || consumed_cache < (std::min)(synced_writer_position, write_position);
+        return waits_e || consumed_cache < (std::min)((std::max)(synced_writer_position,
+                                                                 synced_placed_position),
+                                                      write_position);
     }
 
     /// The entry just sent (Writes::Noted) writes [address, address + size) of `memory`.
@@ -2005,10 +2015,13 @@ private:
     [[nodiscard]] bool ReachedOnEngine(u64 target, std::memory_order order) const;
     /// After the back published consumption or finished its idle hook.
     void NotifyFront() {
-        if (front_waiting.load(std::memory_order_seq_cst)) {
-            front_wake.fetch_add(1, std::memory_order_seq_cst);
-            front_wake.notify_one();
-        }
+        front_sleep.Notify([this](const FrontSleep::For& wait) {
+            // Without the lead this is what ends the wait (SleepForBack), and the lead only makes
+            // it true earlier: each position it is compared with only grows.
+            const u64 target = wait.target - std::min(wait.target, FrontSleep::Lead);
+            return Reached(target, wait.on_engine, std::memory_order_seq_cst) &&
+                   (!wait.idle || back_quiet.load(std::memory_order_seq_cst));
+        });
     }
 
     /// What the front's waits read. With EDEN_NX2_RENDER_PLAYED=1 that is "played": the back's
@@ -2086,6 +2099,8 @@ private:
     u64 last_writer_position{};
     u64 last_sync_position{};
     u64 synced_writer_position{};
+    u64 last_placed_position{};   ///< After the last NotePlacedWriter
+    u64 synced_placed_position{}; ///< ...before the last NoteSync
     u64 queued_sync_release{}; ///< NoteSync: the queued release that met the last acquire
     u64 last_entry_start{}; ///< Where the last entry sent starts
     static constexpr u8 KindFenced = 1;
@@ -2499,8 +2514,7 @@ private:
     alignas(128) std::atomic<bool> back_waiting{};
     std::atomic<u32> wake{};
     /// The front sleeps in Backoff (#161: instead of yielding).
-    alignas(128) std::atomic<bool> front_waiting{};
-    std::atomic<u32> front_wake{};
+    alignas(128) FrontSleep front_sleep;
     /// The back's position when it last ran out of work, stored before it waits: while
     /// it equals published_local, the back waits for the words the front holds (Commit). Port of
     /// the publish part of 62db242b34 (jpkto, PR #805).
