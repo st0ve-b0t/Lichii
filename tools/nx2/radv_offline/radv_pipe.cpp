@@ -84,6 +84,7 @@ struct Description {
     bool dynamic_vertex_input = true;
     std::vector<VkVertexInputAttributeDescription> attributes;
     bool robust_buffer_access = true;
+    bool dynamic_state3 = false;
 };
 
 VkShaderStageFlagBits ParseStage(const std::string& name) {
@@ -180,6 +181,9 @@ Description ReadDescription(const char* path) {
         } else if (word == "robust") {
             in >> word;
             desc.robust_buffer_access = word != "none";
+        } else if (word == "dynamic_state3") {
+            in >> word;
+            desc.dynamic_state3 = word != "0";
         } else {
             Fail("unknown description line: " + line);
         }
@@ -343,7 +347,8 @@ void PrintProfile(VkPhysicalDevice physical, const HasExtension& has_extension) 
         {"max_descriptor_set_storage_images", limits.maxDescriptorSetStorageImages},
         {"max_descriptor_set_input_attachements", limits.maxDescriptorSetInputAttachments},
         {"support_float64", features.features.shaderFloat64},
-        {"support_float16", v12.shaderFloat16},
+        // Device::Device turns guest fp16 off on every AMD driver.
+        {"support_float16", false},
         {"support_int64", features.features.shaderInt64},
         {"needs_demote_reorder", 0},
         {"support_snorm_render_buffer", 1},
@@ -687,7 +692,8 @@ int main(int argc, char** argv) {
             {}};
 
         // The dynamic states GraphicsPipeline::MakePipeline sets on a device with every extended
-        // dynamic state extension, which RADV has.
+        // dynamic state extension, which RADV has. The Extended Dynamic State setting defaults to
+        // EDS2, which leaves the third extension's out.
         std::vector<VkDynamicState> dynamic_states{
             VK_DYNAMIC_STATE_VIEWPORT,
             VK_DYNAMIC_STATE_SCISSOR,
@@ -720,7 +726,7 @@ int main(int argc, char** argv) {
         if (has_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) {
             dynamic_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
         }
-        if (has_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        if (desc.dynamic_state3 && has_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
             for (const VkDynamicState state :
                  {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
                   VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,

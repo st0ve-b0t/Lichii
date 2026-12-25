@@ -813,6 +813,8 @@ def describe(stages, args, spec):
         lines.append(f"depth {FORMATS.get(args.depth, args.depth)}")
     if args.robust == "none":
         lines.append("robust none")
+    if args.dynamic_state == "eds3":
+        lines.append("dynamic_state3 1")
     return "\n".join(lines) + "\n"
 
 
@@ -1108,6 +1110,8 @@ def build_parser():
                            help="lichii (default): ask for 32 where the shader uses subgroup operations")
             p.add_argument("--robust", choices=("lichii", "none"), default="lichii",
                            help="lichii (default): robustBufferAccess on, robustness2 access off")
+            p.add_argument("--dynamic-state", choices=("eds2", "eds3"), default="eds2",
+                           help="the Extended Dynamic State setting; eds2 is Lichii's default")
         p.add_argument("--timeout", type=int, default=300)
         p.add_argument("-o", "--output", required=True)
 

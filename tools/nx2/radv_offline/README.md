@@ -96,7 +96,7 @@ executable's statistics and internal representations. It reads a line-based desc
 | `binding <set> <binding> <VkDescriptorType> <count> <stage mask hex>` | a descriptor |
 | `push <stage mask hex> <size>` | the push constant range |
 | `color <VkFormat>`, `depth <VkFormat>` | attachments, one `color` line per location |
-| `samples`, `topology`, `patch`, `vertex_dynamic 0`, `attribute <loc> <binding> <VkFormat> <offset>`, `robust none` | the rest |
+| `samples`, `topology`, `patch`, `vertex_dynamic 0`, `attribute <loc> <binding> <VkFormat> <offset>`, `robust none`, `dynamic_state3 1` | the rest |
 
 ## Run
 
