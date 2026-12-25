@@ -294,6 +294,12 @@ public:
         return master_semaphore.CurrentTick();
     }
 
+    /// What Buffer::MarkUsage marks a range with now. The draws the back posts to GPURender each
+    /// have one of their own, while CurrentTick is where GPURender is.
+    [[nodiscard]] u64 UsageStamp() const noexcept {
+        return arena.Now();
+    }
+
     bool IsFree(u64 tick);
 
     /// Stamps a buffer write recorded now, for WaitForWrite.
