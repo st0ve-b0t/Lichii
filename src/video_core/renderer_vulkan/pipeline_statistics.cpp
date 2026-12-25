@@ -3,7 +3,12 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <cstdlib>
+#include <fstream>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include <fmt/ranges.h>
 
@@ -28,6 +33,88 @@ static u64 GetUint64(const VkPipelineExecutableStatisticKHR& statistic) {
     default:
         return 0;
     }
+}
+
+namespace {
+
+const std::string& ShaderStatsPath() {
+    static const std::string path = [] {
+        const char* const value = std::getenv("EDEN_NX2_SHADER_STATS");
+        return std::string{value ? value : ""};
+    }();
+    return path;
+}
+
+std::string StatisticText(const VkPipelineExecutableStatisticKHR& statistic) {
+    switch (statistic.format) {
+    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+        return statistic.value.b32 ? "1" : "0";
+    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+        return fmt::format("{}", statistic.value.i64);
+    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+        return fmt::format("{}", statistic.value.u64);
+    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+        return fmt::format("{}", statistic.value.f64);
+    default:
+        return "?";
+    }
+}
+
+/// The guest shaders of an executable: more than one when the driver merged stages.
+std::string StageHashes(VkShaderStageFlags stages, std::span<const u64> hashes) {
+    if (hashes.size() == 1) {
+        return fmt::format("{:016x}", hashes[0]);
+    }
+    // Index in the pipeline key. Task and mesh shaders get no hash here, only the pipeline's.
+    static constexpr std::array<std::pair<VkShaderStageFlagBits, size_t>, 5> SLOTS{{
+        {VK_SHADER_STAGE_VERTEX_BIT, 1},
+        {VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 2},
+        {VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, 3},
+        {VK_SHADER_STAGE_GEOMETRY_BIT, 4},
+        {VK_SHADER_STAGE_FRAGMENT_BIT, 5},
+    }};
+    std::string text;
+    for (const auto& [stage, slot] : SLOTS) {
+        if ((stages & stage) != 0 && slot < hashes.size() && hashes[slot] != 0) {
+            text += fmt::format("{}{:016x}", text.empty() ? "" : "+", hashes[slot]);
+        }
+    }
+    return text.empty() ? "-" : text;
+}
+
+} // namespace
+
+bool ShaderStatsEnabled() {
+    return !ShaderStatsPath().empty();
+}
+
+void WriteShaderStats(const Device& device, VkPipeline pipeline, u64 pipeline_hash,
+                      std::span<const u64> stage_hashes) {
+    if (!ShaderStatsEnabled() || !device.IsKhrPipelineExecutablePropertiesEnabled()) {
+        return;
+    }
+    std::string lines;
+    const auto properties{device.GetLogical().GetPipelineExecutablePropertiesKHR(pipeline)};
+    for (u32 index = 0; index < static_cast<u32>(properties.size()); ++index) {
+        const auto statistics{
+            device.GetLogical().GetPipelineExecutableStatisticsKHR(pipeline, index)};
+        if (statistics.empty()) {
+            continue;
+        }
+        const VkPipelineExecutablePropertiesKHR& executable{properties[index]};
+        lines += fmt::format("{}\t{:016x}\t{}\t{}\t{}",
+                             stage_hashes.size() == 1 ? "compute" : "graphics", pipeline_hash,
+                             StageHashes(executable.stages, stage_hashes), executable.name,
+                             executable.subgroupSize);
+        for (const auto& statistic : statistics) {
+            lines += fmt::format("\t{}={}", statistic.name, StatisticText(statistic));
+        }
+        lines += '\n';
+    }
+    static std::mutex file_mutex;
+    std::scoped_lock lock{file_mutex};
+    static std::ofstream file{ShaderStatsPath(), std::ios::trunc};
+    file << lines << std::flush;
 }
 
 PipelineStatistics::PipelineStatistics(const Device& device_) {}
