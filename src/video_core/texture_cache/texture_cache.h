@@ -5026,7 +5026,25 @@ void TextureCache<P>::LeaveWithoutContents(Image& image, bool recycled, Recycled
             return;
         }
     }
+    if constexpr (requires { image.IsInitialized(); }) {
+        image.no_contents = !image.IsInitialized();
+    }
     runtime.TransitionImageLayout(image);
+}
+
+template <class P>
+void TextureCache<P>::NoteSampledWithoutContents(const Image& image) {
+    const u64 count = ++sampled_without_contents;
+    if (count > 16 && !std::has_single_bit(count)) {
+        return;
+    }
+    LOG_WARNING(HW_GPU,
+                "Sampled an image that has no contents (its earlier image was dropped, or no "
+                "memory for its upload): gpu {:#x}, {}x{}x{}, {} layers, format {}, frame {}; {} "
+                "so far",
+                image.gpu_addr, image.info.size.width, image.info.size.height,
+                image.info.size.depth, image.info.resources.layers,
+                static_cast<u32>(image.info.format), frame_tick, count);
 }
 
 template <class P>
@@ -8372,6 +8390,13 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         if (!image.aliased_images.empty()) {
             SynchronizeAliases(image_id);
         }
+    }
+    if (image.no_contents) [[unlikely]] {
+        // Copies from other images (JoinImages, SynchronizeAliases) raise the tick.
+        if (!is_modification && image.modification_tick == 0) {
+            NoteSampledWithoutContents(image);
+        }
+        image.no_contents = false;
     }
     if (is_modification) {
         if constexpr (requires { &Image::BackTilesWhole; }) {

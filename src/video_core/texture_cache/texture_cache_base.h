@@ -1198,6 +1198,10 @@ private:
     /// A pooled image whose first use defines none of it is given zeros (see
     /// TextureCacheRuntime::DefineRecycledContents), otherwise only its layout.
     void LeaveWithoutContents(Image& image, bool recycled, RecycledCase what, bool may_allocate);
+    /// Logs the first images sampled without contents, then every power of two: a picture with
+    /// wrong colours for a while may come from one (auto exposure or temporal history).
+    void NoteSampledWithoutContents(const Image& image);
+    u64 sampled_without_contents{};
 
     /// The CPU address an image at gpu_addr is keyed by: its backing, or a fixed stand-in.
     [[nodiscard]] std::optional<DAddr> ImageCpuAddress(GPUVAddr gpu_addr, size_t size) const;
