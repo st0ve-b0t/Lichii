@@ -377,6 +377,15 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
           "EDEN_NX2_READBACK_SUBMIT", "EDEN_NX2_ACQUIRE_VALVE_LONG"}) {
         CHECK((all & Bit(name)) == 0);
     }
+    // What takes work off GPURender: "all" has every group before it.
+    const Plan render = Parse(Vulkan::render_ab_plan);
+    CHECK(render.notes.empty());
+    REQUIRE(render.configurations.size() == 7);
+    u32 groups = 0;
+    for (size_t index = 1; index + 1 < render.configurations.size(); ++index) {
+        groups |= render.configurations[index].on;
+    }
+    CHECK(render.configurations.back().on == groups);
     CHECK(Parse("pins-back: PIN_BACK_ONLY, readback: READBACK_EXACT + READBACK_SUBMIT")
               .configurations.size() == 3);
 }

@@ -2180,7 +2180,12 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
         const VideoCommon::SamplerId* samplers_it{samplers.data()};
         const VideoCommon::ImageViewInOut* views_it{views.data()};
         const DescriptorUpdateEntry* entries{half.entries.data()};
-        SeparateArrayRefs render_separate_refs{.arrays = {}, .draw = NextSeparateDraw()};
+        // Only separate sets and the arrays that go there read the count.
+        const bool counts_draw = separate_set_layout || std::ranges::any_of(stage_separates, std::identity{}) ||
+                                 !UnlentFewerFencesSwitch().On();
+        g_unlent_draw_costs.set_counts_left_out += counts_draw ? 0 : 1;
+        SeparateArrayRefs render_separate_refs{.arrays = {},
+                                               .draw = counts_draw ? NextSeparateDraw() : 0};
         boost::container::small_vector<DescriptorUpdateEntry, 32> captured_entries;
         std::array<std::pair<u16, u16>, NUM_STAGES> captured_ranges{};
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
