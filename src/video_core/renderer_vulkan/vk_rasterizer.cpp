@@ -2535,12 +2535,14 @@ void RasterizerVulkan::ReportBackDrawCosts() {
         LOG_INFO(Render_Vulkan,
                  "Back draw costs per second: {:.0f} draws, {:.0f} after a sync, {:.0f} Z-pass "
                  "reports {} | uniforms: {:.0f} copied ({:.1f} MiB), {:.0f} unchanged ({:.1f} MiB) "
-                 "{} | uploads: {:.0f}, {:.0f} with written pages after them ({:.0f} pages) {}",
+                 "{}, {:.0f} streamed by the back and {:.0f} of them bound again | uploads: {:.0f}, "
+                 "{:.0f} with written pages after them ({:.0f} pages) {}",
                  rate(counts.draws), rate(counts.synced_draws), rate(counts.zpass_reports),
                  Costs::ZpassKeeps() ? "not counted as one" : "counted as one",
                  rate(counts.uniforms_copied), rate(counts.uniform_bytes_copied) / 1048576.0,
                  rate(counts.uniforms_kept), rate(counts.uniform_bytes_kept) / 1048576.0,
-                 Costs::BackUniformKeep() ? "kept" : "copied again", rate(counts.uploads),
+                 Costs::BackUniformKeep() ? "kept" : "copied again", rate(counts.uniforms_streamed),
+                 rate(counts.uniforms_rebound), rate(counts.uploads),
                  rate(counts.upload_runs), rate(counts.upload_run_pages),
                  Costs::UploadRuns() ? "taken along" : "left");
         constexpr u64 share = VideoCommon::GpuSplit::LateReadShare;
