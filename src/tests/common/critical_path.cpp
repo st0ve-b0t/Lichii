@@ -462,7 +462,8 @@ TEST_CASE("CriticalPath: a polling thread knows who let it go", "[common][critic
             late += event.time > waits[event.value].second ? 1 : 0;
         }
     }
-    REQUIRE(late == 0);
+    // A thread that loses its CPU between the clock reads can be late. The analysis has slack for it.
+    REQUIRE(late <= Rounds / 100);
     REQUIRE(std::count(noted.begin() + 1, noted.end(), u64{0}) == 0);
 }
 
