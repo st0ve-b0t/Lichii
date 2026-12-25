@@ -340,8 +340,12 @@ public:
     [[nodiscard]] DeferredUniformKeep& DeferredKeep() noexcept {
         return deferred_keep;
     }
+    [[nodiscard]] static bool TracksDeferredKeep() noexcept {
+        return BackDrawCosts::BackUniformKeep() || BackDrawCosts::BackStreamUniformsSwitch().On() ||
+               Nx2Profile::Enabled();
+    }
     void SwitchesFlipped() noexcept {
-        track_deferred_keep = BackDrawCosts::BackUniformKeep() || Nx2Profile::Enabled();
+        track_deferred_keep = TracksDeferredKeep();
     }
     /// Whether TickFrame() must run parked on this frame (high memory, pending downloads/deaths).
     [[nodiscard]] bool NeedsFullFrameTick() const noexcept;
@@ -1667,7 +1671,17 @@ private:
     /// As uniform_keep, for the binds unlent draws leave to GPURender (EDEN_NX2_BACK_UNIFORM_KEEP).
     /// A rebind of a slot does not end it: Holds compares the range.
     DeferredUniformKeep deferred_keep;
-    bool track_deferred_keep = BackDrawCosts::BackUniformKeep() || Nx2Profile::Enabled();
+    bool track_deferred_keep = TracksDeferredKeep();
+    /// EDEN_NX2_BACK_STREAM_UNIFORMS: where the bytes deferred_keep holds are.
+    template <typename R>
+    struct StreamedUniforms {};
+    template <VideoCommon::StreamUniformReusable R>
+    struct StreamedUniforms<R> {
+        std::array<std::array<typename R::StreamUniformRef, DeferredUniformKeep::NumSlots>,
+                   NUM_STAGES>
+            refs{};
+    };
+    StreamedUniforms<Runtime> streamed_uniforms;
 
     struct EmptyUniformReuse {
         void Reset() noexcept {}
