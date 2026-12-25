@@ -533,6 +533,8 @@ void GpuSplit::Stop() {
     last_writer_position = 0;
     last_sync_position = 0;
     synced_writer_position = 0;
+    last_placed_position = 0;
+    synced_placed_position = 0;
     list_trace.reset();
     last_writer = {};
     synced_writer = {};
@@ -1464,6 +1466,7 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size, ListWriter why, u6
         NoteWriter();
         return;
     }
+    last_placed_position = write_position;
     // Coalesce repeated writes into the same page range within the same post-sync epoch
     // (e.g. multi-word compute inline uploads writing the same page dozens of times in a row).
     // Advancing back.position is sound only when back.position > last_sync_position (no NoteSync
