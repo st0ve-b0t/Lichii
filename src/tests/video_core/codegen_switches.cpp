@@ -221,8 +221,10 @@ TEST_CASE("Folded storage offsets address the same words and bytes", "[shader][c
     std::mt19937 random{0x5eed};
     for (u32 iteration = 0; iteration < 2000; ++iteration) {
         const bool wraps{iteration % 4 == 0};
-        const u32 pointer{wraps ? 0xffffff00U + (random() & 0xff) : static_cast<u32>(random())};
-        const u32 index{iteration % 3 == 0 ? static_cast<u32>(random()) : (random() & 0xfff)};
+        const u32 bits{static_cast<u32>(random())};
+        const u32 pointer{wraps ? 0xffffff00U + (bits & 0xffU) : bits};
+        const u32 offset_bits{static_cast<u32>(random())};
+        const u32 index{iteration % 3 == 0 ? offset_bits : (offset_bits & 0xfffU)};
         const Cbuf cbuf{{POINTER, pointer}, {POINTER + 4, 1}, {INDEX, index}};
         for (size_t access = 0; access < before.size(); ++access) {
             INFO("alignment " << alignment << " access " << access << " pointer " << pointer
