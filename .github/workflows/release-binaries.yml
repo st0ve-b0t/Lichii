@@ -79,7 +79,7 @@ env:
   # exact pin would fail the install once it moves. Empty: the build that trained
   # eglantine.profdata is not known, so it is printed and not compared (docs/CI.md).
   PGO_GCC_MAJOR: "14"
-  PGO_CLANG_BUILD: ""
+  PGO_CLANG_BUILD: "1:23.1.8~++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108"
 
 # A running build is never cancelled: it finishes and publishes. A push meanwhile queues one build;
 # a later push replaces it, so the newest commit builds as soon as the running one is done.
