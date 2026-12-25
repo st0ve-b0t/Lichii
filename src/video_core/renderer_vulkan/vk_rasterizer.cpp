@@ -1675,6 +1675,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
             output = &prepared;
         }
     }
+    const u64 configure_tick = scheduler.CurrentTick();
     if (path == DrawPath::Delta) {
         if (Profile::Scope scope{Profile::Zone::Configure};
             !pipeline->ConfigureDelta(is_indexed, output)) {
@@ -1704,6 +1705,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
             ++fast_draw_stats.binding_mismatches;
         }
     }
+    buffer_cache_runtime.Arena().MoveStamps(configure_tick);
     if (reuse_start != 0) {
         const u64 probe_start = VideoCommon::Nx2Profile::Now();
         reuse = NoteDrawReuse(*pipeline, is_indexed);
@@ -2533,12 +2535,14 @@ void RasterizerVulkan::ReportBackDrawCosts() {
         LOG_INFO(Render_Vulkan,
                  "Back draw costs per second: {:.0f} draws, {:.0f} after a sync, {:.0f} Z-pass "
                  "reports {} | uniforms: {:.0f} copied ({:.1f} MiB), {:.0f} unchanged ({:.1f} MiB) "
-                 "{} | uploads: {:.0f}, {:.0f} with written pages after them ({:.0f} pages) {}",
+                 "{}, {:.0f} streamed by the back and {:.0f} of them bound again | uploads: {:.0f}, "
+                 "{:.0f} with written pages after them ({:.0f} pages) {}",
                  rate(counts.draws), rate(counts.synced_draws), rate(counts.zpass_reports),
                  Costs::ZpassKeeps() ? "not counted as one" : "counted as one",
                  rate(counts.uniforms_copied), rate(counts.uniform_bytes_copied) / 1048576.0,
                  rate(counts.uniforms_kept), rate(counts.uniform_bytes_kept) / 1048576.0,
-                 Costs::BackUniformKeep() ? "kept" : "copied again", rate(counts.uploads),
+                 Costs::BackUniformKeep() ? "kept" : "copied again", rate(counts.uniforms_streamed),
+                 rate(counts.uniforms_rebound), rate(counts.uploads),
                  rate(counts.upload_runs), rate(counts.upload_run_pages),
                  Costs::UploadRuns() ? "taken along" : "left");
         constexpr u64 share = VideoCommon::GpuSplit::LateReadShare;
@@ -2584,6 +2588,7 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         Profile::Scope scope{Profile::Zone::FlushWork};
         FlushWork();
     }
+    BufferArena::DrawStamp stamp{buffer_cache_runtime.Arena(), draw.half.stamp};
     GraphicsPipeline& pipeline = *draw.pipeline;
     const bool emulated_mesh = pipeline.IsEmulatedMesh();
     SCOPE_EXIT {
@@ -4065,6 +4070,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     };
     Profile::Scope profile_scope{Profile::Zone::Compute};
     FlushWork(true);
+    BufferArena::DrawStamp stamp{buffer_cache_runtime.Arena(), dispatch.half.stamp};
     auto& slots = buffer_cache_runtime.Nx2Slots();
     if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
         split.NoteUnlentSlotUnheld();
@@ -4126,6 +4132,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         if (dispatch.publish_collision_index) {
             texture_cache.PublishComputeCollisionImage(*dispatch.publish_collision_index);
         }
+        stamp.Map();
         if (dispatch.early_download) {
             buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
         }
@@ -4173,6 +4180,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     if (dispatch.publish_collision_index) {
         texture_cache.PublishComputeCollisionImage(*dispatch.publish_collision_index);
     }
+    stamp.Map();
     if (dispatch.early_download) {
         buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
     }
@@ -4235,10 +4243,13 @@ void RasterizerVulkan::DispatchCompute() {
                                  !frame_dump.Capturing();
     const bool defer_bind = can_replace || marking_effects || pipeline->HasWrittenStorageBuffers();
     ComputePipeline::BindCommand deferred_bind;
-    switch (pipeline->Configure(*kepler_compute, *gpu_memory, scheduler, buffer_cache,
-                                texture_cache, texture_cache_runtime, pipeline_cache,
-                                byte_addressed_shadow,
-                                defer_bind ? &deferred_bind : nullptr)) {
+    const u64 configure_tick = scheduler.CurrentTick();
+    const auto configured = pipeline->Configure(
+        *kepler_compute, *gpu_memory, scheduler, buffer_cache, texture_cache,
+        texture_cache_runtime, pipeline_cache, byte_addressed_shadow,
+        defer_bind ? &deferred_bind : nullptr);
+    buffer_cache_runtime.Arena().MoveStamps(configure_tick);
+    switch (configured) {
     case ComputePipeline::ConfigureResult::Ready:
         break;
     case ComputePipeline::ConfigureResult::Failed:

@@ -131,8 +131,34 @@ public:
     /// GPURender: plays what the back collected for a draw, stamped `stamp`.
     /// When `ensure_vertex_mask` is non-zero, any enabled vertex buffer binding not yet bound in
     /// the current Vulkan command buffer epoch is rebound from GPURender's shadow cache.
+    /// The stamp is mapped here, or with an owner (DrawStamp) once the draw is recorded.
     void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
                        u32 ensure_vertex_mask = 0);
+    /// GPURender: maps the stamp of the draw or dispatch it plays once that is recorded, instead of
+    /// where its buffer commands are. In between, updating the render targets can submit (or wait
+    /// for the host GPU, to read an image back): the draw then goes in a later tick than those
+    /// commands, and the back would take what it reads for free while it still runs.
+    class DrawStamp {
+    public:
+        DrawStamp(BufferArena& arena, u64 stamp);
+        ~DrawStamp() {
+            Map();
+        }
+        DrawStamp(const DrawStamp&) = delete;
+        DrawStamp& operator=(const DrawStamp&) = delete;
+
+        /// The work is recorded.
+        void Map();
+
+    private:
+        BufferArena& arena;
+        const u64 stamp;
+        const u64 tick;
+        bool mapped{};
+    };
+    /// A lent draw or dispatch, configured: its buffer commands went in `tick` or later. The back
+    /// is parked, so moving their stamps now is in time.
+    void MoveStamps(u64 tick);
     void RebindVerticesIfNewCommandBuffer(u32 enabled_mask);
     /// Once a frame: frees the stamp of commands that ran without the arena.
     void TickFrame();
@@ -296,6 +322,8 @@ private:
     VideoCommon::CommandArena queued;
     VideoCommon::CommandArena play;
     VideoCommon::ArenaClock clock;
+    u64 draw_stamp{};         ///< The open DrawStamp's (stamps start at 1)
+    u64 draws_submitted_in{}; ///< Draws and dispatches with a submission inside
     mutable u64 back_clock_stamp{};
     mutable u64 back_mapped_cache{};
     mutable u64 back_gpu_tick_cache{};

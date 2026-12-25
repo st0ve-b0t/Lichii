@@ -3667,7 +3667,19 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                                 };
                                 if (stream_here) {
                                     // Adds the descriptor where the deferred bind would reserve it.
-                                    copy_to(runtime.BindMappedUniformBuffer(stage, 0, size).data());
+                                    auto& last = streamed_uniforms.refs[stage][index];
+                                    if (unchanged && !ubo_keep_verify &&
+                                        runtime.IsStreamUniformAlive(last)) {
+                                        runtime.RebindStreamUniform(last, size);
+                                        ++costs.uniforms_rebound;
+                                    } else {
+                                        copy_to(runtime.BindMappedUniformBuffer(stage, 0, size)
+                                                    .data());
+                                        if (track_deferred_keep) {
+                                            deferred_keep.Copied(stage, index, device_addr, size);
+                                            last = runtime.LastStreamUniformRef();
+                                        }
+                                    }
                                     shader_read_pages.Mark(device_addr, size);
                                     ++shots;
                                     TouchBufferOnce(stage_touches[index], binding.buffer_id);

@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "video_core/buffer_cache/command_arena.h"
+#include "video_core/renderer_vulkan/vk_stream_ring.h"
 
 namespace {
 struct Small {
@@ -438,4 +441,83 @@ TEST_CASE("Arena clock answers old stamps while the edges wrap", "[buffer_arena]
         const u64 stamp = clock.Now() - 1 - back;
         REQUIRE(clock.TickOf(stamp) == stamp / 8 + 1);
     }
+}
+
+TEST_CASE("Uniforms of a draw a submission moved stay until it ran", "[buffer_arena]") {
+    // What a draw streams goes across the end of a region of the back's stream buffer, which marks the
+    // region it leaves with the draw's stamp (a later draw's else). Its buffer commands go in tick
+    // 10, updating its render targets submits that, and the draw is recorded in tick 11.
+    using Ring = Vulkan::StreamRing<16>;
+    constexpr size_t Size = 1 << 20;
+    constexpr size_t Bytes = 256;
+    enum class Mapping { AtItsCommands, OnceRecorded, Extended };
+    for (const Mapping mapping :
+         {Mapping::AtItsCommands, Mapping::OnceRecorded, Mapping::Extended}) {
+        auto clock = std::make_unique<VideoCommon::ArenaClock>();
+        Ring ring{Size, Bytes};
+        u64 done = 9;
+        const auto is_free = [&](u64 stamp) {
+            return clock->IsFree(stamp, [&](u64 tick) { return tick <= done; });
+        };
+        const auto allocate = [&] {
+            const auto fast = ring.TryAllocateFast(Bytes);
+            return fast ? fast : ring.Allocate(Bytes, clock->Now(), is_free);
+        };
+        const size_t region = ring.RegionSize();
+        std::optional<size_t> uniforms;
+        while (!uniforms || *uniforms % region != region - 4 * Bytes) {
+            uniforms = allocate();
+            REQUIRE(uniforms);
+        }
+        for (u32 i = 0; i < 4; ++i) {
+            REQUIRE(allocate());
+        }
+        const u64 stamp = clock->Close();
+        if (mapping != Mapping::OnceRecorded) {
+            clock->Map(stamp, 10);
+        }
+        // A wait for the host GPU in the middle: the back runs on before the draw is recorded.
+        done = 10;
+        CHECK(is_free(stamp) == (mapping != Mapping::OnceRecorded));
+        if (mapping == Mapping::OnceRecorded) {
+            clock->Map(stamp, 11);
+        } else if (mapping == Mapping::Extended) {
+            clock->Extend(11); // the back was parked: it did not look before this
+        }
+        bool overwritten = false;
+        for (size_t i = 0; i < 2 * Size / Bytes; ++i) {
+            const auto offset = allocate();
+            if (!offset) {
+                break;
+            }
+            if (i % 8 == 7) {
+                clock->Map(clock->Close(), 11);
+            }
+            overwritten |= *offset == *uniforms;
+        }
+        CHECK(overwritten == (mapping == Mapping::AtItsCommands));
+        CHECK(clock->OutOfOrderMaps() == 0);
+        done = 11;
+        CHECK(is_free(stamp));
+        CHECK(allocate());
+    }
+}
+
+TEST_CASE("Extending the arena clock reaches stamps past its window", "[buffer_arena]") {
+    auto clock = std::make_unique<VideoCommon::ArenaClock>();
+    for (u64 i = 0; i < VideoCommon::ArenaClock::Window * 2; ++i) {
+        clock->Map(clock->Close(), 1 + i / 1000);
+    }
+    const u64 last = clock->Mapped();
+    clock->Extend(20);
+    for (u64 stamp = 1; stamp <= last; stamp += 7) {
+        REQUIRE(clock->TickOf(stamp) == 20);
+    }
+    // Later stamps go on from there, exact again once they left the window.
+    for (u64 i = 0; i < VideoCommon::ArenaClock::Window * 2; ++i) {
+        clock->Map(clock->Close(), 20 + i / 1000);
+    }
+    CHECK(clock->TickOf(last).value() >= 20);
+    CHECK(clock->TickOf(last + 1001) == 21);
+    CHECK(clock->OutOfOrderMaps() == 0);
 }

@@ -169,6 +169,14 @@ public:
         next.store(stamp + 1, std::memory_order_release);
     }
 
+    /// Every stamp mapped so far answers `tick` or later: a submission in the middle of a draw left
+    /// what the draw's stamp covers to the next one. For the thread that maps, with no reader
+    /// running: one could have taken the earlier tick for done already (else map it later).
+    void Extend(u64 tick) noexcept {
+        max_tick = (std::max)(max_tick, tick);
+        RaiseAll(max_tick);
+    }
+
     /// Whether the host GPU completed a stamp; tick_done(tick) answers for a tick.
     template <typename TickDone>
     [[nodiscard]] bool IsFree(u64 stamp, TickDone&& tick_done) const {
@@ -228,9 +236,7 @@ private:
             // dropped.
             out_of_order_maps.store(out_of_order_maps.load(std::memory_order_relaxed) + 1,
                                     std::memory_order_relaxed);
-            RaiseSlots(0, Window, tick);
-            edge_floor.store(edges.load(std::memory_order_relaxed), std::memory_order_release);
-            last_edge_tick = NoEdgeTick;
+            RaiseAll(tick);
             return;
         }
         // Stamps skipped here read as mapped from now on, and their slots can answer for older
@@ -243,6 +249,13 @@ private:
         if (tick != last_edge_tick) {
             AddEdge(first, tick);
         }
+    }
+
+    /// No stamp mapped so far answers below `tick` from here on.
+    void RaiseAll(u64 tick) noexcept {
+        RaiseSlots(0, Window, tick);
+        edge_floor.store(edges.load(std::memory_order_relaxed), std::memory_order_release);
+        last_edge_tick = NoEdgeTick;
     }
 
     /// Raises the slots of `count` stamps from `first` to at least `tick`; never lowers one.
