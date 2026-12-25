@@ -35,6 +35,7 @@
 #include "core/core_timing.h"
 #include "core/cpu_manager.h"
 #include "core/debugger/debugger.h"
+#include "core/debugger/nx2_autopilot.h"
 #include "core/debugger/nx2_debug_tools.h"
 #include "core/debugger/nx2_report_text.h"
 #include "core/debugger/nx2_session_use.h"
@@ -705,6 +706,7 @@ struct System::Impl {
         }
         VideoCore::Nx2Debug::BeginSession();
         debug_service = Nx2Debug::MaybeStartService(system, name, params.program_id);
+        autopilot = Autopilot::MaybeStartService(system, program_id);
         Nx2Sampler::StartFromEnvironment();
         return SystemResultStatus::Success;
     }
@@ -713,6 +715,7 @@ struct System::Impl {
         Nx2Debug::SessionUse::BeginTeardown();
         VideoCore::Nx2Debug::EndSession();
         debug_service.reset();
+        autopilot.reset();
         Common::CriticalPath::StopSession();
         SetShuttingDown(true);
         Common::ADPF::Shutdown();
@@ -903,8 +906,10 @@ struct System::Impl {
     bool exit_locked : 1 = false;
     bool exit_requested : 1 = false;
     bool nvdec_active : 1 = false;
-    /// EDEN_NX2_DEBUG_SERVER; the last member, so it stops before anything it reads goes away.
+    /// EDEN_NX2_DEBUG_SERVER and EDEN_NX2_AUTOPILOT; the last members, so they stop before anything
+    /// they read goes away.
     std::unique_ptr<Nx2Debug::Service> debug_service;
+    std::unique_ptr<Autopilot::Service> autopilot;
 
     void EnsureGeneralChannelInitialized(System& system) {
         if (!general_channel_event) {
