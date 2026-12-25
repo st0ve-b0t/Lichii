@@ -533,6 +533,8 @@ void GpuSplit::Stop() {
     last_writer_position = 0;
     last_sync_position = 0;
     synced_writer_position = 0;
+    last_placed_position = 0;
+    synced_placed_position = 0;
     list_trace.reset();
     last_writer = {};
     synced_writer = {};
@@ -1464,6 +1466,7 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size, ListWriter why, u6
         NoteWriter();
         return;
     }
+    last_placed_position = write_position;
     // Coalesce repeated writes into the same page range within the same post-sync epoch
     // (e.g. multi-word compute inline uploads writing the same page dozens of times in a row).
     // Advancing back.position is sound only when back.position > last_sync_position (no NoteSync
@@ -2993,6 +2996,13 @@ void GpuSplit::ReportAcquire() {
                  stream_passed, stream_short, stream_mixed, mixed_words.size(), stream_reductions,
                  take(stats.stream_superseded),
                  stream_checked, stream_wrong);
+    }
+    if (!AcquiresByStream()) {
+        LOG_INFO(HW_GPU,
+                 "Of the acquires drained for a fence yet to run, EDEN_NX2_ACQUIRE_STREAM would "
+                 "have passed {} at once, left {} to a later release and drained for {} in 10 s",
+                 take(stats.preview_passes), take(stats.preview_short),
+                 take(stats.preview_undecided));
     }
     const u64 list_waits = take(stats.list_waits);
     const u64 list_wait_ns = take(stats.list_wait_ns);

@@ -2804,18 +2804,10 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         if (!device_addr) {
             continue;
         }
-        const u32 layout_size = static_cast<u32>((std::min<u64>)(
-            memory_manager.GetMemoryLayoutSize(aligned_gpu), (std::numeric_limits<u32>::max)()));
-        const u64 next_qword = desc_words[1];
-        const u32 packed_size = static_cast<u32>(next_qword);
-        const bool next_is_size =
-            static_cast<u32>(next_qword >> 32) == 0 && packed_size != 0 && packed_size <= layout_size;
-        const u32 bare = (std::min<u32>)(layout_size, static_cast<u32>(8U << 20));
-        u64 bind_size = bare;
-        if (next_is_size && packed_size > bare) {
-            bind_size = (std::min<u64>)(packed_size, (u64{1} << 30) - (u64{64} << 10));
-        }
-        bind_size = memory_manager.MaxContinuousRange(aligned_gpu, bind_size);
+        const u64 bind_size = memory_manager.MaxContinuousRange(
+            aligned_gpu, VideoCommon::Nx2ComputeWrites::WrittenBindingSize(
+                             ssbo_addr, desc_words[1],
+                             memory_manager.GetMemoryLayoutSize(ssbo_addr)));
         u64 mark = bind_size;
         if (use_auto_mark && !listed && bind_size != 0) {
             if (const auto extent = Shader::ResolveStorageWriteExtent(slot.write_extent, block, grid)) {

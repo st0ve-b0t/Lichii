@@ -1849,6 +1849,38 @@ TEST_CASE("Split command list fetches wait only for the writers before the last 
     split.Drain(VideoCommon::DrainSite::Other);
 }
 
+TEST_CASE("A list waits for a placed writer with no other writer pending",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    Fixture f;
+    f.system.Initialize();
+    const auto split_owner = std::make_unique<VideoCommon::GpuSplit>(); // Too big for the stack
+    VideoCommon::GpuSplit& split = *split_owner;
+    Access::Start(split, f.system);
+    std::atomic<bool> release{};
+    SCOPE_EXIT {
+        release = true;
+        split.Stop();
+    };
+    split.NoteSync();
+    REQUIRE_FALSE(split.SyncedWritersPending());
+    split.DeferFunction(
+        [&release] {
+            while (!release.load()) {
+                std::this_thread::yield();
+            }
+        },
+        VideoCommon::GpuSplit::Writes::Caches);
+    split.NotePlacedWriter(DAddr{0x1000}, 64);
+    // Only past a sync is the fetch ordered after it.
+    REQUIRE_FALSE(split.SyncedWritersPending());
+    split.NoteSync();
+    REQUIRE(split.SyncedWritersPending());
+    release = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    REQUIRE_FALSE(split.SyncedWritersPending());
+}
+
 TEST_CASE("Front waits on game memory and lists end at the back's position past guest writes",
           "[video_core][gpu_split_dependencies]") {
     using Access = VideoCommon::GpuSplitTestAccess;

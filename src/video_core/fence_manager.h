@@ -16,6 +16,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <queue>
 
@@ -518,6 +519,39 @@ private:
         }
     }
 
+    /// With the GPU profile on: what the fencing thread does between the host GPU passing a fence
+    /// and the releases behind it landing, for the batches that waited for the host GPU.
+    struct BatchParts {
+        std::chrono::nanoseconds downloads{};  ///< The caches' downloads
+        std::chrono::nanoseconds queries{};    ///< Reading the reports' values
+        std::chrono::nanoseconds operations{}; ///< Writing them and the releases
+        u64 operation_count{};
+        u64 batches{};
+        u64 fences{};
+        std::chrono::steady_clock::time_point since{std::chrono::steady_clock::now()};
+
+        void Note(size_t batch_fences) {
+            ++batches;
+            fences += batch_fences;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - since < std::chrono::seconds{10}) {
+                return;
+            }
+            const auto each = [this](std::chrono::nanoseconds total) {
+                return std::chrono::duration<double, std::micro>(total).count() /
+                       static_cast<double>(batches);
+            };
+            LOG_INFO(HW_GPU,
+                     "Fence batches behind the host GPU in {:.1f} s: {} with {} fences and {} "
+                     "operations; us each: {:.1f} downloads, {:.1f} reading reports, {:.1f} "
+                     "operations",
+                     std::chrono::duration<double>(now - since).count(), batches, fences,
+                     operation_count, each(downloads), each(queries), each(operations));
+            *this = {};
+        }
+    };
+    BatchParts batch_parts; ///< Fencing thread only
+
     void ReleaseThreadFunc(std::stop_token stop_token) {
         Common::SetCurrentThreadName("GPUFencingThread");
         Common::CriticalPath::NameThread(Common::CriticalPath::Role::Fencing);
@@ -607,6 +641,17 @@ private:
                 texture_pops += (released.flushes & TextureFlushes) != 0 ? 1 : 0;
                 buffer_pops += (released.flushes & BufferFlushes) != 0 ? 1 : 0;
             }
+            const bool timed = Nx2Profile::Enabled();
+            const bool waited = std::ranges::any_of(
+                batch, [](const Released& r) { return !r.fence->IsStubbed(); });
+            auto part = [&, last = timed ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{}](
+                            std::chrono::nanoseconds& total) mutable {
+                if (timed && waited) {
+                    const auto now = std::chrono::steady_clock::now();
+                    total += now - std::exchange(last, now);
+                }
+            };
             VideoCore::AsyncReadback::t_finished_reads_only = true;
             if (texture_pops != 0) {
                 std::scoped_lock lock{texture_cache.mutex};
@@ -621,14 +666,21 @@ private:
                 }
             }
             VideoCore::AsyncReadback::t_finished_reads_only = false;
+            part(batch_parts.downloads);
             // Queries and operations keep their per-fence order.
             for (Released& released : batch) {
                 query_cache.PopAsyncFlushes();
+                part(batch_parts.queries);
                 for (auto& operation : released.operations) {
                     operation();
                 }
                 released.hold.Release();
+                part(batch_parts.operations);
+                batch_parts.operation_count += waited ? released.operations.size() : 0;
                 released.operations.clear();
+            }
+            if (timed && waited) {
+                batch_parts.Note(batch.size());
             }
             if (!batch.empty()) {
                 VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
