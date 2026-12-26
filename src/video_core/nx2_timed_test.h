@@ -18,8 +18,8 @@
 #include "common/common_types.h"
 
 // EDEN_NX2_TIMED_TEST=<seconds>: tells a player who measures something when it starts and when the
-// time is up, in log lines a script can follow (STARTED, PAUSED, FRAMES, FINISHED). The time runs while the
-// picture is steady: about the same draws every frame. A picture that never gets there is measured
+// time is up, in log lines a script can follow (STARTED, PAUSED, FRAMES, FINISHED). The time runs
+// while the picture is steady: about the same draws every frame. A picture that never gets there is measured
 // all the same after some minutes, and until then the player hears why nothing happens (WAITING).
 // EDEN_NX2_CRITICAL_PATH records only while the time runs.
 namespace VideoCommon {
