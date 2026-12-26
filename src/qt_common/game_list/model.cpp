@@ -35,10 +35,14 @@ GameListModel::GameListModel(std::shared_ptr<FileSys::VfsFilesystem> vfs_,
     watcher = new QFileSystemWatcher(this);
     external_watcher = new QFileSystemWatcher(this);
 
-    connect(watcher, &QFileSystemWatcher::directoryChanged, this,
-            &GameListModel::QueuePathChange);
-    connect(watcher, &QFileSystemWatcher::fileChanged, this,
-            &GameListModel::QueuePathChange);
+    connect(watcher, &QFileSystemWatcher::directoryChanged, this, &GameListModel::QueueWatchChange);
+    connect(watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
+        if (scan_in_progress && !watcher->files().contains(path)) {
+            QueueWatchChange(QFileInfo{path}.path());
+        } else {
+            QueueWatchChange(path);
+        }
+    });
     connect(external_watcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString& path) {
         content_changed = true;
         QueuePathChange(path);
@@ -70,6 +74,7 @@ void GameListModel::PopulateAsync(QVector<UISettings::GameDir>& game_dirs) {
         return;
     }
     changed_paths.clear();
+    notified_paths.clear();
     StartScan(game_dirs, {});
 }
 
@@ -410,17 +415,44 @@ void GameListModel::QueuePathChange(const QString& path) {
     ScheduleDirectoryChanges();
 }
 
+void GameListModel::QueueWatchChange(const QString& path) {
+    if (!watcher->directories().contains(path) && !watcher->files().contains(path)) {
+        QueuePathChange(path);
+        return;
+    }
+    if (!notified_paths.contains(path)) {
+        notified_paths.append(path);
+    }
+    ScheduleDirectoryChanges();
+}
+
 void GameListModel::ScheduleDirectoryChanges() {
     if (scan_queued || scan_in_progress || !scan_enabled || system.IsPoweredOn() ||
-        (changed_paths.isEmpty() && !content_changed)) {
+        (changed_paths.isEmpty() && notified_paths.isEmpty() && !content_changed)) {
         return;
     }
     scan_queued = true;
-    QTimer::singleShot(0, this, [this] {
+    constexpr int WatchBatchMs = 150;
+    QTimer::singleShot(notified_paths.isEmpty() ? 0 : WatchBatchMs, this, [this] {
         scan_queued = false;
         if (scan_in_progress || !scan_enabled || system.IsPoweredOn()) {
             return;
         }
+        if (!notified_paths.isEmpty() && changed_paths.isEmpty() && !content_changed &&
+            current_worker) {
+            scan_queued = true;
+            const auto paths = std::exchange(notified_paths, {});
+            const QPointer<GameListWorker> worker{current_worker.get()};
+            worker->CheckWatchChanges(paths).then(this, [this, paths, worker](bool changed) {
+                scan_queued = false;
+                if (changed || !worker || worker != current_worker.get()) {
+                    changed_paths.append(paths);
+                }
+                ScheduleDirectoryChanges();
+            });
+            return;
+        }
+        changed_paths.append(std::exchange(notified_paths, {}));
         if (!changed_paths.isEmpty()) {
             auto paths = std::exchange(changed_paths, {});
             StartScan(UISettings::values.game_dirs, paths);

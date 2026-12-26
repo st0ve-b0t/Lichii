@@ -110,6 +110,9 @@ public:
     void ShowFixed(ReportNews& news, const std::vector<BugReports::SentReport>& reports);
     void ShowThanks(const QString& body);
     bool IsAboutFixes() const;
+    /// AutomaticReportsNotice. Stays until the player closes it.
+    void ShowNotice();
+    bool IsNotice() const;
 
 signals:
     void CancelRequested();
@@ -120,6 +123,8 @@ signals:
     void FixedClosed();
     void StillHappensRequested();
     void SeeReportsRequested();
+    void NoticeRead();
+    void SettingsRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -142,6 +147,7 @@ private:
         MovesAgain,
         Fixed,
         Thanks,
+        Notice,
     };
 
     void Present(Kind kind, const QString& title, const QString& text, const QString& id);
@@ -171,4 +177,6 @@ private:
     QWidget* fixes{};
     Spotlight::PillButton* still_happens{};
     Spotlight::PillButton* see_reports{};
+    Spotlight::PillButton* ok{};
+    Spotlight::PillButton* settings{};
 };

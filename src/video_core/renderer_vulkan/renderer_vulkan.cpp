@@ -39,6 +39,7 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/video_core.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_address_map.h"
 #include "video_core/vulkan_common/vulkan_debug_callback.h"
@@ -150,6 +151,7 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
 
 VkPhysicalDevice SelectPhysicalDevice(const vk::Instance& instance) {
     const std::vector<VkPhysicalDevice> devices = instance.EnumeratePhysicalDevices();
+    VideoCore::g_start_failure.graphics_cards = static_cast<u32>(devices.size());
     if (devices.empty()) {
         LOG_ERROR(Render_Vulkan, "No Vulkan devices were found");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
@@ -282,6 +284,7 @@ try
     Report();
 } catch (const vk::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
+    VideoCore::g_start_failure.vulkan_error = exception.what();
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
 }
 

@@ -37,7 +37,6 @@
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
-#include "common/settings.h"
 #include "common/string_util.h"
 #include "core/internal_network/local_redirect.h"
 #include "core/internal_network/network.h"

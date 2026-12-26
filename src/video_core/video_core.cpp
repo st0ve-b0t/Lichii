@@ -76,6 +76,7 @@ void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_wi
     Tegra::Nx2ListIndirect::Stats::ReadSwitch();
     VideoCommon::GpuTrace::ReadSwitch();
     VideoCore::Nx2RefusedShaders::Get().Clear();
+    g_start_failure = {};
 
     const auto nvdec_value = Settings::values.nvdec_emulation.GetValue();
     const bool use_nvdec = nvdec_value != Settings::NvdecEmulation::Off;

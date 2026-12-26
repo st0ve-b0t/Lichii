@@ -204,13 +204,19 @@ constexpr FixedPoint<I, F> multiply(
 
     using next_type = typename FixedPoint<I, F>::next_type;
     using base_type = typename FixedPoint<I, F>::base_type;
+    using unsigned_next_type = std::make_unsigned_t<next_type>;
 
     constexpr size_t fractional_bits = FixedPoint<I, F>::fractional_bits;
 
-    next_type t(static_cast<next_type>(lhs.to_raw()) * static_cast<next_type>(rhs.to_raw()));
+    // Multiply in the unsigned type: a signed overflow here is UB, while the unsigned
+    // wrap is defined and produces the same bit pattern for every in-range result.
+    // Types narrower than int would be promoted back to signed, so use at least unsigned int.
+    using product_type = std::common_type_t<unsigned_next_type, unsigned int>;
+    unsigned_next_type t = static_cast<unsigned_next_type>(
+        static_cast<product_type>(lhs.to_raw()) * static_cast<product_type>(rhs.to_raw()));
     t >>= fractional_bits;
 
-    return FixedPoint<I, F>::from_base(next_to_base<base_type>(t));
+    return FixedPoint<I, F>::from_base(next_to_base<base_type>(static_cast<next_type>(t)));
 }
 
 // this is the fall back version we use when we don't have a next size
@@ -222,6 +228,7 @@ constexpr FixedPoint<I, F> multiply(
     std::enable_if_t<!type_from_size<I + F>::next_size::is_specialized>* = nullptr) {
 
     using base_type = typename FixedPoint<I, F>::base_type;
+    using unsigned_type = typename FixedPoint<I, F>::unsigned_type;
 
     constexpr size_t fractional_bits = FixedPoint<I, F>::fractional_bits;
     constexpr base_type integer_mask = FixedPoint<I, F>::integer_mask;
@@ -233,13 +240,16 @@ constexpr FixedPoint<I, F> multiply(
     const base_type a_lo = (lhs.to_raw() & fractional_mask);
     const base_type b_lo = (rhs.to_raw() & fractional_mask);
 
-    const base_type x1 = a_hi * b_hi;
-    const base_type x2 = a_hi * b_lo;
-    const base_type x3 = a_lo * b_hi;
-    const base_type x4 = a_lo * b_lo;
+    // Multiply and combine in the unsigned type: signed overflow and negative left
+    // shifts are UB, while the unsigned operations are defined and produce the same
+    // bit pattern for every in-range result.
+    const unsigned_type x1 = static_cast<unsigned_type>(a_hi) * static_cast<unsigned_type>(b_hi);
+    const unsigned_type x2 = static_cast<unsigned_type>(a_hi) * static_cast<unsigned_type>(b_lo);
+    const unsigned_type x3 = static_cast<unsigned_type>(a_lo) * static_cast<unsigned_type>(b_hi);
+    const unsigned_type x4 = static_cast<unsigned_type>(a_lo) * static_cast<unsigned_type>(b_lo);
 
-    return FixedPoint<I, F>::from_base((x1 << fractional_bits) + (x3 + x2) +
-                                       (x4 >> fractional_bits));
+    return FixedPoint<I, F>::from_base(
+        static_cast<base_type>((x1 << fractional_bits) + (x3 + x2) + (x4 >> fractional_bits)));
 }
 } // namespace detail
 

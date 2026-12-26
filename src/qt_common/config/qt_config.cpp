@@ -99,9 +99,19 @@ void QtConfig::SaveLastSeenRelease(u32 build) {
 void QtConfig::SaveAutomaticReports(bool on) {
     UISettings::values.automatic_reports = on;
     UISettings::values.automatic_reports_asked = true;
+    UISettings::values.automatic_reports_numbers_told = true;
     BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
     WriteSettingGeneric(&UISettings::values.automatic_reports);
     WriteSettingGeneric(&UISettings::values.automatic_reports_asked);
+    WriteSettingGeneric(&UISettings::values.automatic_reports_numbers_told);
+    EndGroup();
+    WriteToIni();
+}
+
+void QtConfig::SaveAutomaticReportsNumbersTold() {
+    UISettings::values.automatic_reports_numbers_told = true;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.automatic_reports_numbers_told);
     EndGroup();
     WriteToIni();
 }

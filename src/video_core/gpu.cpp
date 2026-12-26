@@ -71,10 +71,15 @@ struct GPU::Impl {
         , use_nvdec{use_nvdec_}
         , shader_notify()
         , is_async{is_async_}
-    {}
+    {
+        DmaPusher::ResetBadCommandsReport();
+    }
 
     ~Impl() {
         NotifyShutdown();
+        // Not in NotifyShutdown: guest threads still run then and may hold the cache locks an
+        // unmap takes, and services queue more commands until they close.
+        gpu_thread.DropQueuedCommands();
         // Rasterizer teardown flushes commands and invalidates the bound engine's dirty flags.
         // Keep channels, their scheduler references, and the graphics context alive until then.
         renderer.reset();
@@ -353,33 +358,36 @@ struct GPU::Impl {
     }
 
     [[nodiscard]] u64 GetTicks() const {
-        const bool ampere = g_nx2_ampere.load(std::memory_order_relaxed) && !LegacyTimestamps();
-        return ReadGpuTimestamp(system.CoreTiming(), ampere, Settings::values.gpu_clock.GetValue(),
+        const bool nx2 = g_nx2_ampere.load(std::memory_order_relaxed);
+        const auto kind = nx2 ? TitleTimestamps() : AmpereTimestamps::Ticks;
+        const auto clock = Settings::values.gpu_clock.GetValue();
+        if (kind == AmpereTimestamps::Durations) {
+            return ReadGpuDurationTimestamp(system.CoreTiming(), clock);
+        }
+        return ReadGpuTimestamp(system.CoreTiming(), kind != AmpereTimestamps::Ticks, clock,
                                 ampere_anchor.load(std::memory_order_relaxed));
     }
 
-    /// Whether the running title keeps GPU tick timestamps (UsesLegacyAmpereTimestamps). Known
-    /// once the application process exists; until then (program id 0) nanoseconds are used. An
-    /// application change (NotifyApplicationChanged) replaces the cached answer.
-    [[nodiscard]] bool LegacyTimestamps() const {
-        s8 known = legacy_timestamps.load(std::memory_order_relaxed);
-        if (known < 0) {
+    /// The running title's timestamps (AmpereTimestampsFor). Known once the application process
+    /// exists; until then (program id 0) calibrated nanoseconds are used. An application change
+    /// (NotifyApplicationChanged) replaces the cached answer.
+    [[nodiscard]] AmpereTimestamps TitleTimestamps() const {
+        auto known = title_timestamps.load(std::memory_order_relaxed);
+        if (known == AmpereTimestamps::Unknown) {
             const u64 program_id = system.GetApplicationProcessProgramID();
             if (program_id == 0) {
-                return false;
+                return AmpereTimestamps::Calibrated;
             }
-            const s8 found = UsesLegacyAmpereTimestamps(program_id) ? 1 : 0;
-            if (legacy_timestamps.compare_exchange_strong(known, found,
-                                                          std::memory_order_relaxed)) {
+            const auto found = AmpereTimestampsFor(program_id);
+            if (title_timestamps.compare_exchange_strong(known, found, std::memory_order_relaxed)) {
                 known = found;
             }
         }
-        return known != 0;
+        return known;
     }
 
     void NotifyApplicationChanged(u64 program_id) {
-        legacy_timestamps.store(UsesLegacyAmpereTimestamps(program_id) ? 1 : 0,
-                                std::memory_order_relaxed);
+        title_timestamps.store(AmpereTimestampsFor(program_id), std::memory_order_relaxed);
     }
 
     void RendererFrameEndNotify() {
@@ -718,7 +726,7 @@ struct GPU::Impl {
     std::atomic<u64> current_sync_fence{};
     std::atomic<u64> requested_sync_fence{}; ///< last_sync_fence, for TickWork without the mutex
     std::atomic<AmpereAnchor> ampere_anchor{};
-    mutable std::atomic<s8> legacy_timestamps{-1};
+    mutable std::atomic<AmpereTimestamps> title_timestamps{AmpereTimestamps::Unknown};
     u64 last_sync_fence{};
 
     VideoCommon::PendingMaps pending_maps;

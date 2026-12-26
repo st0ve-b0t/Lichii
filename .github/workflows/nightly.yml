@@ -60,3 +60,10 @@ jobs:
             -f nightly=true -f publish_release=true -f include_whats_new=false \
             -f nsight_aftermath=false -f pgo_train=false)
           echo "Follow the nightly build and publication: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete unused caches of pull requests and other branches
+        if: "!inputs.dry_run"
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci/prune-branch-caches.sh nx2 3

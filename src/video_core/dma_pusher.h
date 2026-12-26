@@ -12,9 +12,11 @@
 #include <cstdlib>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <boost/container/small_vector.hpp>
+#include <boost/container/static_vector.hpp>
 #include <deque>
 #include <queue>
 
@@ -148,6 +150,9 @@ struct CommandWordsAllocator {
     }
 };
 
+/// The semaphore words a channel acquires that its command list copies are checked against.
+inline constexpr size_t MaxGateWords = 16;
+
 struct CommandList final {
     CommandList() = default;
     explicit CommandList(std::size_t size) : command_lists(size) {}
@@ -171,9 +176,25 @@ struct CommandList final {
     /// that waited behind one, reads memory instead: games write the commands it runs before they
     /// release the acquire.
     u64 snapshot_suspensions = 0;
+    /// What the channel's gate words (DmaPusher::gate_words) held just before the words were
+    /// copied. Nothing is known of the others: the list keeps its copy when they are met.
+    struct GateValue {
+        GPUVAddr address;
+        u32 value;
+        u32 padding{};
+    };
+    boost::container::static_vector<GateValue, MaxGateWords> gate_values;
+    u64 gate_passes = 0; ///< DmaPusher::gate_passes then
     /// The snapshot copier's job that copies the words again (DmaPusher::QueueSnapshotCopy), 0
     /// for none: the GPU thread waits for it before it parses or copies the list itself.
     u64 copy_job = 0;
+    /// When the game submitted the list and its words were last copied (ReportBadCommands).
+    std::chrono::steady_clock::time_point submitted_at{};
+    std::chrono::steady_clock::time_point copied_at{};
+    size_t copied_from = 0; ///< The first entry that copy covered
+    /// The entries copied on their own once their GPU map had run (RefreshDeferredEntries).
+    std::vector<u32> mapped_entries;
+    std::chrono::steady_clock::time_point mapped_copied_at{};
 };
 
 /// FNV-1a over pushbuffer words (EDEN_NX2_PB_CHECK).
@@ -205,6 +226,8 @@ public:
         if (!entries.submitted_offsets.empty() && (now & 1) == 0) {
             if (ResnapshotEnabled() && entries.snapshot_suspensions != now) {
                 RefreshSnapshot(entries, now);
+            } else if (ResnapshotEnabled() && CopiedBeforePassedGate(entries)) {
+                RefreshBehindGate(entries, now);
             } else if (!entries.deferred_entries.empty()) {
                 // Behind a GPU map when submitted: the map has run by now (GPU::MapInOrder).
                 RefreshDeferredEntries(entries);
@@ -238,6 +261,21 @@ public:
 
 private:
     friend struct DmaPusherTestAccess;
+    friend struct BadCommandsTestAccess;
+
+    /// Keeps what ReportBadCommands needs of the words being parsed.
+    class ParseScope {
+    public:
+        ParseScope(DmaPusher& pusher, std::span<const CommandHeader> words, size_t word_offset,
+                   const size_t& index, std::string_view source);
+        ~ParseScope();
+        ParseScope(const ParseScope&) = delete;
+        ParseScope& operator=(const ParseScope&) = delete;
+
+    private:
+        DmaPusher* previous;
+    };
+    std::vector<std::string> DescribeBadCommands(std::string_view what);
 
     static bool IsMemoryWriter(const Engines::EngineInterface& engine, Engines::EngineTypes type,
                                u32 method);
@@ -267,6 +305,15 @@ public:
     /// Logs the GPFIFO entry being processed (and the one before it), read through the GPU MMU
     /// and straight from guest memory, to find pushbuffer desyncs. Debug aid for Switch 2.
     void DumpCurrentEntry(const char* reason);
+    /// Switch 2: logs once per session how the command list this thread parses came to hold
+    /// commands that make no sense: its position and age, whether its words changed since, the
+    /// channel's last waits and the lists before it. Does nothing on other threads, nor in stable
+    /// builds (VideoCore::g_reports_bad_commands).
+    static void ReportBadCommands(std::string_view what);
+    /// A new session may report again.
+    static void ResetBadCommandsReport();
+    void NoteAcquire(const Engines::Puller::PendingAcquire& acquire);
+    void NoteAcquireResumed();
     void CheckSubmitHash(const CommandListHeader& header, u64 submit_hash);
     void RecordParsedEntry(const CommandListHeader& header, std::span<const CommandHeader> commands);
     /// Whether the entry lies on device pages the GPU has written (NX2).
@@ -287,6 +334,15 @@ public:
     /// Waits until the snapshot copier copied everything queued (before work that may change the
     /// GPU's mappings, and before a channel goes away).
     static void WaitForSnapshotCopies();
+    /// The channel acquires this word: copies made from now on note what it holds.
+    void LearnGate(GPUVAddr address);
+    /// Notes what the gate words hold. Called before the list's words are copied, so a gate found
+    /// met was released, and the commands behind it written, before the copy.
+    void SampleGates(CommandList& list) const;
+    /// An acquire of a word only the CPU writes passed without a suspension: the game may have
+    /// submitted the lists behind it before it wrote them. Copies those copied before the release
+    /// again. A list copied after it keeps its copy: its memory may hold a later frame by now.
+    void OnGatePassed(const Engines::Puller::PendingAcquire& acquire);
     /// Copies the list's deferred entries (CommandList::deferred_entries) from memory.
     void RefreshDeferredEntries(CommandList& list);
 
@@ -319,6 +375,21 @@ public:
     bool FlushCachedCommands(GPUVAddr address, size_t size, bool live);
 
 private:
+    struct GateWord {
+        std::atomic<GPUVAddr> address{};
+        std::optional<Engines::Puller::PendingAcquire> passed; ///< GPU thread only
+        u64 pass{};                                            ///< gate_passes at that acquire
+    };
+    std::array<GateWord, MaxGateWords> gate_words;
+    size_t next_gate_word{};
+    std::atomic<u64> gate_passes{}; ///< Acquires OnGatePassed saw
+
+    static bool CopiedBefore(const CommandList& list,
+                             const Engines::Puller::PendingAcquire& acquire);
+    bool CopiedBeforePassedGate(const CommandList& list) const;
+    /// RefreshSnapshot for a list behind a passed gate; EDEN_NX2_LIVE_READ_CHECK counts those
+    /// whose words changed.
+    void RefreshBehindGate(CommandList& list, u64 now, size_t first_entry = 0);
 
 public:
     Common::ScratchBuffer<CommandHeader> command_headers; ///< Buffer for list of commands fetched at once
@@ -376,6 +447,28 @@ public:
     };
     std::array<ParsedEntry, 64> parsed_entries{};
     size_t parsed_entry_count{};
+
+    struct RecentParse {
+        GPUVAddr address;
+        std::span<const CommandHeader> words; ///< Only the current one's may be read
+        size_t word_offset;                   ///< Words of the list done before a wait
+        const size_t* index;                  ///< Only the current one's may be read
+        std::string_view source;
+        u32 method; ///< The parser's state before these words
+        u32 subchannel;
+        u32 method_count;
+    };
+    std::array<RecentParse, 8> recent_parses{};
+    size_t parse_count{};
+    struct RecentAcquire {
+        GPUVAddr address;
+        u32 value;
+        std::chrono::steady_clock::time_point reached;
+        std::chrono::steady_clock::time_point resumed{};
+    };
+    std::array<RecentAcquire, 4> recent_acquires{};
+    size_t acquire_count{};
+    static inline std::vector<std::string> bad_commands_report; ///< GPU thread only
     std::vector<ParkedMethod> parked_methods;
     GPUVAddr split_method_end{}; ///< Expected contiguous address for the unfinished method
 

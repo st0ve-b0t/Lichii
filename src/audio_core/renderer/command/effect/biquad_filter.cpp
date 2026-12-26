@@ -171,9 +171,9 @@ void BiquadFilterCommand::Process(const AudioRenderer::CommandListProcessor& pro
     }
 
     auto input_buffer{
-        processor.mix_buffers.subspan(input * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(input)};
     auto output_buffer{
-        processor.mix_buffers.subspan(output * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(output)};
 
     if (use_float_processing) {
         // REV15+: Use native float coefficients if available

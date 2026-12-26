@@ -24,6 +24,7 @@
 #include "core/core.h"
 #include "video_core/gpu_split.h"
 #include "video_core/dlss_contract.h"
+#include "video_core/dma_pusher.h"
 #include "video_core/fire_emblem_upscale.h"
 #include "video_core/legends_za_upscale.h"
 #include "video_core/scarlet_upscale.h"
@@ -102,6 +103,19 @@ void KeplerCompute::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) 
     upload_state.BindRasterizer(rasterizer);
 }
 
+void KeplerCompute::LandAcquiredReleases(GPUVAddr address, u64 size) {
+    if (rasterizer != nullptr) {
+        VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer, memory_manager, address,
+                                                          size);
+    }
+}
+
+void KeplerCompute::NoteFencedWord(GPUVAddr address) {
+    if (const auto device = memory_manager.GpuToCpuAddress(address)) {
+        VideoCommon::GpuSplit::Get().NoteFencedWrite(*device, sizeof(u32));
+    }
+}
+
 void KeplerCompute::ConsumeSinkImpl(Core::System& system) {
     for (auto [method, value] : method_sink) {
         if (method < Regs::NUM_REGS) {
@@ -131,6 +145,7 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
     }
     if ((argument >> 3) & 1) {
         const u32 reduction = (argument >> 9) & 7;
+        NoteFencedWord(address);
         const VideoCore::OrderedFenceScope order{
             VideoCommon::GpuSplit::Get().OrderReduction(
                 memory_manager.GpuToCpuAddress(address).value_or(~u64{0}))};
@@ -225,6 +240,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 const size_t read_bytes = size_t{words} * sizeof(u32);
                 const bool owns_caches = !VideoCommon::GpuSplit::Get().Active() ||
                                          VideoCommon::GpuSplit::OnBackThread();
+                LandAcquiredReleases(source, read_bytes);
                 if (owns_caches && rasterizer != nullptr) {
                     VideoCommon::QueryDma::FlushPending(memory_manager, *rasterizer, source,
                                                         read_bytes);
@@ -254,6 +270,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     for (u32 i = 0; i < words; ++i) {
                         dma_words[i] = ram + i < dram.size() ? dram[ram + i] : 0U;
                     }
+                    LandAcquiredReleases(dest, size_t{words} * sizeof(u32));
                     memory_manager.WriteBlock(dest, dma_words.data(), size_t{words} * sizeof(u32));
                 }
             } else if (address == DmaReduction) {
@@ -264,6 +281,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 const u32 ram = native_registers[DataRamAddress];
                 const bool is_64 = ((value >> 8) & 1) != 0;
                 const size_t bytes = is_64 ? sizeof(u64) : sizeof(u32);
+                LandAcquiredReleases(dest, bytes);
                 const bool owns_caches = !VideoCommon::GpuSplit::Get().Active() ||
                                          VideoCommon::GpuSplit::OnBackThread();
                 if (owns_caches && rasterizer != nullptr) {
@@ -476,6 +494,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         const auto error = native_qmd.Signal(qmd_address, argument,
             [&](u64 address, NativeQmdScheduler::Descriptor& descriptor) {
                 if (!memory_manager.IsFullyMappedRange(address, sizeof(descriptor))) return false;
+                LandAcquiredReleases(address, sizeof(descriptor));
                 memory_manager.ReadBlockUnsafe(address, descriptor.data(), sizeof(descriptor));
                 if (checked) {
                     DrainCheck::NoteBackRead(address, descriptor);
@@ -512,6 +531,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     checked ? memory_manager.GpuToCpuAddress(address) : std::nullopt;
                 if (flags & (1U << 26)) {
                     const DrainCheck::BackRelease check{checked_device};
+                    NoteFencedWord(address);
                     const VideoCore::OrderedFenceScope order{
                         VideoCommon::GpuSplit::Get().OrderReduction(
                             memory_manager.GpuToCpuAddress(address).value_or(~u64{0}))};
@@ -552,6 +572,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     // releases also advance: a plain write would move it backwards and leave
                     // GEQ acquires waiting forever.
                     const DrainCheck::BackRelease check{checked_device};
+                    NoteFencedWord(address);
                     const VideoCore::OrderedFenceScope order{
                         VideoCommon::GpuSplit::Get().OrderReduction(
                             memory_manager.GpuToCpuAddress(address).value_or(~u64{0}))};
@@ -2979,6 +3000,7 @@ void KeplerCompute::FrontNoteReport(VideoCommon::GpuSplit& split, const FrontSta
             ? VideoCommon::GpuSplit::Landing::Fenced
             : split.OrderedLanding(reduction ? VideoCommon::GpuSplit::FenceLanding()
                                              : VideoCommon::GpuSplit::ReportLanding(one_word));
+    split.NoteReport(reduction || one_word);
     split.NoteSemaphoreWrite(*device, fs.registers[0x6c2], !reduction, false, landing);
     if (!reduction && !one_word) {
         // 64 bits (a timestamp follows).
@@ -3157,6 +3179,7 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
             const u32 words = std::min<u32>(value, 0x1000);
             const size_t read_bytes = size_t{words} * sizeof(u32);
             split.WaitForWrites(memory_manager, source, read_bytes);
+            LandAcquiredReleases(source, read_bytes);
             if (memory_manager.IsMemoryDirty(source, read_bytes,
                                              VideoCommon::CacheType::BufferCache) ||
                 (rasterizer != nullptr &&
@@ -3199,6 +3222,7 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
             if (words > 0) {
                 const size_t write_bytes = size_t{words} * sizeof(u32);
                 split.WaitForWrites(memory_manager, dest, write_bytes);
+                LandAcquiredReleases(dest, write_bytes);
                 if (memory_manager.IsMemoryDirty(dest, write_bytes,
                                                  VideoCommon::CacheType::BufferCache)) {
                     split.Run(
@@ -3230,6 +3254,7 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
             const bool is_64 = ((value >> 8) & 1) != 0;
             const size_t bytes = is_64 ? sizeof(u64) : sizeof(u32);
             split.WaitForWrites(memory_manager, dest, bytes);
+            LandAcquiredReleases(dest, bytes);
             if (memory_manager.IsMemoryDirty(dest, bytes, VideoCommon::CacheType::BufferCache) ||
                 (rasterizer != nullptr &&
                  VideoCommon::QueryDma::HoldsReports(memory_manager, *rasterizer, dest, bytes))) {
@@ -3359,6 +3384,7 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
         macro.native_execution_failed = true;
         LOG_ERROR(HW_GPU, "Native MME (split front) failed: compute start={:#x}, consumed={}, error={}",
                   start, result.consumed, result.error);
+        DmaPusher::ReportBadCommands("compute macro failed");
         if (VideoCommon::MmeCapture::active) {
             VideoCommon::MmeCapture::Fail(
                 memory_manager.GetID(), this,

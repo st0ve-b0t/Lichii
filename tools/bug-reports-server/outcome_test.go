@@ -119,3 +119,33 @@ func TestOldDatabaseGetsAnswers(t *testing.T) {
 		t.Fatalf("after the update: %v", got)
 	}
 }
+
+func TestStableWithoutTheFixDoesNotReopen(t *testing.T) {
+	s := startReleaseServer(t)
+	now := hourOf(s.now())
+	_, problem := s.problemOf(failing(deviceLost))
+	s.github.merged("12", now-30)
+	s.github.nightly("nightly", now-20)
+	from := func(tag, channel string) {
+		date := fmt.Sprintf(`{"format":"lichii-bug-bundle","version":1,"parts":[],"build":{"date":%q}}`, hour(now-1).Format(time.RFC3339))
+		s.submit(makeZIP(entry{"bundle.json", date}, entry{"README.md", "A guide."}, entry{currentLog, boot(program) + critical(deviceLost)}), all(inBuild(tag), set("build.channel", channel)))
+	}
+	s.set(problem, `{"status":"fixed","fixed_in":"next-nightly","issue":"`+pullURL+`12"}`)
+	// Built after the nightly with the fix, from a branch that doesn't have it.
+	s.github.build("build-798", now-40)
+	s.look()
+	from("build-798", "stable")
+	if got := s.get(problem, "status"); got != "fixed" {
+		t.Fatalf("a newer stable release without the fix made it %v", got)
+	}
+	s.github.build("build-799", now-10)
+	s.look()
+	from("build-800", "dev")
+	if got := s.get(problem, "status"); got != "fixed" {
+		t.Fatalf("a test build made it %v", got)
+	}
+	from("build-799", "stable")
+	if got := s.get(problem).(map[string]any); got["status"] != "new" || got["reopened_in"] != "build-799" {
+		t.Fatalf("a stable release with the fix: %v", got)
+	}
+}

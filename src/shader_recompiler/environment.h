@@ -72,6 +72,10 @@ struct ConstBufferAddr {
     u32 handle_program{~0U}; ///< index in Info::handle_programs for a handle computed per draw
 };
 
+/// The most code a program read from guest memory may have, in bytes. The shader cache searches
+/// this far for a program's end (GenericEnvironment::TryFindSize).
+inline constexpr u32 MAX_PROGRAM_SIZE{0x100000};
+
 class Environment {
 public:
     virtual ~Environment() = default;
@@ -79,6 +83,11 @@ public:
     [[nodiscard]] virtual u64 ReadInstruction(u32 address) = 0;
 
     [[nodiscard]] virtual u32 TranslateProgramAddress(u32 address) const { return address; }
+
+    /// How much code control flow analysis may follow, in bytes, wherever it is: a program can call
+    /// a library far from it. An environment whose ReadInstruction already refuses addresses
+    /// outside the program can raise it: control flow analysis throws past it.
+    [[nodiscard]] virtual u32 ProgramSizeLimit() const { return MAX_PROGRAM_SIZE; }
 
     /// A Switch 2 native program lowered to Maxwell instructions. Its storage buffer pointers are
     /// raw 8-byte arguments in constant buffers, without the NVN descriptor layout.
@@ -187,7 +196,8 @@ protected:
 public:
     ::Common::unordered_map<CbufWordKey, u32, CbufWordKeyHash> cbuf_word_cache;
     ::Common::unordered_map<HandleKey,  u32, HandleKeyHash> handle_cache;
-    ::Common::unordered_map<const IR::Inst*, ConstBufferAddr> track_cache;
+    /// The texture pass's tracking result for a value, whether found or not (see TrackCached).
+    ::Common::unordered_map<const IR::Inst*, std::optional<ConstBufferAddr>> track_cache;
 };
 
 } // namespace Shader

@@ -23,6 +23,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0400A4802437E000 | Drag x Drive Global Jam |
 | 040041E0212AE000 | Fast Fusion |
 | 04008A90274EC000 | Minecraft Switch 2 Edition |
+| 0100D71004694000 | Minecraft (Switch 1) |
 | 04005B902517C000 | Kirby Air Riders Global Test Ride |
 | 040057C02159A000 | Nintendo Switch 2 Welcome Tour |
 | 040004F027560000 | Orbitals Global Friends Pass |
@@ -60,6 +61,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 01002DA013484000 | The Legend of Zelda: Skyward Sword HD (Switch 1) |
 | 01003EC027CC8000 | Deep Rock Galactic: Survivor (Switch 1) |
 | 01006F8002326000 | Animal Crossing: New Horizons (Switch 1) |
+| 04006F8002326000 | Animal Crossing: New Horizons - Nintendo Switch 2 Edition |
 | 01001F5010DFA000 | Pokémon Legends: Arceus (Switch 1) |
 | 01006A800016E000 | Super Smash Bros. Ultimate (Switch 1) |
 | 01003BC0000A0000 | Splatoon 2 (US) |
@@ -87,14 +89,61 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0100C3601518C000 | Sid Meier's Civilization VII (Switch 1) |
 | 0100DCA0064A6000 | Luigi's Mansion 3 (Switch 1) |
 | 04009B802881A000 | Mewgenics |
+| 040012F028BC2000 | The Witcher 3: Wild Hunt - Remastered |
 | 0100B3F000BE2000 | Pokkén Tournament DX (Switch 1) |
 | 0100B76027538000 | Unicorn Academy: Island of Magic (Switch 1) |
+| 0100DC70174E0000 | Paradigm Paradox (Switch 1) |
+| 0100F5E0177AC000 | Doraemon Story of Seasons: Friends of the Great Kingdom (Switch 1) |
+| 04008BE0262BC000 | Final Fantasy VII Rebirth |
 | 0400F5802371E000 | ELDEN RING Tarnished Edition |
 | 0400CA902660C000 | Devil May Cry 5 |
 | 0400A58024718000 | Resident Evil Requiem |
 | 04008C6024BB4000 | The Elder Scrolls V: Skyrim Anniversary Edition |
+| 0400341027E14000 | Stellar Blade Complete Edition |
+| 0400C76024710000 | PRAGMATA |
+| 04000470212CE000 | Kunitsu-Gami: Path of the Goddess |
+| 040094B02455C000 | MOUSE: P.I. For Hire |
+| 0100000000010000 | Super Mario Odyssey (Switch 1) |
+| 010049900F546000 | Super Mario 3D All-Stars (Switch 1) |
+| 010049900F546002 | Super Mario Sunshine in Super Mario 3D All-Stars (Switch 1) |
+| 0100A00019DE0000 | Hades II |
 | 0100000000001000 | HOME Menu |
 | 0100000000001009 | Mii editor applet |
+| 01008EC006BE2000 | Art of Balance (Switch 1) |
+| 0100755004608000 | Arcade Archives MARIO BROS. (Switch 1) |
+| 0400D1E0237CC000 | Monster Hunter Stories 3: Twisted Reflection |
+| 0100A3D008C5C000 | Pokémon Scarlet (Switch 1) |
+| 0400A3D008C5C000 | Pokémon Scarlet - Nintendo Switch 2 Edition |
+| 010028600EBDA000 | Super Mario 3D World + Bowser's Fury (Switch 1) |
+| 0100559011740000 | Monster Hunter Rise (Switch 1) |
+| 0100F3400A432000 | Toki (Switch 1) |
+| 01009EA00B714000 | Horizon Chase Turbo (Switch 1) |
+| 0400000000010000 | Super Mario Odyssey - Nintendo Switch 2 Edition |
+| 0100D2F00D5C0000 | Nintendo Switch Sports (Switch 1) |
+| 01005AC025FDC000 | 70s-style Robot Anime Geppy-X (Switch 1) |
+| 0400DCD01F306000 | Mina the Hollower |
+| 01002C9022770000 | Trails in the Sky 1st Chapter (Switch 1) |
+| 04007EF00011E001 | The Legend of Zelda: Breath of the Wild - Nintendo Switch 2 Edition |
+| 01001AE005166000 | Worms W.M.D (Switch 1) |
+| 010054400D2E6000 | SEGA AGES Virtua Racing (Switch 1) |
+| 01001CC00FA1A000 | Hatsune Miku: Project DIVA Mega Mix (Switch 1) |
+| 01008F701C074000 | Sonic Superstars (Switch 1) |
+| 01006F900BF8E000 | Everybody 1-2-Switch! (Switch 1) |
+| 0400617024E42000 | DYNASTY WARRIORS: ORIGINS |
+| 04009360204A8000 | Wo Long: Fallen Dynasty Complete Edition |
+| 0400208024DFE000 | MY HERO ACADEMIA: All's Justice |
+| 01007CD01FAE0000 | BAKERU (Switch 1) |
+| 010027502A090000 | SUNSOFT is Back! 2 (Switch 1) |
+| 0100704020A44000 | Arcade Archives THE OUTFOXIES (Switch 1) |
+| 0100CE60261E4000 | Arcade Archives QUESTER (Switch 1) |
+| 010046F022B3A000 | Arcade Archives RIDGE RACER (Switch 1) |
+| 010011C028A2A000 | Arcade Archives RIDGE RACER 2 (Switch 1) |
+| 01004C3025908000 | Arcade Archives MIDNIGHT LANDING (Switch 1) |
+| 01006BF025E36000 | Arcade Archives BOMB JACK TWIN (Switch 1) |
+| 0100EB6025964000 | Arcade Archives TOP SPEED (Switch 1) |
+| 04008150213A2000 | Assassin's Creed Shadows |
+| 010075D026910000 | Poppy Playtime: Chapter 5 (Switch 1) |
+| 0100A2902051A000 | Poppy Playtime: Chapter 4 (Switch 1) |
 
 Add ids here when a report identifies a new game.
 
@@ -118,7 +167,7 @@ $PY -I C:/lx/src/tools/nx2/debug_mcp.py --server 127.0.0.1:6545 --call '{"method
 $PY -I C:/lx/src/tools/nx2/debug_mcp.py --server 127.0.0.1:6545 --call '{"method":"screenshot"}' --out C:/Users/Zortos/.capy/work/lichii-debug/shot.png
 ```
 
-Methods: `status`, `frame_times` (`seconds`, `refresh_hz`), `screenshot`, `log_tail` (`after`, `contains`), `log_filter`, `capture_frame` (a frame dump, taken now; `sampled`, `index`), `capture_image`, `capture_bundle` (the Report a Bug zip, see `docs/nx2/bug-bundle.md`), `reject_shaders` (`EDEN_NX2_REJECT_HASH` at runtime; `"reject": false` restores), `trace_record` (a GPU trace; `seconds`, `presents`, `path`), `trace_stop`, `trace_status`, `render_follower` (`on`: post draws to GPURender or not, live), `host_timing` (`stats`), `sample` (host thread profiler, Windows only), `read_memory`, `search_memory` and `read_gpu_memory` (read only), `input` and `input_sequence` (buttons and sticks; only when the owner has put the controller down), `speed_limit` (`on`; `--call` only). Without `--call` the script is a stdio MCP server. See `docs/nx2/debug-mcp.md` for parameters.
+Methods: `status`, `frame_times` (`seconds`, `refresh_hz`), `frame_history` (the exact time of each present; `first_present`, `last_present`, `session`), `screenshot`, `log_tail` (`after`, `contains`), `log_filter`, `capture_frame` (a frame dump, taken now; `sampled`, `index`), `capture_image`, `capture_bundle` (the Report a Bug zip, see `docs/nx2/bug-bundle.md`), `reject_shaders` (`EDEN_NX2_REJECT_HASH` at runtime; `"reject": false` restores), `trace_record` (a GPU trace; `seconds`, `presents`, `path`), `trace_stop`, `trace_status`, `render_follower` (`on`: post draws to GPURender or not, live), `host_timing` (`stats`), `sample` (host thread profiler, Windows only), `read_memory`, `search_memory` and `read_gpu_memory` (read only), `input`, `input_sequence` and `input_replay` (buttons and sticks, by frames or, for `input_replay`, by seconds; only when the owner has put the controller down), `speed_limit` (`on`; `--call` only). Without `--call` the script is a stdio MCP server. See `docs/nx2/debug-mcp.md` for parameters.
 
 - Try a live experiment (screenshot, `reject_shaders` A/B, `capture_frame`, `log_tail`) before asking the owner for a new build or shortcut.
 - Use full 16-hex-digit hashes; shorter ones are refused.
@@ -152,10 +201,11 @@ GPU traces, shader caches, shader and RADV dumps, macro captures and bug bundles
 - Hard fixes (emulation, shaders, GPU): the current GPT Astra at high reasoning.
 - When an Astra subagent can't find the cause, switch that subagent to the current Claude Opus at high reasoning.
 - The main thread (Opus) orchestrates and reviews.
+- Don't wait for a GitHub run in a shell loop (`gh run watch`, `sleep`): the machine stays awake and is paid for until it ends. Checks on your own pull request wake you, so end the turn. For any other run, subscribe to its branch's `workflow_run` event.
 
 ## Builds
 
-- Cloud machines build with clang and Ninja for compile and unit-test checks.
+- On a cloud machine, build with `tools/dev-build.sh [target...]` (`tests` by default). It installs what is missing and uses GCC 13, as CI does, with a compiler cache that all checkouts on the machine share. Give a check with clang its own folder: `CC=clang-19 CXX=clang++-19 BUILD_DIR=<dir>`. Ubuntu's default clang 18 can't build nx2.
 - The build the owner tests runs on the owner's Windows PC (DESKTOP-4UD89UT, Ryzen 9 5900X), built with clang using 12 jobs (`cmake --build <dir> --parallel 12`).
 - On the PC the toolchain is clang-cl (LLVM 22) with the VS 2022 SDK, Qt 6.8.3 in `C:/lx/qt`, Ninja and sccache. Source is `C:/lx/src`, the persistent build dir is `C:/lx/build`, and `C:/lx/configure.sh` holds the configure flags. Build and package a fix with one command: `bash C:/lx/build-fix.sh <branch> <build-name> "<Game> - <fix>" ["ENV=VAL ..."] ["log filter"]`.
 - Every round of fixes gets one debug build on that PC in `C:\Users\Zortos\.capy\work\lichii-debug\<build>\` and a desktop shortcut `Lichii Debug - <Game> - <fix>` that launches it with the owner's existing user data and keeps the log next to the build, so the owner can run it and send the log back.
@@ -164,4 +214,4 @@ GPU traces, shader caches, shader and RADV dumps, macro captures and bug bundles
 ## Toggles and merging
 
 - Experiment switches (env flags that pick between candidate fixes) never merge to nx2. A proven fix ships as unconditional behaviour, and a disproven one is dropped.
-- Diagnostic tools (frame dump, `EDEN_NX2_REJECT_HASH`, traces, the debug server) stay in nx2, off unless their variable is set.
+- Diagnostic tools (frame dump, `EDEN_NX2_REJECT_HASH`, traces, the debug server) stay in nx2, off unless their variable is set. Exceptions: the stall recording and the bad command report are always on, but not in stable builds.

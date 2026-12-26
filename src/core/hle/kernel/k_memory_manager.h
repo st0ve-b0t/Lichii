@@ -345,7 +345,9 @@ private:
     friend class KMemoryManagerTestAccess;
     static thread_local size_t* continuous_allocation_failure_countdown;
 
-    void MarkUsed(KPhysicalAddress address, size_t num_pages);
+    [[nodiscard]] bool MarkUsed(KPhysicalAddress address, size_t num_pages);
+    [[nodiscard]] size_t UncommittedBytes(KPhysicalAddress address, size_t num_pages) const;
+    [[nodiscard]] bool HasCommitRoom(size_t bytes) const;
     void MarkDirty(KPhysicalAddress address, size_t num_pages);
 
     Impl& GetManager(KPhysicalAddress address) {

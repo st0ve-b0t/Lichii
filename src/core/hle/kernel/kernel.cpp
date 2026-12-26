@@ -7,6 +7,7 @@
 #include <atomic>
 #include <bitset>
 #include <condition_variable>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <thread>
@@ -100,9 +101,37 @@ struct KernelCore::Impl {
         global_object_list_container.emplace(kernel);
         global_scheduler_context.emplace(kernel);
 
+        const int exceptions = std::uncaught_exceptions();
+        SCOPE_EXIT {
+            if (std::uncaught_exceptions() > exceptions) {
+                // A second exception leaving here would end the program before the first is shown.
+                try {
+                    AbortInitialization(kernel);
+                } catch (...) {
+                    LOG_CRITICAL(Kernel, "Undoing the failed kernel start failed too");
+                }
+            }
+        };
+
         // Derive the initial memory layout from the emulated board
         Init::InitializeSlabResourceCounts(kernel);
         DeriveInitialMemoryLayout();
+        if (!CommitKernelMemory()) {
+            // The slab heaps below write straight into these regions. There is no retry: a boot
+            // that started on memory the host would not commit would only fail later and worse,
+            // so undo what was set up and let the caller report the failure. Only the timer, the
+            // object list container, the scheduler context and the layout exist yet, so this is
+            // undone here rather than by AbortInitialization, which needs the cores and
+            // schedulers made below. The timer and the object list container are finalized as
+            // Shutdown does; the timer first, since its callback takes the scheduler lock.
+            hardware_timer->Finalize();
+            hardware_timer.reset();
+            global_object_list_container->Finalize();
+            global_object_list_container.reset();
+            global_scheduler_context.reset();
+            memory_layout.reset();
+            R_THROW(ResultOutOfMemory);
+        }
         Init::InitializeSlabHeaps(system, *memory_layout);
 
         // Initialize kernel memory and resources.
@@ -131,7 +160,9 @@ struct KernelCore::Impl {
     }
 
     void AbortInitialization(KernelCore& kernel) {
-        system.CoreTiming().UnscheduleEvent(preemption_event);
+        if (preemption_event) {
+            system.CoreTiming().UnscheduleEvent(preemption_event);
+        }
         // Shutdown closes each core's main and idle thread (main_threads, idle_threads).
         Shutdown(kernel);
         global_scheduler_context.reset();
@@ -156,13 +187,21 @@ struct KernelCore::Impl {
         process_list.clear();
     }
 
-    void Shutdown(KernelCore& kernel) {
+    bool Shutdown(KernelCore& kernel, std::chrono::nanoseconds limit = std::chrono::seconds{5}) {
         is_shutting_down.store(true, std::memory_order_relaxed);
         SCOPE_EXIT {
             is_shutting_down.store(false, std::memory_order_relaxed);
         };
 
         CloseServices();
+
+        // Threads that exited finish their termination on the worker thread, which uses all that is
+        // freed below. The cores have stopped, so no thread can exit from here on.
+        shutdown_pending = !worker_task_manager.WaitForTasks(limit);
+        if (shutdown_pending) {
+            LOG_ERROR(Kernel, "A thread that exited doesn't finish, so the kernel stays up");
+            return false;
+        }
 
         if (application_process) {
             // A process still referenced here is never finalized, so its memory stays mapped in
@@ -265,6 +304,8 @@ struct KernelCore::Impl {
         std::scoped_lock lk{server_lock};
         services_closed = false;
         guest_services = 0;
+        starting_services.clear();
+        return true;
     }
 
     void CloseServices() {
@@ -810,6 +851,35 @@ struct KernelCore::Impl {
                                                          linear_region_start);
     }
 
+    /// The guest memory section only reserves its pages on Windows. The kernel writes its own
+    /// regions (code, slab heaps, page table heap, pool management) without allocating them from a
+    /// pool: commit everything outside the user pools now. The pools commit as they hand pages out.
+    /// Returns false if any region could not be committed; the kernel must not start on it.
+    bool CommitKernelMemory() {
+        auto& buffer = system.DeviceMemory().buffer;
+        size_t committed = 0;
+        for (const auto& region : memory_layout->GetPhysicalMemoryRegionTree()) {
+            if (!region.IsDerivedFrom(KMemoryRegionType_Dram) ||
+                region.IsDerivedFrom(KMemoryRegionType_DramUserPool)) {
+                continue;
+            }
+            const u64 begin = region.GetAddress() - Core::DramMemoryMap::Base;
+            const u64 end = (std::min<u64>)(begin + region.GetSize(), buffer.BackingSize());
+            if (begin >= end) {
+                continue;
+            }
+            if (!buffer.CommitBacking(begin, end - begin)) {
+                LOG_CRITICAL(Kernel, "Failed to commit kernel memory region {:#x}+{:#x}",
+                             region.GetAddress(), region.GetSize());
+                return false;
+            }
+            committed += end - begin;
+        }
+        LOG_INFO(Kernel, "Committed {} MiB of kernel memory outside the user pools",
+                 committed >> 20);
+        return true;
+    }
+
     void InitializeMemoryLayout() {
         // Initialize the memory manager.
         memory_manager.emplace(system);
@@ -881,7 +951,10 @@ struct KernelCore::Impl {
     /// its server). Guarded by server_lock.
     std::vector<std::unique_ptr<Service::ServerManager>> refused_servers;
     u32 guest_services{}; ///< On the guest cores and not returned yet, guarded by server_lock
-    std::condition_variable guest_services_changed;
+    /// The threads of those that did not reach RunServer yet, guarded by server_lock
+    ::Common::unordered_set<const KThread*> starting_services;
+    u32 host_services{}; ///< On host threads and not returned yet, guarded by server_lock
+    std::condition_variable services_changed;
 
     std::array<std::optional<Kernel::PhysicalCore>, Core::Hardware::NUM_CPU_CORES> cores;
 
@@ -923,6 +996,7 @@ struct KernelCore::Impl {
 
     bool is_multicore{};
     std::atomic_bool is_shutting_down{};
+    bool shutdown_pending{};
     u32 single_core_thread_id{};
 
     std::array<u64, Core::Hardware::NUM_CPU_CORES> svc_ticks{};
@@ -951,19 +1025,41 @@ Result KernelCore::Initialize() {
     return result;
 }
 
-void KernelCore::Shutdown() {
-    impl->Shutdown(*this);
+bool KernelCore::Shutdown() {
+    return impl->Shutdown(*this);
+}
+
+bool KernelCore::FinishShutdown() {
+    return !impl->shutdown_pending || impl->Shutdown(*this, {});
 }
 
 void KernelCore::CloseServices() {
     impl->CloseServices();
 }
 
+void KernelCore::WaitForStartingServices() {
+    using namespace std::chrono_literals;
+    std::unique_lock lk{impl->server_lock};
+    if (!impl->services_changed.wait_for(lk, 2s, [&] { return impl->starting_services.empty(); })) {
+        LOG_WARNING(Kernel, "{} services did not start before the shutdown",
+                    impl->starting_services.size());
+    }
+}
+
 void KernelCore::WaitForGuestServices() {
     using namespace std::chrono_literals;
     std::unique_lock lk{impl->server_lock};
-    if (!impl->guest_services_changed.wait_for(lk, 2s, [&] { return impl->guest_services == 0; })) {
+    if (!impl->services_changed.wait_for(lk, 2s, [&] { return impl->guest_services == 0; })) {
         LOG_WARNING(Kernel, "{} services did not return at shutdown", impl->guest_services);
+    }
+}
+
+void KernelCore::WaitForHostServices() {
+    using namespace std::chrono_literals;
+    std::unique_lock lk{impl->server_lock};
+    if (!impl->services_changed.wait_for(lk, 2s, [&] { return impl->host_services == 0; })) {
+        LOG_WARNING(Kernel, "{} services on host threads did not return at shutdown",
+                    impl->host_services);
     }
 }
 
@@ -1105,6 +1201,9 @@ void KernelCore::RunServer(std::unique_ptr<Service::ServerManager>&& server_mana
     bool refused = false;
     {
         std::scoped_lock lk{impl->server_lock};
+        if (impl->starting_services.erase(GetCurrentThreadPointer(*this)) != 0) {
+            impl->services_changed.notify_all();
+        }
         if (impl->is_shutting_down || impl->services_closed) {
             refused = true;
         } else {
@@ -1153,7 +1252,7 @@ void KernelCore::RegisterHostThread(KThread* existing_thread) {
     }
 }
 
-static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process, std::string&& thread_name, std::function<void()>&& func) {
+static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process, std::string&& thread_name, std::function<void()>&& func, std::shared_ptr<void> running = {}) {
     // Reserve a new thread from the process resource limit.
     KScopedResourceReservation thread_reservation(kernel, process, LimitableResource::ThreadCountMax);
     ASSERT(thread_reservation.Succeeded());
@@ -1168,7 +1267,7 @@ static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process, std
     // Register the thread.
     KThread::Register(kernel, thread);
 
-    return std::jthread([&kernel, thread, thread_name_{std::move(thread_name)}, func_{std::move(func)}] {
+    return std::jthread([running_{std::move(running)}, &kernel, thread, thread_name_{std::move(thread_name)}, func_{std::move(func)}] {
         // Set the thread name.
         Common::SetCurrentThreadName(thread_name_.c_str());
 
@@ -1199,8 +1298,21 @@ std::jthread KernelCore::RunOnHostCoreProcess(std::string&& process_name,
     // Register the new process.
     KProcess::Register(*this, process);
 
+    // Counted until the thread is done with the kernel.
+    {
+        std::scoped_lock lk{impl->server_lock};
+        ++impl->host_services;
+    }
+    std::shared_ptr<void> running{impl.get(), [](void* kernel_impl) {
+                                      auto& state = *static_cast<Impl*>(kernel_impl);
+                                      std::scoped_lock lk{state.server_lock};
+                                      --state.host_services;
+                                      state.services_changed.notify_all();
+                                  }};
+
     // Run the host thread.
-    return RunHostThreadFunc(*this, process, std::move(process_name), std::move(func));
+    return RunHostThreadFunc(*this, process, std::move(process_name), std::move(func),
+                             std::move(running));
 }
 
 std::jthread KernelCore::RunOnHostCoreThread(std::string&& thread_name,
@@ -1240,8 +1352,9 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
     auto run = [this, func_ = std::move(func)] {
         func_();
         std::scoped_lock lk{impl->server_lock};
+        impl->starting_services.erase(GetCurrentThreadPointer(*this));
         --impl->guest_services;
-        impl->guest_services_changed.notify_all();
+        impl->services_changed.notify_all();
     };
 
     // Initialize the thread.
@@ -1254,6 +1367,11 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
 
     // Register the new thread.
     KThread::Register(*this, thread);
+
+    {
+        std::scoped_lock lk{impl->server_lock};
+        impl->starting_services.insert(thread);
+    }
 
     // Begin running the thread.
     ASSERT(R_SUCCEEDED(thread->Run(*this)));

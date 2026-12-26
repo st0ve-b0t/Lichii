@@ -29,10 +29,12 @@ class RasterizerVulkan;
 class WindowAdaptPass final {
 public:
     explicit WindowAdaptPass(const Device& device, VkFormat frame_format, vk::Sampler&& sampler,
-                             vk::ShaderModule&& fragment_shader);
+                             vk::ShaderModule&& fragment_shader,
+                             vk::ShaderModule&& reduce_shader = {});
     ~WindowAdaptPass();
 
-    /// Draws the layers into framebuffer, each converted to the encoding output.
+    /// Draws the layers into framebuffer, each converted to the encoding output. A layer that asks
+    /// for it (Layer::ConfigureDraw) is drawn with the reduce shader.
     void Draw(const Device& device, RasterizerVulkan& rasterizer, Scheduler& scheduler, size_t image_index,
               std::list<Layer>& layers, std::span<const Tegra::FramebufferConfig> configs,
               const Layout::FramebufferLayout& layout, VkFramebuffer framebuffer,
@@ -42,21 +44,27 @@ public:
     VkRenderPass GetRenderPass();
 
 private:
+    struct Pipelines {
+        vk::Pipeline opaque;
+        vk::Pipeline premultiplied;
+        vk::Pipeline coverage;
+    };
+
     void CreateDescriptorSetLayout(const Device& device);
     void CreatePipelineLayout(const Device& device);
     void CreateVertexShader(const Device& device);
     void CreateRenderPass(const Device& device, VkFormat frame_format);
-    void CreatePipelines(const Device& device);
+    Pipelines CreatePipelines(const Device& device, vk::ShaderModule& shader);
 
     vk::DescriptorSetLayout descriptor_set_layout;
     vk::PipelineLayout pipeline_layout;
     vk::Sampler sampler;
     vk::ShaderModule vertex_shader;
     vk::ShaderModule fragment_shader;
+    vk::ShaderModule reduce_shader;
     vk::RenderPass render_pass;
-    vk::Pipeline opaque_pipeline;
-    vk::Pipeline premultiplied_pipeline;
-    vk::Pipeline coverage_pipeline;
+    Pipelines pipelines;
+    Pipelines reduce_pipelines;
 };
 
 } // namespace Vulkan

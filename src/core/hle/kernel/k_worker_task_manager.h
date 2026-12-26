@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <chrono>
+
 #include "common/common_types.h"
 #include "common/thread_worker.h"
 
@@ -20,6 +22,11 @@ public:
     KWorkerTaskManager();
 
     static void AddTask(KernelCore& kernel, WorkerType type, KWorkerTask* task);
+
+    /// Waits for at most `limit`. Returns whether the tasks are done.
+    bool WaitForTasks(std::chrono::nanoseconds limit) {
+        return m_waiting_thread.WaitForRequestsFor(limit);
+    }
 
 private:
     void AddTask(KernelCore& kernel, KWorkerTask* task);

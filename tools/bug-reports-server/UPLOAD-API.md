@@ -108,7 +108,8 @@ One request, at most 16 KiB, without a ZIP. The key works as in `POST /v1/report
   "state": "running",
   "hardware": { "cpu": "AMD Ryzen 5 5600", "memory_gib": 16, "gpu": "NVIDIA GeForce RTX 3060", "gpu_driver": "621.47.0.0", "gpu_api": "1.4.312" },
   "failure": { "code": "0xc0000005", "where": "", "thread": "GPU", "frames": [{ "module": "lichii.exe", "offset": "0x1c4e7a2" }] },
-  "settings": { "use_vsync": 2, "mesh_shaders": false }
+  "settings": { "use_vsync": 2, "mesh_shaders": false },
+  "memory": { "pc_limit_mib": 46080, "pc_left_mib": 430, "pc_lichii_mib": 26973, "graphics_used_mib": 7801, "graphics_available_mib": 8064, "refused_graphics_kib": 65536 }
 }
 ```
 
@@ -116,6 +117,18 @@ One request, at most 16 KiB, without a ZIP. The key works as in `POST /v1/report
 - `failure.code` of a `device_lost` is empty, or `queries_missing` when query results never came and no driver call returned the loss.
 - A frame's module is `guest` for the game's own code. There are at most 64 frames.
 - `build.id` is the program's build ID. It can be empty.
+- `memory` is optional, and so is each number in it. A value the app doesn't know is left out, never 0. All are whole numbers.
+
+  | Number | Meaning |
+  |---|---|
+  | `pc_limit_mib`, `pc_left_mib` | PC memory in all and what was left of it, RAM and page file (swap) together. The limit is a multiple of 1024 |
+  | `pc_lichii_mib` | PC memory that Lichii used, with the game's |
+  | `graphics_used_mib`, `graphics_available_mib` | Graphics memory that Lichii used, and all that it may use. The second is a multiple of 128 |
+  | `refused_pc_kib`, `refused_graphics_kib` | The size of a request that was refused, by the memory it was for |
+
+  The two multiples are there because an exact size that never changes could tell a PC from others.
+- `graphics_start` is optional, and only for a `launch_failed` with the code `video_core`: `{ "error": "VK_ERROR_INITIALIZATION_FAILED", "cards": 0 }`. `error` is the name of the Vulkan error and `cards` the number of graphics cards that were found. Each can be missing.
+- Builds from before `memory` and `graphics_start` send neither. A server from before them refuses a report that has one, so update the server first.
 - A setting is a switch or a number. Any other field, any free text and any build that isn't published is refused with **400** `invalid_request`: see `automatic.go` for the exact form of each value.
 - **201** or, for a repeated request with the same key and body, **200**: `{ "id", "state": "received", "delete_after" }`. The same key with another body gives **409** `key_reused`.
 - An address can send 10 an hour and 20 a day, apart from its limit for other reports. Past `BUGREPORTS_AUTOMATIC_PER_DAY` for all senders together, the answer is **503** `not_accepting` until midnight UTC.

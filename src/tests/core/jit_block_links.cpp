@@ -77,6 +77,63 @@ public:
 
 } // Anonymous namespace
 
+#if defined(__x86_64__) || defined(_M_X64)
+TEST_CASE("JIT: compact exit stubs count equally in near and far code",
+          "[jit][jit_block_links][jit_code_bytes]") {
+    if (!A64::MakeSharedCodeCache()) {
+        SKIP("This x64 backend configuration disables far code");
+    }
+
+    const auto extra_stub_bytes = [](bool far_code) {
+        CAPTURE(far_code);
+        LinkEnv env;
+        ExclusiveMonitor monitor{1};
+        A64::UserConfig::Counters counts{};
+        A64::UserConfig config{};
+        config.callbacks = &env;
+        config.global_monitor = &monitor;
+        config.enable_cycle_counting = false;
+        config.halt_check_on_back_edges = true;
+        config.compact_block_exits = true;
+        config.far_code = far_code;
+        config.counters = &counts;
+        A64::Jit jit{config};
+        env.jit = &jit;
+
+        const auto measure = [&](u64 second_target) {
+            CAPTURE(second_target);
+            env.code[0x1000] = Branch(0x1000, 0x2000);
+            env.code[0x1100] = Branch(0x1100, second_target);
+            const auto compiled = counts.blocks_compiled;
+            // Compile both SVC targets first. Only the last branch can need an extra stub.
+            for (const u64 pc : {0x2000U, 0x2100U, 0x1000U, 0x1100U}) {
+                jit.SetPC(pc);
+                jit.Run();
+            }
+            REQUIRE(counts.blocks_compiled == compiled + 4);
+            // Four tiny blocks fit in one page. The prelude and split-cache gap do not.
+            REQUIRE(counts.code_bytes > 0);
+            REQUIRE(counts.code_bytes < 4096);
+            return counts.code_bytes;
+        };
+
+        const auto shared = measure(0x2000);
+        jit.ClearCache();
+        const auto distinct = measure(0x2100);
+        jit.ClearCache();
+        const auto repeated = measure(0x2000);
+        REQUIRE(counts.cache_clears == 2);
+        REQUIRE(repeated == shared);
+        REQUIRE(distinct > shared);
+        return distinct - shared;
+    };
+
+    const auto inline_bytes = extra_stub_bytes(false);
+    const auto far_bytes = extra_stub_bytes(true);
+    REQUIRE(far_bytes == inline_bytes);
+}
+#endif
+
 TEST_CASE("JIT: a block linked to another follows the target when it is recompiled",
           "[jit][jit_block_links]") {
     LinkEnv env;

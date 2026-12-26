@@ -22,8 +22,8 @@ FORMAT = "lichii-bug-bundle"
 MAX_ENTRIES = 20000
 MAX_UNPACKED = 2 * 2**30
 SHADER_LISTS = ("frame/shaders/shaders.jsonl", "shaders/shaders.jsonl")
-FILES = ("activity.json", "threads-host.txt", "threads-guest.txt", "events.txt", "memory.json",
-         "refused_shaders.json", "settings.txt", "system.json", "mods.json", "mod_files.json", "frame_times.json",
+FILES = ("activity.json", "threads-host.txt", "threads-guest.txt", "stalls.txt", "events.txt",
+         "memory.json", "refused_shaders.json", "settings.txt", "system.json", "mods.json", "mod_files.json", "frame_times.json",
          "frame_history.json", "README.md")
 
 

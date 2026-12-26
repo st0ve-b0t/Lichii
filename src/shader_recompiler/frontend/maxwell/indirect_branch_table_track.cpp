@@ -26,13 +26,15 @@ union Encoding {
 // offset around to the top of the address space, which still compares above the start.
 struct WalkPosition {
     Location pos;
+    u32& reads_left;
     bool exhausted{false};
 };
 
 template <typename Callable>
 std::optional<u64> Track(Environment& env, Location block_begin, WalkPosition& walk,
                          Callable&& func) {
-    while (!walk.exhausted && walk.pos >= block_begin) {
+    while (!walk.exhausted && walk.pos >= block_begin && walk.reads_left != 0) {
+        --walk.reads_left;
         const u64 insn{env.ReadInstruction(walk.pos.Offset())};
         const Location read{walk.pos};
         --walk.pos;
@@ -71,7 +73,8 @@ std::optional<u64> TrackIMNMX(Environment& env, Location block_begin, WalkPositi
 } // Anonymous namespace
 
 std::optional<IndirectBranchTableInfo> TrackIndirectBranchTable(Environment& env, Location brx_pos,
-                                                                Location block_begin) {
+                                                                Location block_begin,
+                                                                u32& reads_left) {
     const u64 brx_insn{env.ReadInstruction(brx_pos.Offset())};
     const Opcode brx_opcode{Decode(brx_insn)};
     if (brx_opcode != Opcode::BRX && brx_opcode != Opcode::JMX) {
@@ -80,7 +83,7 @@ std::optional<IndirectBranchTableInfo> TrackIndirectBranchTable(Environment& env
     const IR::Reg brx_reg{Encoding{brx_insn}.src_reg};
     const s32 brx_offset{static_cast<s32>(Encoding{brx_insn}.brx_offset)};
 
-    WalkPosition pos{brx_pos};
+    WalkPosition pos{brx_pos, reads_left};
     const std::optional<u64> ldc_insn{TrackLDC(env, block_begin, pos, brx_reg)};
     if (!ldc_insn) {
         return std::nullopt;

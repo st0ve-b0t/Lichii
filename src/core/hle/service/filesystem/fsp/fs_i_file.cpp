@@ -34,6 +34,8 @@ Result IFile::Read(
     LOG_DEBUG(Service_FS, "called, option={}, offset={:#x}, length={}", option.value, offset,
               size);
 
+    R_UNLESS(size >= 0 && static_cast<u64>(size) <= out_buffer.size(), FileSys::ResultInvalidSize);
+
     // Read the data from the Storage backend
     const ReadTraceScope trace{ReadTraceSource::File, size};
     const Result result =
@@ -50,6 +52,7 @@ Result IFile::Write(
     LOG_DEBUG(Service_FS, "called, option={}, offset={:#x}, length={}", option.value, offset,
               size);
 
+    R_UNLESS(size >= 0 && static_cast<u64>(size) <= buffer.size(), FileSys::ResultInvalidSize);
     R_RETURN(backend->Write(offset, buffer.data(), size, option));
 }
 

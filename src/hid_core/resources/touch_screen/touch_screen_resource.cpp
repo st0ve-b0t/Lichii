@@ -18,9 +18,25 @@
 namespace Service::HID {
 constexpr auto GestureUpdatePeriod = std::chrono::nanoseconds{4 * 1000 * 1000}; // (4ms, 1000Hz)
 
-TouchResource::TouchResource(Core::System& system_) : system{system_} {
-    m_set_sys = system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>("set:sys");
+namespace {
+
+/// Stands in for a gesture that an applet must not see. It keeps the sampling number, as a gap would
+/// hang nn::hid::GetGestureStates.
+GestureState IdleGesture(const GestureState& state) {
+    GestureState idle{};
+    idle.sampling_number = state.sampling_number;
+    idle.detection_count = state.detection_count;
+    return idle;
 }
+
+/// The gesture an applet gets to see: an idle one without touch input
+GestureState GestureForApplet(const AruidData& applet_data, const GestureState& state) {
+    return applet_data.flag.enable_touchscreen ? state : IdleGesture(state);
+}
+
+} // namespace
+
+TouchResource::TouchResource(Core::System& system_) : system{system_} {}
 
 TouchResource::~TouchResource() {
     Finalize();
@@ -50,7 +66,9 @@ Result TouchResource::ActivateTouch() {
     }
 
     Set::TouchScreenMode touch_mode{Set::TouchScreenMode::Standard};
-    m_set_sys->GetTouchScreenMode(&touch_mode);
+    const auto set_sys =
+        system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>("set:sys");
+    set_sys->GetTouchScreenMode(&touch_mode);
     default_touch_screen_mode = static_cast<Core::HID::TouchScreenModeForNx>(touch_mode);
 
     global_ref_counter++;
@@ -149,7 +167,13 @@ Result TouchResource::ActivateGesture(u64 aruid, u32 basic_gesture_id) {
         if (gesture_shared.gesture_lifo.buffer_count == 0) {
             touch_data.basic_gesture_id = basic_gesture_id;
 
-            gesture_shared.gesture_lifo.WriteNextEntry(gesture_state);
+            // Start with the last gesture as this applet got it, not with gesture_state: that one
+            // may have been made on another applet, before this one had touch input.
+            GestureState first = gesture_shared.gesture_lifo.ReadCurrentEntry().state;
+            if (first.sampling_number != gesture_state.sampling_number) {
+                first = IdleGesture(gesture_state);
+            }
+            gesture_shared.gesture_lifo.WriteNextEntry(GestureForApplet(*applet_data, first));
         }
     }
 
@@ -509,6 +533,13 @@ void TouchResource::OnTouchUpdate(s64 timestamp) {
 
     std::scoped_lock lock{*shared_mutex};
 
+    // Taking an update uses it up, so take it once for all applets. nn::hid::GetGestureStates
+    // starts over until the sampling numbers are consecutive, and hangs if an applet missed one.
+    const bool has_gesture = gesture_ref_counter != 0 && gesture_handler.NeedsUpdate();
+    if (has_gesture) {
+        gesture_handler.UpdateGestureState(gesture_state, timestamp);
+    }
+
     for (std::size_t aruid_index = 0; aruid_index < AruidIndexMax; aruid_index++) {
         const auto* applet_data = applet_resource->GetAruidDataByIndex(aruid_index);
         TouchAruidData& data = aruid_data[aruid_index];
@@ -523,15 +554,10 @@ void TouchResource::OnTouchUpdate(s64 timestamp) {
             data.aruid = applet_data->aruid;
         }
 
-        if (gesture_ref_counter != 0) {
-            if (!applet_data->flag.enable_touchscreen) {
-                gesture_state = {};
-            }
-            if (gesture_handler.NeedsUpdate()) {
-                gesture_handler.UpdateGestureState(gesture_state, timestamp);
-                auto& gesture_shared = applet_data->shared_memory_format->gesture;
-                gesture_shared.gesture_lifo.WriteNextEntry(gesture_state);
-            }
+        if (has_gesture) {
+            auto& gesture_shared = applet_data->shared_memory_format->gesture;
+            gesture_shared.gesture_lifo.WriteNextEntry(
+                GestureForApplet(*applet_data, gesture_state));
         }
 
         if (touch_ref_counter != 0) {

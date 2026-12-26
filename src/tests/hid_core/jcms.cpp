@@ -128,8 +128,8 @@ TEST_CASE("JCMS handles select one hand of one player", "[hid][jcms]") {
     TransferMemory memory;
     JcmsPublisher publisher;
     JcmsInputs inputs{};
-    REQUIRE(GetJcmsRingIndex(0x001) == 2);
-    REQUIRE(GetJcmsRingIndex(0x101) == 3);
+    REQUIRE(GetJcmsRingIndex(0x001) == 2U);
+    REQUIRE(GetJcmsRingIndex(0x101) == 3U);
     REQUIRE_FALSE(publisher.SetStarted(0x008, true));
     REQUIRE_FALSE(publisher.SetStarted(0x020, true));
     REQUIRE_FALSE(publisher.SetStarted(0x200, true));

@@ -5,8 +5,12 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <queue>
+#include <span>
+#include <type_traits>
 
 #include "common/nx2_activity.h"
 #include "common/swap.h"
@@ -47,6 +51,17 @@ namespace Service::AM {
 class IStorage;
 
 namespace Frontend {
+
+/// Reads an argument from what the game stored, starting at offset. The game picks the size of the
+/// storage: what it left out reads as the argument's default, and what it added is not read.
+template <typename T>
+void ReadArgument(T& argument, std::span<const u8> data, std::size_t offset = 0) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    argument = T{};
+    if (offset < data.size()) {
+        std::memcpy(&argument, data.data() + offset, (std::min)(data.size() - offset, sizeof(T)));
+    }
+}
 
 class FrontendApplet {
 public:

@@ -14,6 +14,7 @@
 
 #include "audio_core/sink/sink.h"
 #include "common/page_table.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_process.h"

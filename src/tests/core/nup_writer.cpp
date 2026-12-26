@@ -20,6 +20,7 @@
 #include "common/cpu_features.h"
 #include "common/fs/file.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
@@ -42,6 +43,7 @@
 #include "core/loader/deconstructed_rom_directory.h"
 #include "core/loader/nup.h"
 #include "tests/common/host_memory_test_access.h"
+#include "tests/common/restore_eden_path.h"
 #include "tests/core/system_test_context.h"
 
 namespace {

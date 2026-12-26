@@ -448,10 +448,8 @@ void ReverbCommand::Process(const AudioRenderer::CommandListProcessor& processor
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
     for (u32 i = 0; i < parameter.channel_count; i++) {
-        input_buffers[i] = processor.mix_buffers.subspan(inputs[i] * processor.sample_count,
-                                                         processor.sample_count);
-        output_buffers[i] = processor.mix_buffers.subspan(outputs[i] * processor.sample_count,
-                                                          processor.sample_count);
+        input_buffers[i] = processor.GetMixBuffer(inputs[i]);
+        output_buffers[i] = processor.GetMixBuffer(outputs[i]);
     }
 
     auto state_{reinterpret_cast<ReverbInfo::State*>(state)};

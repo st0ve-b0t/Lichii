@@ -192,6 +192,11 @@ struct CPUCaps {
 };
 #endif
 
+#ifdef ARCHITECTURE_x86_64
+/// @returns Whether Linux's list of usable clock sources (available_clocksource) has the TSC.
+[[nodiscard]] bool ListsTsc(std::string_view clock_sources);
+#endif
+
 /// Detects CPU core count
 std::optional<int> GetProcessorCount();
 

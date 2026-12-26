@@ -54,6 +54,13 @@ constexpr u64 MAX_READ = 64 * 1024;
 /// Presented frames one input or input_sequence call holds at most (10 minutes at 60 fps).
 constexpr u64 MAX_INPUT_FRAMES = 36000;
 constexpr size_t MAX_INPUT_STEPS = 1000;
+/// Time one input_replay call holds at most.
+constexpr std::chrono::seconds MAX_REPLAY_TIME{600};
+/// Time input_replay waits after its end for a present, whose npad update releases the input.
+constexpr std::chrono::seconds MAX_RELEASE_WAIT{10};
+/// Presents frame_history leaves unread at the old end of the ring, because presents that arrive
+/// during the read overwrite the oldest times first.
+constexpr u64 HISTORY_MARGIN = 32;
 
 constexpr std::array<std::pair<std::string_view, HID::NpadButton>, 16> INPUT_BUTTONS{{
     {"A", HID::NpadButton::A},         {"B", HID::NpadButton::B},
@@ -189,13 +196,19 @@ void AppendPng(void* context, void* data, int size) {
 
 json Status(ToolState& state, const json& params) {
     const auto window = std::chrono::milliseconds{Param<int>(params, "fps_window_ms", 500, 0, 5000)};
-    const u64 before = g_nx2_present_count.load(std::memory_order_relaxed);
-    const auto begin = std::chrono::steady_clock::now();
+    GuestPresents before = ReadGuestPresents();
+    GuestPresents after = before;
+    auto begin = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - begin < window &&
            !state.stopping.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(20ms);
+        after = ReadGuestPresents();
+        if (after.session != before.session) {
+            // Another game started, and its count restarted: measure that game.
+            before = after;
+            begin = std::chrono::steady_clock::now();
+        }
     }
-    const u64 after = g_nx2_present_count.load(std::memory_order_relaxed);
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     return {
@@ -207,8 +220,9 @@ json Status(ToolState& state, const json& params) {
         {"renderer", IsVulkan() ? "vulkan" : "other"},
         {"powered_on", state.system.IsPoweredOn()},
         {"paused", state.system.IsPaused()},
-        {"presents", after},
-        {"fps", seconds > 0.0 ? static_cast<double>(after - before) / seconds : 0.0},
+        {"session", after.session},
+        {"presents", after.count},
+        {"fps", seconds > 0.0 ? static_cast<double>(after.count - before.count) / seconds : 0.0},
         {"uptime_s", std::chrono::duration<double>(std::chrono::steady_clock::now() - state.start)
                          .count()},
         {"dump_dir", state.dump_directory.generic_string()},
@@ -240,6 +254,26 @@ json FrameTimes(ToolState& state, const json& params) {
     return ReadFrameTimes(before, after, begin_ns, end_ns, refresh_hz);
 }
 
+json FrameHistory(ToolState&, const json& params) {
+    const auto number = [&params](const char* name) -> std::optional<u64> {
+        if (!params.contains(name)) {
+            return std::nullopt;
+        }
+        const json& value = params.at(name);
+        if (!value.is_number_unsigned() || value.get<u64>() == 0) {
+            throw std::runtime_error{fmt::format("{} must be a whole number from 1 on", name)};
+        }
+        return value.get<u64>();
+    };
+    const std::optional<u64> first = number("first_present");
+    const std::optional<u64> last = number("last_present");
+    if (first && last && *first > *last) {
+        throw std::runtime_error{
+            fmt::format("first_present {} is after last_present {}", *first, *last)};
+    }
+    return ReadFrameHistory(first, last, number("session"));
+}
+
 } // Anonymous namespace
 
 json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refresh_hz,
@@ -253,7 +287,7 @@ json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refr
     for (u64 frame = after; frame >= first; --frame) {
         const u64 timestamp =
             g_nx2_present_times_ns[frame % capacity].load(std::memory_order_relaxed);
-        // The counter advances before its store; the slot can also be overwritten during a read.
+        // This read takes no lock: the slot can be overwritten meanwhile.
         if (timestamp < begin_ns || timestamp > end_ns) {
             truncated |= timestamp > end_ns;
             previous = 0;
@@ -319,6 +353,42 @@ json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refr
                                                             (std::min<size_t>)(frames, 10))))},
             {"intervals_ms", std::move(recent)},
             {"truncated", truncated}};
+}
+
+json ReadFrameHistory(std::optional<u64> first_present, std::optional<u64> last_present,
+                      std::optional<u64> session) {
+    const u64 capacity = g_nx2_present_times_ns.size();
+    const GuestPresents now = ReadGuestPresents();
+    if (session && *session != now.session) {
+        throw std::runtime_error{fmt::format(
+            "session {} has ended and its present times are gone; the game now runs session {}",
+            *session, now.session)};
+    }
+    const u64 kept = capacity - HISTORY_MARGIN;
+    const u64 oldest = now.count > kept ? now.count - kept + 1 : 1;
+    const u64 first = (std::max)(first_present.value_or(oldest), oldest);
+    const u64 newest = (std::min)(last_present.value_or(now.count), now.count);
+    std::vector<u64> times;
+    for (u64 present = first; present <= newest; ++present) {
+        times.push_back(g_nx2_present_times_ns[present % capacity].load(std::memory_order_relaxed));
+    }
+    // More presents than the margin during the read, or a new session that restarted the count.
+    const GuestPresents after = ReadGuestPresents();
+    if (after.session != now.session || after.count >= oldest + capacity) {
+        throw std::runtime_error{"the present times were overwritten during the read; ask again"};
+    }
+    const u64 last = first + times.size() - 1;
+    // With no times, last is first - 1 and says nothing about the presents asked for.
+    const bool truncated =
+        times.empty() ? first_present || last_present
+                      : first > first_present.value_or(first) || last < last_present.value_or(last);
+    return {
+        {"session", now.session},
+        {"first_present", first},
+        {"last_present", last},
+        {"times_ns", times},
+        {"truncated", truncated},
+    };
 }
 
 Png CaptureScreenshot(System& system, u32 height, std::chrono::seconds timeout,
@@ -689,12 +759,12 @@ json ReadGpuMemory(ToolState& state, const json& params) {
     return result;
 }
 
-/// The HID resource manager that SyncNpad updates while frame-step input runs. synced is the last
-/// present SyncNpad finished, so RunInput can wait for the release update of its last present.
+/// The HID resource manager that SyncNpad updates while it is installed. synced is the last present
+/// SyncNpad finished, so the input commands can wait for the update that releases their input.
 struct NpadSync {
     std::mutex mutex;
     std::shared_ptr<::Service::HID::ResourceManager> manager;
-    std::atomic<u64> synced{};
+    GuestPresents synced{};
 };
 
 NpadSync& GetNpadSync() {
@@ -702,10 +772,11 @@ NpadSync& GetNpadSync() {
     return sync;
 }
 
-/// g_nx2_present_hook while frame-step input runs: one npad update right after each present's
-/// count. The game reads the newest npad entry, and the 1 ms npad timer writes it, so without
-/// this update the game can read the previous step for one more frame.
-void SyncNpad(u64 present) {
+/// g_nx2_present_hook while frame-step input runs and while input_replay waits for its release:
+/// one npad update right after each present's count. The game reads the newest npad entry, and the
+/// 1 ms npad timer writes it, so without this update the game can read the previous step for one
+/// more frame.
+void SyncNpad(GuestPresents present) {
     NpadSync& sync = GetNpadSync();
     std::shared_ptr<::Service::HID::ResourceManager> manager;
     {
@@ -718,9 +789,52 @@ void SyncNpad(u64 present) {
     }
     std::scoped_lock lock{sync.mutex};
     // Presents from two vi2 sessions can finish out of order.
-    if (present > sync.synced.load(std::memory_order_relaxed)) {
-        sync.synced.store(present, std::memory_order_release);
+    sync.synced = (std::max)(sync.synced, present);
+}
+
+/// The last present of a game session that SyncNpad finished, or 0. A late SyncNpad of an earlier
+/// game does not count: its present numbers can be higher.
+u64 SyncedPresent(u64 session) {
+    NpadSync& sync = GetNpadSync();
+    std::scoped_lock lock{sync.mutex};
+    return sync.synced.session == session ? sync.synced.count : 0;
+}
+
+/// Makes every present from now on update the npad, until RemoveNpadSync. False without HID, when
+/// there is no update to wait for.
+bool InstallNpadSync(System& system) {
+    NpadSync& sync = GetNpadSync();
+    const auto hid_server =
+        system.ServiceManager().GetService<::Service::HID::IHidServer>("hid");
+    {
+        std::scoped_lock lock{sync.mutex};
+        sync.manager = hid_server ? hid_server->GetResourceManager() : nullptr;
+        sync.synced = {};
     }
+    g_nx2_present_hook.store(SyncNpad, std::memory_order_release);
+    return hid_server != nullptr;
+}
+
+void RemoveNpadSync() {
+    g_nx2_present_hook.store(nullptr, std::memory_order_release);
+    NpadSync& sync = GetNpadSync();
+    std::scoped_lock lock{sync.mutex};
+    sync.manager = nullptr;
+}
+
+/// Player 1, or the handheld controller when player 1 is not connected, and its name in results.
+std::pair<HID::EmulatedController*, std::string> PickController(ToolState& state) {
+    auto& hid = state.system.HIDCore();
+    HID::EmulatedController* controller = hid.GetEmulatedController(HID::NpadIdType::Player1);
+    std::string name = "player1";
+    if (!controller->IsConnected()) {
+        controller = hid.GetEmulatedController(HID::NpadIdType::Handheld);
+        name = "handheld";
+    }
+    if (!controller->IsConnected()) {
+        throw std::runtime_error{"neither player 1 nor the handheld controller is connected"};
+    }
+    return {controller, std::move(name)};
 }
 
 /// Holds the steps on player 1 (or the handheld controller when player 1 is not connected) from
@@ -736,40 +850,26 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
         throw std::runtime_error{
             fmt::format("{} frames in total; at most {} per call", total, MAX_INPUT_FRAMES)};
     }
-    auto& hid = state.system.HIDCore();
-    HID::EmulatedController* controller = hid.GetEmulatedController(HID::NpadIdType::Player1);
-    std::string name = "player1";
-    if (!controller->IsConnected()) {
-        controller = hid.GetEmulatedController(HID::NpadIdType::Handheld);
-        name = "handheld";
-    }
-    if (!controller->IsConnected()) {
-        throw std::runtime_error{"neither player 1 nor the handheld controller is connected"};
-    }
+    const auto picked = PickController(state);
+    HID::EmulatedController* const controller = picked.first;
     const int timeout = Param<int>(params, "timeout_s", static_cast<int>(total / 20 + 10), 1, 900);
     // The hook goes in before the first present is picked, so every present of the call gets
     // its npad update, and comes out after the injector.
     NpadSync& sync = GetNpadSync();
-    const auto hid_server =
-        state.system.ServiceManager().GetService<::Service::HID::IHidServer>("hid");
-    {
-        std::scoped_lock lock{sync.mutex};
-        sync.manager = hid_server ? hid_server->GetResourceManager() : nullptr;
-        sync.synced.store(0, std::memory_order_relaxed);
-    }
-    g_nx2_present_hook.store(SyncNpad, std::memory_order_release);
+    const bool has_hid = InstallNpadSync(state.system);
     SCOPE_EXIT {
-        g_nx2_present_hook.store(nullptr, std::memory_order_release);
-        std::scoped_lock lock{sync.mutex};
-        sync.manager = nullptr;
+        RemoveNpadSync();
     };
     // Under the mutex, a present counted between picking start and installing the injector
     // gets its npad update only once the injector is in.
     const auto script = std::make_shared<const std::vector<InputStep>>(steps);
+    u64 session{};
     u64 start{};
     {
         std::scoped_lock lock{sync.mutex};
-        start = g_nx2_present_count.load(std::memory_order_relaxed) + 1;
+        const GuestPresents before = ReadGuestPresents();
+        session = before.session;
+        start = before.count + 1;
         controller->SetInputInjector([script, start] {
             return InputAt(*script, start, g_nx2_present_count.load(std::memory_order_relaxed));
         });
@@ -780,10 +880,14 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
     const auto begin = std::chrono::steady_clock::now();
     const auto deadline = begin + std::chrono::seconds{timeout};
     for (;;) {
-        const u64 now = g_nx2_present_count.load(std::memory_order_relaxed);
+        const GuestPresents presents = ReadGuestPresents();
+        if (presents.session != session) {
+            throw std::runtime_error{"another game started during the input; input released"};
+        }
+        const u64 now = presents.count;
         // Done once the present after the last step has its release update too.
         if (now >= start + total &&
-            (!hid_server || sync.synced.load(std::memory_order_acquire) >= start + total)) {
+            (!has_hid || SyncedPresent(session) >= start + total)) {
             break;
         }
         if (state.stopping.load(std::memory_order_relaxed)) {
@@ -801,9 +905,10 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
         std::this_thread::sleep_for(2ms);
     }
     return {
-        {"controller", name},
+        {"controller", picked.second},
         {"steps", steps.size()},
         {"frames", total},
+        {"session", session},
         {"first_present", start},
         {"elapsed_s",
          std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count()},
@@ -832,6 +937,78 @@ json InputSequence(ToolState& state, const json& params, const ClientGone& clien
     return RunInput(state, steps, params, client_gone);
 }
 
+/// Holds the steps by the clock instead of by presents. The injector stops by itself at the end of
+/// the last step; leaving this function by any path removes it. After the input_replay command of
+/// Fritchii by Frizti (https://github.com/Frizti/Fritchii), changed to take steps in seconds.
+json InputReplay(ToolState& state, const json& params, const ClientGone& client_gone) {
+    const auto script = std::make_shared<const std::vector<TimedInputStep>>(
+        ParseTimedInputSteps(params.at("steps")));
+    const auto picked = PickController(state);
+    HID::EmulatedController* const controller = picked.first;
+    const auto nanoseconds = [](std::chrono::steady_clock::time_point time) {
+        return static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const auto end = start + script->back().end;
+    // Read now: the ring may no longer hold the start when a long replay ends.
+    const GuestPresents before = ReadGuestPresents(nanoseconds(start));
+    // Runs on the threads that read the controller; it only reads its own copies and the clock.
+    controller->SetInputInjector([script, start] {
+        return TimedInputAt(*script, std::chrono::steady_clock::now() - start);
+    });
+    SCOPE_EXIT {
+        controller->SetInputInjector({});
+    };
+    const auto check_session = [&before] {
+        if (ReadGuestPresents().session != before.session) {
+            throw std::runtime_error{"another game started during the replay; input released"};
+        }
+    };
+    const auto wait = [&check_session, &state, &client_gone] {
+        check_session();
+        if (state.stopping.load(std::memory_order_relaxed)) {
+            throw std::runtime_error{"the game is shutting down; input released"};
+        }
+        if (client_gone()) {
+            LOG_INFO(Debug, "Debug server client left during input; input released");
+            throw std::runtime_error{"the client disconnected; input released"};
+        }
+        std::this_thread::sleep_for(2ms);
+    };
+    while (std::chrono::steady_clock::now() < end) {
+        wait();
+    }
+    const GuestPresents played = ReadGuestPresents(nanoseconds(end));
+    // The newest npad entry can still hold the last step. Like RunInput, return once a present has
+    // its release update: any present after the replay, since the injector returns nothing then.
+    const bool has_hid = InstallNpadSync(state.system);
+    SCOPE_EXIT {
+        RemoveNpadSync();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + MAX_RELEASE_WAIT;
+    while (has_hid && SyncedPresent(before.session) <= played.count) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error{
+                fmt::format("no frame was presented within {} s after the replay (paused or "
+                            "loading?); input released",
+                            MAX_RELEASE_WAIT.count())};
+        }
+        wait();
+    }
+    // A game started since the last look has numbers of its own.
+    check_session();
+    return {
+        {"controller", picked.second},
+        {"steps", script->size()},
+        {"session", before.session},
+        {"first_present", before.count + 1},
+        {"last_present", played.count},
+        {"start_ns", nanoseconds(start)},
+        {"end_ns", nanoseconds(end)},
+    };
+}
+
 Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
     const auto handler = [&state](json (*tool)(ToolState&, const json&)) -> Handler {
         return [state, tool](const json& params, const ClientGone&) { return tool(*state, params); };
@@ -844,6 +1021,7 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
     return {
         {"status", handler(Status)},
         {"frame_times", handler(FrameTimes)},
+        {"frame_history", handler(FrameHistory)},
         {"screenshot", handler(Screenshot)},
         {"log_tail", handler(LogTail)},
         {"log_filter", handler(LogFilter)},
@@ -862,6 +1040,7 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
         {"read_gpu_memory", handler(ReadGpuMemory)},
         {"input", waiting(Input)},
         {"input_sequence", waiting(InputSequence)},
+        {"input_replay", waiting(InputReplay)},
     };
 }
 
@@ -1016,24 +1195,25 @@ GuestSearch SearchGuestMemory(Memory::Memory& memory, std::span<const u8> patter
     return search;
 }
 
-InputStep ParseInputStep(const json& step) {
+namespace {
+
+/// The buttons and sticks of a step whose length is under length_key.
+HID::InjectedInput ParseHeldInput(const json& step, std::string_view length_key) {
     if (!step.is_object()) {
         throw std::runtime_error{"a step is an object"};
     }
     for (const auto& [key, value] : step.items()) {
-        if (key != "buttons" && key != "left_stick" && key != "right_stick" && key != "frames") {
+        if (key != "buttons" && key != "left_stick" && key != "right_stick" && key != length_key) {
             throw std::runtime_error{fmt::format(
-                "unknown key \"{}\": want buttons, left_stick, right_stick, frames", key)};
+                "unknown key \"{}\": want buttons, left_stick, right_stick, {}", key, length_key)};
         }
     }
-    InputStep result{.input = {}, .frames = 0};
-    const json& frames = step.at("frames");
-    if (!frames.is_number_integer() || frames.get<s64>() < 1 ||
-        frames.get<u64>() > MAX_INPUT_FRAMES) {
-        throw std::runtime_error{fmt::format("frames must be 1 to {}", MAX_INPUT_FRAMES)};
+    HID::InjectedInput result{};
+    const json buttons = step.value("buttons", json::array());
+    if (!buttons.is_null() && !buttons.is_array()) {
+        throw std::runtime_error{"buttons must be an array"};
     }
-    result.frames = frames.get<u64>();
-    for (const json& button : step.value("buttons", json::array())) {
+    for (const json& button : buttons) {
         const std::string text = button.is_string() ? button.get<std::string>() : button.dump();
         const auto it = std::ranges::find(INPUT_BUTTONS, std::string_view{text},
                                           &std::pair<std::string_view, HID::NpadButton>::first);
@@ -1045,7 +1225,7 @@ InputStep ParseInputStep(const json& step) {
             }
             throw std::runtime_error{fmt::format("unknown button {}: want one of {}", text, names)};
         }
-        result.input.buttons |= it->second;
+        result.buttons |= it->second;
     }
     const auto stick = [&step](const char* key) -> std::optional<HID::AnalogStickState> {
         if (!step.contains(key)) {
@@ -1061,8 +1241,51 @@ InputStep ParseInputStep(const json& step) {
         };
         return HID::AnalogStickState{.x = axis(0), .y = axis(1)};
     };
-    result.input.left = stick("left_stick");
-    result.input.right = stick("right_stick");
+    result.left = stick("left_stick");
+    result.right = stick("right_stick");
+    return result;
+}
+
+} // Anonymous namespace
+
+InputStep ParseInputStep(const json& step) {
+    const HID::InjectedInput input = ParseHeldInput(step, "frames");
+    const json& frames = step.at("frames");
+    if (!frames.is_number_integer() || frames.get<s64>() < 1 ||
+        frames.get<u64>() > MAX_INPUT_FRAMES) {
+        throw std::runtime_error{fmt::format("frames must be 1 to {}", MAX_INPUT_FRAMES)};
+    }
+    return {.input = input, .frames = frames.get<u64>()};
+}
+
+std::vector<TimedInputStep> ParseTimedInputSteps(const json& steps) {
+    if (!steps.is_array() || steps.empty() || steps.size() > MAX_INPUT_STEPS) {
+        throw std::runtime_error{fmt::format("steps must be an array of 1 to {}", MAX_INPUT_STEPS)};
+    }
+    std::vector<TimedInputStep> result;
+    result.reserve(steps.size());
+    std::chrono::nanoseconds end{};
+    for (size_t index = 0; index < steps.size(); ++index) {
+        try {
+            const HID::InjectedInput input = ParseHeldInput(steps[index], "seconds");
+            const json& value = steps[index].at("seconds");
+            const std::chrono::duration<double> length{value.is_number() ? value.get<double>()
+                                                                         : 0.0};
+            if (!(length >= 1ms && length <= MAX_REPLAY_TIME)) {
+                throw std::runtime_error{
+                    fmt::format("seconds must be 0.001 to {}", MAX_REPLAY_TIME.count())};
+            }
+            end += std::chrono::round<std::chrono::nanoseconds>(length);
+            result.push_back({.input = input, .end = end});
+        } catch (const std::exception& error) {
+            throw std::runtime_error{fmt::format("step {}: {}", index, error.what())};
+        }
+    }
+    if (end > MAX_REPLAY_TIME) {
+        throw std::runtime_error{fmt::format("{:.3f} seconds in total; at most {} per call",
+                                             std::chrono::duration<double>(end).count(),
+                                             MAX_REPLAY_TIME.count())};
+    }
     return result;
 }
 
@@ -1078,6 +1301,12 @@ std::optional<HID::InjectedInput> InputAt(std::span<const InputStep> steps, u64 
         }
     }
     return std::nullopt;
+}
+
+std::optional<HID::InjectedInput> TimedInputAt(std::span<const TimedInputStep> steps,
+                                               std::chrono::nanoseconds elapsed) {
+    const auto it = std::ranges::upper_bound(steps, elapsed, {}, &TimedInputStep::end);
+    return it != steps.end() ? std::optional{it->input} : std::nullopt;
 }
 
 Service::Service(System& system, std::string title, u64 program_id, const Endpoint& endpoint,

@@ -238,13 +238,14 @@ QPixmap ControllerGlyphPixmap(ControllerGlyph glyph, int size, const QColor& bad
     return pixmap;
 }
 
-void PaintBigPictureFocusRing(QPainter& painter, const QRectF& rect, qreal radius) {
+void PaintBigPictureFocusRing(QPainter& painter, const QRectF& rect, qreal radius, bool on_accent) {
+    const QColor color = on_accent ? Color::Text() : Color::Accent();
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(Color::WithAlpha(Color::Accent(), 0x55), 5.0));
+    painter.setPen(QPen(Color::WithAlpha(color, 0x55), 5.0));
     painter.drawRoundedRect(rect.adjusted(-1.0, -1.0, 1.0, 1.0), radius + 1.0, radius + 1.0);
-    painter.setPen(QPen(Color::Accent(), 2.5));
+    painter.setPen(QPen(color, 2.5));
     painter.drawRoundedRect(rect.adjusted(0.75, 0.75, -0.75, -0.75), radius, radius);
     painter.restore();
 }

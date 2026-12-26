@@ -165,6 +165,17 @@ BigPictureBootOverlay* FindVisibleBootOverlay(QWidget* root) {
     return nullptr;
 }
 
+// The loading screen's button, which it shows only while the game can still be stopped from there.
+QAbstractButton* FindReadyLoadingCancel(QWidget* root) {
+    if (root == nullptr) {
+        return nullptr;
+    }
+    auto* cancel = root->findChild<QAbstractButton*>(QStringLiteral("spotlightLoadingCancel"));
+    return cancel != nullptr && cancel->isVisible() && cancel->property("controllerReady").toBool()
+               ? cancel
+               : nullptr;
+}
+
 bool HasLocalControllerNav(const QWidget* widget) {
     for (const QWidget* cur = widget; cur != nullptr; cur = cur->parentWidget()) {
         if (cur->property("ownsControllerNavigation").toBool()) {
@@ -298,6 +309,7 @@ void BigPictureNav::SetEnabled(bool on) {
     }
     enabled = on;
     if (enabled) {
+        keys_in_use = true;
         qApp->installEventFilter(this);
         RefreshCues();
     } else {
@@ -344,15 +356,51 @@ void BigPictureNav::SendSyntheticKey(QWidget* target, Qt::Key key) {
     }
 }
 
+void BigPictureNav::ActivateCurrentItem(QAbstractItemView* view) {
+#ifdef Q_OS_MACOS
+    // On macOS Return edits the item in Qt's views, and is passed on to the parent if the view
+    // can't. Elsewhere the view activates the item, then passes the key on. Keep it from editing;
+    // eventFilter activates the item when the parent gets the key.
+    const QPointer<QAbstractItemView> receiver{view};
+    const auto triggers = view->editTriggers();
+    view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    activating_view = view;
+    SendSyntheticKey(view, Qt::Key_Return);
+    activating_view = nullptr;
+    if (receiver) {
+        receiver->setEditTriggers(triggers);
+    }
+#else
+    SendSyntheticKey(view, Qt::Key_Return);
+#endif
+}
+
 void BigPictureNav::MarkKeyboardFocus(QWidget* widget) {
     if (widget == nullptr) {
         return;
     }
-    if (QWidget* win = widget->window()) {
-        win->setAttribute(Qt::WA_KeyboardFocusChange, true);
-    }
     widget->setFocus(Qt::TabFocusReason);
+    // It may have had the focus already, or its window may not be active yet: no FocusIn then.
+    widget->window()->setAttribute(Qt::WA_KeyboardFocusChange, keys_in_use);
     widget->update();
+}
+
+void BigPictureNav::SetKeysInUse(bool keys) {
+    if (keys_in_use == keys) {
+        return;
+    }
+    keys_in_use = keys;
+    auto* const focused = QApplication::focusWidget();
+    if (focused == nullptr || IsGameplayActive()) {
+        return;
+    }
+    focused->window()->setAttribute(Qt::WA_KeyboardFocusChange, keys);
+    // What is around it too: a settings row and the library's banner draw the ring of a button in
+    // them.
+    for (auto* widget = focused; widget != nullptr;
+         widget = widget->isWindow() ? nullptr : widget->parentWidget()) {
+        widget->update();
+    }
 }
 
 void BigPictureNav::EnsureWidgetVisible(QWidget* widget) {
@@ -559,6 +607,21 @@ QWidget* BigPictureNav::ActiveRoot() const {
         return active;
     }
     return main_window;
+}
+
+void BigPictureNav::IgnoreHeldUpPresses(QWidget* cancel) {
+    auto* ready = cancel->findChild<QTimer*>(Qt::FindDirectChildrenOnly);
+    if (ready == nullptr) {
+        ready = new QTimer(cancel);
+        ready->setSingleShot(true);
+        ready->setInterval(500);
+        connect(ready, &QTimer::timeout, cancel,
+                [cancel] { cancel->setProperty("controllerReady", true); });
+    }
+    cancel->setProperty("controllerReady", false);
+    ready->stop();
+    // Started here it could run out first: a timer that is due comes before a press that waited.
+    QTimer::singleShot(0, ready, qOverload<>(&QTimer::start));
 }
 
 QList<QWidget*> BigPictureNav::CollectFocusableWidgets(QWidget* root) {
@@ -797,7 +860,7 @@ bool BigPictureNav::HandleItemViewAction(QWidget* view_widget, ControllerNavActi
         const QModelIndex current = view->currentIndex();
         if (current.isValid()) {
             PushFocusRestore(view);
-            SendSyntheticKey(view, Qt::Key_Return);
+            ActivateCurrentItem(view);
             return true;
         }
         return false;
@@ -1085,6 +1148,16 @@ bool BigPictureNav::HandleAction(ControllerNavAction action) {
     if (!enabled) {
         return false;
     }
+    SetKeysInUse(true);
+
+    // The in-game menu needs the game's picture: a game that still loads can only be stopped.
+    if ((action == ControllerNavAction::Back || action == ControllerNavAction::Guide) &&
+        IsGameplayActive()) {
+        if (auto* cancel = FindReadyLoadingCancel(main_window)) {
+            cancel->click();
+            return true;
+        }
+    }
 
     if (action == ControllerNavAction::Guide) {
         if (auto* popup = QApplication::activePopupWidget();
@@ -1295,6 +1368,16 @@ void BigPictureNav::RefreshCues() {
 }
 
 bool BigPictureNav::eventFilter(QObject* watched, QEvent* event) {
+    if (activating_view != nullptr && watched == activating_view->parentWidget() &&
+        event->type() == QEvent::KeyPress) {
+        const QPointer<QObject> receiver{watched};
+        auto* const view = activating_view.data();
+        activating_view = nullptr;
+        emit view->activated(view->currentIndex());
+        if (!receiver) {
+            return true;
+        }
+    }
     if (dispatching_synthetic && event->type() == QEvent::ShortcutOverride &&
         static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
         event->accept();
@@ -1302,6 +1385,27 @@ bool BigPictureNav::eventFilter(QObject* watched, QEvent* event) {
     }
     if (!enabled) {
         return QObject::eventFilter(watched, event);
+    }
+    switch (event->type()) {
+    case QEvent::KeyPress:
+    case QEvent::ShortcutOverride: // All that a key with a shortcut sends
+        SetKeysInUse(true);
+        break;
+    case QEvent::MouseButtonPress:
+    case QEvent::TouchBegin:
+        SetKeysInUse(false);
+        break;
+    case QEvent::FocusIn:
+        // Qt sets the mark only for a focus change made by Tab, Backtab, an arrow key or a
+        // shortcut, and clears it when a window is shown. Since 6.10.1 every other focus change
+        // clears it too: a window becoming active, a dialog choosing its first button, a menu
+        // giving the focus back.
+        if (auto* widget = qobject_cast<QWidget*>(watched)) {
+            widget->window()->setAttribute(Qt::WA_KeyboardFocusChange, keys_in_use);
+        }
+        break;
+    default:
+        break;
     }
     if (event->type() == QEvent::FocusIn || event->type() == QEvent::Show ||
         event->type() == QEvent::Hide) {
@@ -1362,7 +1466,8 @@ bool BigPictureNav::eventFilter(QObject* watched, QEvent* event) {
         return true;
     }
 
-    if (key_event->modifiers() != Qt::NoModifier) {
+    // The keypad modifier only says which key was pressed: macOS sets it for the arrow keys too.
+    if ((key_event->modifiers() & ~Qt::KeypadModifier) != Qt::NoModifier) {
         return QObject::eventFilter(watched, event);
     }
 

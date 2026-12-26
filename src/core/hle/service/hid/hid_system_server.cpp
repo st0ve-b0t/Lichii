@@ -7,6 +7,7 @@
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/set/settings_types.h"
 #include "hid_core/hid_result.h"
+#include "hid_core/hid_util.h"
 #include "hid_core/resource_manager.h"
 #include "hid_core/resources/hid_firmware_settings.h"
 #include "hid_core/resources/npad/npad.h"
@@ -66,7 +67,7 @@ IHidSystemServer::IHidSystemServer(Core::System& system_, std::shared_ptr<Resour
         {304, &IHidSystemServer::EnableAssigningSingleOnSlSrPress, "EnableAssigningSingleOnSlSrPress"},
         {305, &IHidSystemServer::DisableAssigningSingleOnSlSrPress, "DisableAssigningSingleOnSlSrPress"},
         {306, &IHidSystemServer::GetLastActiveNpad, "GetLastActiveNpad"},
-        {307, nullptr, "GetNpadSystemExtStyle"},
+        {307, &IHidSystemServer::GetNpadSystemExtStyle, "GetNpadSystemExtStyle"},
         {308, &IHidSystemServer::ApplyNpadSystemCommonPolicyFull, "ApplyNpadSystemCommonPolicyFull"},
         {309, &IHidSystemServer::GetNpadFullKeyGripColor, "GetNpadFullKeyGripColor"},
         {310, &IHidSystemServer::GetMaskedSupportedNpadStyleSet, "GetMaskedSupportedNpadStyleSet"},
@@ -339,6 +340,26 @@ void IHidSystemServer::GetLastActiveNpad(HLERequestContext& ctx) {
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(result);
     rb.PushEnum(npad_id);
+}
+
+void IHidSystemServer::GetNpadSystemExtStyle(HLERequestContext& ctx) {
+    IPC::RequestParser rp{ctx};
+    const auto npad_id_type{rp.PopEnum<Core::HID::NpadIdType>()};
+
+    const AppletFooterUiType footer_type =
+        IsNpadIdValid(npad_id_type)
+            ? GetResourceManager()->GetNpad()->GetAppletDetailedUiType(npad_id_type).footer
+            : AppletFooterUiType::None;
+
+    LOG_DEBUG(Service_HID, "called, npad_id_type={}, footer_type={}", npad_id_type, footer_type);
+
+    // The values of nn::hid::system::NpadSystemExtSubStyle aren't known.
+    constexpr u64 sub_style = 0;
+
+    IPC::ResponseBuilder rb{ctx, 6};
+    rb.Push(ResultSuccess);
+    rb.Push(static_cast<u64>(footer_type));
+    rb.Push(sub_style);
 }
 
 void IHidSystemServer::ApplyNpadSystemCommonPolicyFull(HLERequestContext& ctx) {

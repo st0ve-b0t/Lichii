@@ -29,6 +29,7 @@
 #include "video_core/live_switch.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_list_wait_trace.h"
+#include "video_core/nx2_lend_stats.h"
 #include "video_core/nx2_render_follower.h"
 #include "video_core/late_read_counts.h"
 #include "video_core/page_filter.h"
@@ -133,12 +134,6 @@ struct AcquireStats {
     std::atomic<u64> trigger_not_met{};    ///< Acquire methods not met without a drain (NotMet)
     std::atomic<u64> trigger_not_met_twice{}; ///< ...still not met after it: fences drain again
     std::atomic<u64> valve_drains{}; ///< Of drained: polls of an unmet acquire, once per 1 ms
-    /// Drains EDEN_NX2_ACQUIRE_VALVE_LONG put off past 1 ms. Counted in every run.
-    std::atomic<u64> valve_put_off{};
-    /// Acquires found met right after a valve drain and its fences: at most those only it can end
-    std::atomic<u64> valve_met{};
-    std::atomic<u64> valve_met_ns{};     ///< How long those had waited in all
-    std::atomic<u64> valve_met_max_ns{}; ///< ...and the longest
     std::atomic<u64> polls{};     ///< Polls that keep waiting without a drain
     std::atomic<u64> acquire_polls{}; ///< Polls of suspended channels waiting on an acquire
     std::atomic<u64> list_polls{};    ///< ...and on a command list copy the GPU writes
@@ -201,15 +196,6 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(OrderedWrite::Count)> ordered{};
 };
 inline AcquireStats g_acquire_stats;
-/// EDEN_NX2_ACQUIRE_VALVE_LONG=1: a waiting acquire drains once per 4 ms, not once per 1 ms. It
-/// never passes one earlier. One that only a drain can end still ends, up to 3 ms later.
-inline LiveSwitch& AcquireValveLongSwitch() {
-    static LiveSwitch valve_long{"EDEN_NX2_ACQUIRE_VALVE_LONG"};
-    return valve_long;
-}
-inline constexpr std::chrono::milliseconds AcquireValve{1};
-inline constexpr std::chrono::milliseconds AcquireValveLong{4};
-
 /// Whether g_acquire_stats counts, as of the split's last start.
 inline bool g_acquire_counting{};
 /// EDEN_NX2_ACQUIRE_FENCED=1: an equal or mask acquire met by the last release sent to its word
@@ -390,7 +376,7 @@ public:
     };
     /// Why a fence the back could post was lent (EDEN_NX2_RENDER_POST_FENCE).
     enum class FenceLent : u8 {
-        Delayed,    ///< delayed fences (accuracy): their wait is the fencing thread's
+        Delayed,    ///< a forced release of delayed fences: its caller goes on once they ran
         QueryOwed,  ///< a report since the last lent fence owes the query sync
         BufferHalf, ///< the buffer cache has flushes to commit (the back's cache)
         NoView,     ///< no 3D engine bound yet
@@ -424,8 +410,8 @@ public:
     /// INVAL_E, f5afca4c9's GATHER_E).
     /// EDEN_NX2_RENDER_QUERY_FLUSH_E (needs EDEN_NX2_RENDER_UNLEND=1): any thread. The query
     /// cache tracks the reports still to land, and the back flushes only a range with one.
-    /// EDEN_NX2_RENDER_UNLEND_MESH (needs EDEN_NX2_RENDER_UNLEND=1): native task/mesh draws go
-    /// unlent.
+    /// EDEN_NX2_RENDER_UNLEND_MESH (needs EDEN_NX2_RENDER_UNLEND=1): task/mesh draws go unlent,
+    /// native or on the compute fallback.
     /// EDEN_NX2_RENDER_SOFT_RELEASE_E (needs EDEN_NX2_RENDER_UNLEND=1): unforced fence releases
     /// return on the back.
     [[nodiscard]] static bool SoftReleasesOnBack() {
@@ -577,7 +563,7 @@ public:
     void NoteUnlentClearView() {
         clears.view_differences.fetch_add(1, std::memory_order_relaxed);
     }
-    /// GPURender: an unlent draw on an emulated mesh pipeline (EDEN_NX2_UNLENT_MESH_EMULATION).
+    /// GPURender: an unlent draw on an emulated mesh pipeline.
     void NoteUnlentEmulatedMesh() {
         unlent_emulated_mesh.fetch_add(1, std::memory_order_relaxed);
     }
@@ -886,7 +872,7 @@ public:
                 return;
             }
             if (Guarding()) {
-                WaitRender();
+                WaitRender(std::source_location::current(), Nx2LendStats::WaitKind::Guard);
             }
             cached_played_pkt = render_follower->Played();
             if (hot_stream_written_pages) {
@@ -912,7 +898,7 @@ public:
             return;
         }
         if (Guarding()) {
-            WaitRender();
+            WaitRender(std::source_location::current(), Nx2LendStats::WaitKind::Guard);
         }
         cached_played_pkt = render_follower->Played();
         if (hot_stream_written_pages) {
@@ -1163,6 +1149,15 @@ public:
             CheckRenderLocks();
         }
     }
+    /// EDEN_NX2_LEND_STATS=1: once a guest composite tick, from the frame tick. Off: one relaxed
+    /// load and an untaken branch; nothing is written.
+    void NoteLendStatsFrame() {
+        if (Nx2LendStats::Enabled()) [[unlikely]] {
+            NoteLendStatsFrameEnabled();
+        }
+    }
+    /// GPUFront, or Stop after the front has joined: emit a snapshot the frame tick left.
+    void ReportLendStats();
     /// The back: runs "call" on GPURender once it played every earlier packet, the back parked
     /// meanwhile (Fritchii's lend). The back must hold no lock GPURender's packets can take.
     template <typename Call>
@@ -1200,7 +1195,8 @@ public:
     void WatchRenderLocks(std::array<const Common::SpinRecursiveMutex*, 2> locks) {
         render_locks = locks;
     }
-    void WaitRender(std::source_location site = std::source_location::current());
+    void WaitRender(std::source_location site = std::source_location::current(),
+                    Nx2LendStats::WaitKind kind = Nx2LendStats::WaitKind::Join);
 
     /// What the sender of an entry tells about the guest memory the back writes running it, for
     /// the front's reads of guest memory (WaitForWrites, MemoryWritesTarget).
@@ -1524,6 +1520,7 @@ public:
         /// earlier write that does may still land after it.
         bool fenced;
         u64 position; ///< Once the back ran this (Ran), the word holds the write, unless `fenced`
+        u64 entry;    ///< Where `fenced`: the entry whose fenced writes must have landed
     };
     /// The last write sent to the semaphore word at `device_address`, if it may not be in memory
     /// yet.
@@ -1726,6 +1723,53 @@ public:
     /// Whether every release NoteUnnotedReleases told of landed.
     [[nodiscard]] bool UnnotedReleasesLanded() const {
         return fenced_landed.load(std::memory_order_acquire) >= unnoted_releases_landed;
+    }
+
+    /// The front let an acquire pass on a release whose fence has yet to run (`entry`,
+    /// QueuedSemaphoreWrite). The channel's own work follows the release on the host GPU. What
+    /// reaches the game as the back runs it (a syncpoint increment), a safe read of a list the
+    /// caches hold, and the engines' own reads and writes of the words a fence has yet to write
+    /// (NoteFencedWrite) first wait until it landed (LandAcquiredReleases), as the acquire's
+    /// drain and fence release did.
+    void NoteAcquiredRelease(u64 entry) {
+        if (entry >= acquired_release.load(std::memory_order_relaxed)) {
+            acquired_release.store(entry + 1, std::memory_order_relaxed);
+        }
+    }
+    [[nodiscard]] bool AcquiredReleasesLanded() const {
+        return fenced_landed.load(std::memory_order_acquire) >=
+               acquired_release.load(std::memory_order_relaxed);
+    }
+    /// The back: returns once the releases NoteAcquiredRelease told of landed.
+    template <typename Rasterizer>
+    void LandAcquiredReleases(Rasterizer& rasterizer) {
+        if (!AcquiredReleasesLanded()) {
+            rasterizer.ReleaseFences(true);
+        }
+    }
+    /// Before the front or the back reads or writes guest memory in [address, address + size)
+    /// itself: the same, if a write sent before those releases may still land there. The front
+    /// first waits until the back ran the writes sent there (WaitForWrites).
+    template <typename Rasterizer>
+    void LandAcquiredReleases(Rasterizer& rasterizer, const Tegra::MemoryManager& memory,
+                              GPUVAddr address, u64 size) {
+        if (!AcquiredReleasesLanded() && AcquiredReleaseMayLandOn(memory, address, size))
+            [[unlikely]] {
+            Run([this, &rasterizer] { LandAcquiredReleases(rasterizer); },
+                DrainSite::FenceRelease);
+        }
+    }
+    /// The back, sending a write of [device_address, device_address + size) that lands with a
+    /// fence.
+    void NoteFencedWrite(DAddr device_address, u64 size);
+    /// A payload report was just sent: without a fence of its own (`fence_flagged`) it lands with
+    /// the next fence. TakeReportWithoutFence: whether the last one still needs a fence, which
+    /// the caller then sends.
+    void NoteReport(bool fence_flagged) {
+        report_without_fence = !fence_flagged;
+    }
+    [[nodiscard]] bool TakeReportWithoutFence() {
+        return std::exchange(report_without_fence, false);
     }
 
     /// A fence operation's hold on the back's entry that queued it (TrackFencedWrite): until it is
@@ -2089,7 +2133,7 @@ private:
     u32 starts{};
     bool front_macros{};
     /// The GPU and DMA accuracy settings the front last decided under (MaybeStart).
-    u8 started_accuracy{};
+    u32 started_accuracy{};
     std::unique_ptr<u64[]> ring;
 
     // Front side, in its own 128-byte block (x86 prefetchers pull 64-byte lines in pairs): the
@@ -2182,6 +2226,19 @@ private:
     alignas(64) std::array<WriteSet, size_t{1} << SemaphoreSlotBits> semaphore_sets{};
     /// fenced_landed reaches it once the releases NoteUnnotedReleases told of landed.
     u64 unnoted_releases_landed{};
+    /// fenced_landed reaches it once the releases NoteAcquiredRelease told of landed. The back
+    /// reads it when it runs an entry sent later.
+    std::atomic<u64> acquired_release{};
+    [[nodiscard]] bool AcquiredReleaseMayLandOn(const Tegra::MemoryManager& memory,
+                                                GPUVAddr address, u64 size) const;
+    /// NoteFencedWrite: one past the last entry (EntryTag) that sent a fenced write to a granule
+    /// or a page of guest memory, by the low bits of its number. Others may share the slot.
+    static constexpr u64 FencedGranuleBits = 4;
+    static constexpr u64 FencedPageBits = 12;
+    using FencedSlots = std::array<std::atomic<u64>, 4096>;
+    alignas(64) FencedSlots fenced_granules{};
+    alignas(64) FencedSlots fenced_pages{};
+    bool report_without_fence{};
     /// A PublishHold lives: Commit publishes nothing.
     bool publish_held{};
     u64 published_local{};
@@ -2486,6 +2543,24 @@ private:
     };
     SiteCounts join_sites;
     SiteCounts lend_sites;
+    /// EDEN_NX2_LEND_STATS: the back's waits for GPURender since the last line, by site.
+    void NoteLendStatsFrameEnabled();
+    struct LendStatsReport {
+        Nx2LendStats::WaitTable::Deltas deltas{};
+        std::size_t rows{};
+        u64 frames{};
+        bool delayed{};
+    };
+    Nx2LendStats::WaitTable lend_stats;
+    u64 lend_stats_frames{};
+    bool lend_stats_session_on{};
+    LendStatsReport lend_stats_report;
+    std::atomic<bool> lend_stats_report_ready{};
+    void ResetLendStats() noexcept;
+    void PublishLendStatsSnapshot() noexcept;
+    void NoteLendWait(const std::source_location& site, Nx2LendStats::WaitKind kind, u64 ns,
+                      bool called_atomic_wait);
+    void LogLendStats(const LendStatsReport& report);
     void (*idle_hook)(void*){};
     void* idle_argument{};
     void (*render_flush_hook)(void*){};

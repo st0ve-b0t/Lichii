@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <mutex>
 #include <ranges>
 
@@ -12,6 +13,7 @@
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
+#include "core/hle/kernel/thread_startup_policy.h"
 
 namespace Kernel {
 
@@ -52,6 +54,23 @@ void GlobalSchedulerContext::PreemptThreads(KernelCore& kernel) noexcept {
     ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
     for (u32 core_id = 0; core_id < per_core.size(); core_id++)
         KScheduler::RotateScheduledQueue(kernel, core_id, per_core[core_id]);
+
+    if (m_has_starved_workers) {
+        for (u32 core_id = 0; core_id < per_core.size(); core_id++) {
+            if (SliceStarvedWorker<KSchedulerPriorityQueue, KThread>(
+                    m_priority_queue, static_cast<s32>(core_id)) != nullptr) {
+                m_scheduler_update_needed = true;
+            }
+        }
+    }
+}
+
+void GlobalSchedulerContext::AddStarvedWorker(KThread* creator, KThread* worker) noexcept {
+    ASSERT(this->IsLocked());
+    worker->SetStarvedWorkerOf(creator->GetThreadId());
+    m_has_starved_workers = true;
+    LOG_INFO(Kernel, "Starved-worker slices: t{} may run ahead of its creator t{}",
+             worker->GetThreadId(), creator->GetThreadId());
 }
 
 /// @brief Returns true if the global scheduler lock is acquired

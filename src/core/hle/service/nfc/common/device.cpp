@@ -25,6 +25,7 @@
 #include "common/fs/path_util.h"
 #include "common/input.h"
 #include "common/logging.h"
+#include "common/settings.h"
 #include "common/string_util.h"
 #include "common/tiny_mt.h"
 #include "core/core.h"

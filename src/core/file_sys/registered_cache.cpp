@@ -405,6 +405,13 @@ bool PlaceholderCache::Create(const NcaID& id, u64 size) const {
     return file->Resize(size);
 }
 
+bool PlaceholderCache::Prepare(const NcaID& id, u64 size) const {
+    if (!Exists(id))
+        return Create(id, size);
+
+    return Size(id) >= size || SetSize(id, size);
+}
+
 bool PlaceholderCache::Delete(const NcaID& id) const {
     const auto path = GetRelativePathFromNcaID(id, false, true, false);
 
@@ -438,6 +445,12 @@ bool PlaceholderCache::Write(const NcaID& id, u64 offset, const std::vector<u8>&
     const auto file = dir->GetFileRelative(path);
 
     if (file == nullptr)
+        return false;
+
+    // A placeholder is as large as it was created or resized to, and a write stays inside it. A
+    // guest offset must not grow the backing file on its own.
+    const u64 size = file->GetSize();
+    if (offset > size || data.size() > size - offset)
         return false;
 
     return file->WriteBytes(data, offset) == data.size();
@@ -1288,6 +1301,10 @@ void ManualContentProvider::AddEntryWithVersion(TitleType title_type, ContentRec
                                                 u64 title_id, u32 version,
                                                 const std::string& version_string, VirtualFile file) {
     if (title_type == TitleType::Update) {
+        if (content_type >= ContentRecordType::Count) {
+            return;
+        }
+
         auto it = std::find_if(multi_version_entries.begin(), multi_version_entries.end(), [title_id, version](const ExternalUpdateEntry& entry) {
             return entry.title_id == title_id && entry.version == version;
         });

@@ -50,6 +50,11 @@ endif()
 add_executable(shader-sweep main.cpp diagnostics.cpp)
 target_link_libraries(shader-sweep PRIVATE common shader_recompiler)
 target_include_directories(shader-sweep PRIVATE ${REPOSITORY_ROOT}/src)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # src/ turns on cl's conforming preprocessor for every target it builds; this one lives outside it
+    # and includes common headers whose macros need __VA_OPT__. clang-cl's preprocessor already conforms.
+    target_compile_options(shader-sweep PRIVATE /Zc:preprocessor)
+endif()
 create_target_directory_groups(shader-sweep)
 if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # In the tree, --path v2 replays through the production shader cache v2
@@ -58,8 +63,11 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         set_source_files_properties(vma.cpp PROPERTIES COMPILE_OPTIONS
             "-Wno-conversion;-Wno-unused-variable;-Wno-unused-parameter;-Wno-missing-field-initializers;-Wno-nullability-completeness")
     endif()
-    # core needs frontend_common's play time manager, so it links after core
-    target_link_libraries(shader-sweep PRIVATE video_core core frontend_common)
+    # core needs frontend_common's play time manager, so it links after core. core's network
+    # code needs the platform libraries (iphlpapi and ws2_32 on Windows), as every other
+    # program that links core takes them.
+    target_link_libraries(shader-sweep PRIVATE video_core core frontend_common
+                          ${PLATFORM_LIBRARIES})
     target_compile_definitions(shader-sweep PRIVATE SHADER_SWEEP_V2)
     if(LICHII_TESTS)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -75,6 +83,7 @@ endif()
 add_executable(nup-shader-export
     nup_export.cpp
     ${REPOSITORY_ROOT}/src/core/file_sys/nup_container.cpp
+    ${REPOSITORY_ROOT}/src/core/file_sys/program_metadata.cpp
     ${REPOSITORY_ROOT}/src/core/file_sys/vfs/vfs.cpp
     ${REPOSITORY_ROOT}/src/core/file_sys/vfs/vfs_real.cpp
     ${REPOSITORY_ROOT}/src/core/file_sys/vfs/vfs_vector.cpp

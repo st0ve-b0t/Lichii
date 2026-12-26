@@ -199,10 +199,10 @@ TEST_CASE("W^X Jits keep private code caches", "[jit_shared_cache_gate]") {
     for (auto* env : {&first, &second}) {
         env->jit->SetPC(0);
         RunToSvc(*env->jit, *env);
-        REQUIRE(env->svc == 2);
+        REQUIRE(env->svc == 2U);
     }
     CHECK(first.counters.blocks_compiled == 1);
-    CHECK(second.counters.blocks_compiled == (cache ? 0 : 1));
+    CHECK(second.counters.blocks_compiled == (cache ? 0U : 1U));
 }
 
 TEST_CASE("Jits on one code cache run while others compile, invalidate and clear", "[jit_shared_cache]") {
@@ -315,7 +315,7 @@ TEST_CASE("A full far region preserves shared blocks while near space remains", 
         env.jit->SetRegister(0, 0);
         env.jit->SetPC(LoadBase + index * LoadStride);
         RunToSvc(*env.jit, env);
-        REQUIRE(env.svc == 0);
+        REQUIRE(env.svc == 0U);
         REQUIRE(env.jit->GetRegister(0) == data[1]);
     };
 

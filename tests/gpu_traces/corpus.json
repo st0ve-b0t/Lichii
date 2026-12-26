@@ -184,6 +184,22 @@
           "ee2f3d785bab823201f8486fc967af61"
         ]
       }
+    },
+    {
+      "id": "readback",
+      "source": "generated",
+      "generator": "--gpu-trace-sample-readback",
+      "description": "eden-cli --gpu-trace-sample-readback: the texture cache reads an image back while a draw is set up, which submits in the middle of that draw",
+      "expected": {
+        "lavapipe": [
+          "7492a30ad123c915fab7153d2ff27ff1",
+          "7492a30ad123c915fab7153d2ff27ff1",
+          "7492a30ad123c915fab7153d2ff27ff1",
+          "7492a30ad123c915fab7153d2ff27ff1",
+          "7492a30ad123c915fab7153d2ff27ff1",
+          "7492a30ad123c915fab7153d2ff27ff1"
+        ]
+      }
     }
   ]
 }

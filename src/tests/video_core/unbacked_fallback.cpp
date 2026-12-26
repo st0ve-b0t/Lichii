@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <new>
 #include <optional>
 
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
@@ -267,4 +269,15 @@ TEST_CASE("An admitted array streams layers only when the host holds the guest's
     CHECK_FALSE(VideoCommon::UploadsAdmittedLayers(admitted | ImageFlagBits::Remapped));
     // An image inside the limit keeps the upload path it had.
     CHECK_FALSE(VideoCommon::UploadsAdmittedLayers(ImageFlagBits::AcceleratedUpload));
+}
+
+TEST_CASE("An upload is out of memory for either Vulkan memory result, not for a lost device",
+          "[video_core][texture_cache][sparse_layer_retry]") {
+    const auto out_of_memory = [](const auto& error) {
+        return Vulkan::TextureCacheRuntime::IsOutOfMemory(std::make_exception_ptr(error));
+    };
+    CHECK(out_of_memory(std::bad_alloc{}));
+    CHECK(out_of_memory(Vulkan::vk::Exception{VK_ERROR_OUT_OF_DEVICE_MEMORY}));
+    CHECK(out_of_memory(Vulkan::vk::Exception{VK_ERROR_OUT_OF_HOST_MEMORY}));
+    CHECK_FALSE(out_of_memory(Vulkan::vk::Exception{VK_ERROR_DEVICE_LOST}));
 }

@@ -389,6 +389,7 @@ object NativeLibrary {
         val ErrorUnknown = 6
         val ErrorLoader = 7
         val ErrorMemoryAllocation = 0x10007
+        val ErrorKernelBusy = 0x10008
 
         val captionId: Int
         var descriptionId: Int
@@ -396,6 +397,10 @@ object NativeLibrary {
             ErrorMemoryAllocation -> {
                 captionId = R.string.loader_error_memory
                 descriptionId = R.string.loader_error_memory_description
+            }
+            ErrorKernelBusy -> {
+                captionId = R.string.loader_error_restart
+                descriptionId = R.string.loader_error_restart_description
             }
             ErrorVideoCore -> {
                 captionId = R.string.loader_error_video_core

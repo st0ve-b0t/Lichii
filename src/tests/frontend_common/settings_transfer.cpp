@@ -9,6 +9,9 @@
 #include <random>
 #include <string>
 #include <system_error>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 #include "common/fs/path_util.h"
@@ -321,19 +324,40 @@ TEST_CASE("Settings import checks drive roots, odd folder names and odd array in
     const auto odd = (install.root / "Roms, Switch").generic_string();
     fs::create_directories(install.root / "Roms, Switch");
 
+    // A drive root that does not exist here: the import must drop it rather than keep a root
+    // that resolves nowhere (some machines do have a Z: drive).
+    std::string missing_root{"Z:/"};
+#ifdef _WIN32
+    // Probing an empty removable drive (a card-reader slot, say) must not pop
+    // the system "no disk in drive" dialog; the error code alone is enough.
+    DWORD previous_error_mode{};
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS, &previous_error_mode);
+#endif
+    for (char letter = 'A'; letter <= 'Z'; ++letter) {
+        const std::string candidate{letter, ':', '/'};
+        std::error_code ec;
+        if (!fs::exists(candidate, ec) && !ec) {
+            missing_root = candidate;
+            break;
+        }
+    }
+#ifdef _WIN32
+    SetThreadErrorMode(previous_error_mode, nullptr);
+#endif
+
     ST::Bundle bundle;
     bundle.files = {
         {"qt-config.ini",
-         fmt::format("[UI]\nPaths\\gamedirs\\1\\path=Z:/\nPaths\\gamedirs\\2\\path={}\n"
+         fmt::format("[UI]\nPaths\\gamedirs\\1\\path={}\nPaths\\gamedirs\\2\\path={}\n"
                      "Paths\\gamedirs\\size=2\n"
                      "Paths\\external\\99999999999999999999\\path=/definitely/missing\n"
                      "Paths\\external\\size=1\n",
-                     Quoted(odd))},
+                     missing_root, Quoted(odd))},
     };
     ST::ImportPlan plan;
     REQUIRE_NOTHROW(plan = ST::Plan(Import(ST::Pack(bundle))));
     REQUIRE(plan.dropped.size() == 2);
-    CHECK(plan.dropped[0].from == "Z:/");
+    CHECK(plan.dropped[0].from == missing_root);
     CHECK(plan.dropped[1].from == "/definitely/missing");
     const auto& global = plan.files.at("qt-config.ini");
     CHECK(Contains(global, fmt::format("Paths\\gamedirs\\1\\path={}\n", Quoted(odd))));

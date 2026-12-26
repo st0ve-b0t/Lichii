@@ -360,10 +360,13 @@ void IReadOnlyApplicationControlDataInterface::ListApplicationTitle(HLERequestCo
     auto t_mem_obj = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(0));
     auto* t_mem = t_mem_obj.GetPointerUnsafe();
     constexpr size_t title_entry_size = sizeof(FileSys::LanguageEntry);
-    const size_t total_data_size = app_count * title_entry_size;
+    size_t total_data_size = 0;
     constexpr s32 data_offset = 0;
-    if (t_mem != nullptr && app_count > 0) {
-        auto& memory = system.ApplicationMemory();
+    // Only write what the guest's transfer memory can hold, into its owner's memory.
+    if (t_mem != nullptr && t_mem->GetOwner() != nullptr && app_count > 0 &&
+        t_mem->GetSize() / title_entry_size >= app_count) {
+        total_data_size = app_count * title_entry_size;
+        auto& memory = t_mem->GetOwner()->GetMemory();
         const auto t_mem_address = t_mem->GetSourceAddress();
         for (size_t i = 0; i < app_count; ++i) {
             const u64 app_id = application_ids[i];

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <thread>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -41,21 +44,31 @@ TEST_CASE("Bounded mode still waits fully for draws that cannot be skipped",
 TEST_CASE("A slow build costs each frame at most its Bounded budget",
           "[video_core][native_pending]") {
     using namespace std::chrono_literals;
+    // A driver compile that outlasts every frame below, like the multi-second ones in player logs.
+    // The deadline ends it for a frame that waits for all of it. Declared before the scheduler,
+    // whose worker reads it.
+    std::atomic<bool> finish{};
     VideoCommon::ShaderJobScheduler scheduler{
         {.cpu_threads = 1, .driver_threads = 1, .name = "PendingTest"}};
     const Vulkan::PipelineBuildQueue queue{.jobs = &scheduler};
-    // A driver compile as slow as the multi-second ones in player logs
-    Vulkan::PipelineBuild build{queue, [] { std::this_thread::sleep_for(1s); }};
+    Vulkan::PipelineBuild build{queue, [&finish] {
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (!finish && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+    }};
     constexpr s64 budget_us = 8000;
+    constexpr int frames = 40;
     s64 used_us{};
-    const auto begin = std::chrono::steady_clock::now();
-    int frames{};
-    while (!build.IsBuilt()) {
+    std::vector<std::chrono::steady_clock::duration> frame_times;
+    for (int frame = 0; frame < frames; ++frame) {
         const auto frame_begin = std::chrono::steady_clock::now();
         s64 budget_left_us = budget_us;
+        s64 asked_us{};
         // Each frame's draws and dispatches of the pipeline: the first waits out the budget, the
         // rest are skipped.
-        for (int lookup = 0; lookup < 4 && !build.IsBuilt(); ++lookup) {
+        for (int lookup = 0; lookup < 4; ++lookup) {
+            REQUIRE_FALSE(build.IsBuilt());
             const auto action =
                 DecideNativePending(NativePendingMode::Bounded, true, budget_left_us);
             if (action == NativeDrawAction::Skip) {
@@ -63,14 +76,20 @@ TEST_CASE("A slow build costs each frame at most its Bounded budget",
             }
             REQUIRE(action == NativeDrawAction::WaitTimed);
             WaitWithinBudget(budget_left_us, used_us, [&](std::chrono::microseconds timeout) {
+                asked_us += timeout.count();
                 return build.WaitFor(timeout);
             });
         }
-        REQUIRE(std::chrono::steady_clock::now() - frame_begin < 8ms + 50ms);
-        ++frames;
+        // A wait may end a little early, and the next one then asks for the rest.
+        REQUIRE(asked_us < 2 * budget_us);
+        frame_times.push_back(std::chrono::steady_clock::now() - frame_begin);
         std::this_thread::sleep_for(8ms);
     }
-    REQUIRE(std::chrono::steady_clock::now() - begin >= 1s);
-    REQUIRE(frames > 30);
+    finish = true;
+    build.Wait();
+    REQUIRE(build.IsBuilt());
+    // The median: a busy machine can stall any single frame.
+    std::ranges::nth_element(frame_times, frame_times.begin() + frames / 2);
+    REQUIRE(frame_times[frames / 2] < 8ms + 50ms);
     REQUIRE(used_us <= frames * (budget_us + 50000));
 }

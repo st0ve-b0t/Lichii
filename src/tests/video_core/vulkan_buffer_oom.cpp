@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 
 #include "common/common_types.h"
+#include "common/memory_numbers.h"
 #include "tests/video_core/vulkan_test_device.h"
 #include "video_core/renderer_vulkan/vk_multi_range_buffer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -68,6 +69,22 @@ TEST_CASE("Vulkan buffers: TryCreateBuffer returns a null buffer when no heap ca
     REQUIRE_FALSE(allocator.TryCreateBuffer(too_large, Vulkan::MemoryUsage::Upload));
     REQUIRE_THROWS_AS(allocator.CreateBuffer(too_large, Vulkan::MemoryUsage::Upload),
                       Vulkan::vk::Exception);
+    auto refusal = Common::MemoryNumbers::LastRefusal();
+    REQUIRE(refusal);
+    CHECK(refusal->refused_pc == too_large.size);
+    CHECK_FALSE(refusal->refused_graphics);
+    REQUIRE_THROWS_AS(allocator.CreateBuffer(too_large, Vulkan::MemoryUsage::DeviceLocal),
+                      Vulkan::vk::Exception);
+    refusal = Common::MemoryNumbers::LastRefusal();
+    REQUIRE(refusal);
+    CHECK((test.device->IsIntegrated() ? refusal->refused_pc : refusal->refused_graphics) ==
+          too_large.size);
+    using enum Common::MemoryNumbers::Refused::Memory;
+    CHECK(allocator
+              .RefusedRequest(VK_ERROR_OUT_OF_HOST_MEMORY, 1, Vulkan::MemoryUsage::DeviceLocal)
+              .memory == (test.device->IsIntegrated() ? Pc : Unknown));
+    CHECK(refusal->graphics_available.has_value() == test.device->CanReportMemoryUsage());
+    Common::MemoryNumbers::ForgetRefused();
 
     VkBufferCreateInfo fits = too_large;
     fits.size = 64 * 1024;

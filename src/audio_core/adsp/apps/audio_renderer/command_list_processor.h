@@ -3,6 +3,7 @@
 #pragma once
 
 #include <span>
+#include <vector>
 
 #include "audio_core/common/common.h"
 #include "audio_core/renderer/command/command_list_header.h"
@@ -82,6 +83,16 @@ public:
     Core::Memory::Memory* memory{};
     /// Stream for the processed samples
     Sink::SinkStream* stream{};
+    /// Get one mix buffer. An out of range index returns a zeroed scratch buffer, not a bad span.
+    std::span<s32> GetMixBuffer(const s64 index) const {
+        const u64 count{sample_count};
+        if (index >= 0 && count != 0 && static_cast<u64>(index) < mix_buffers.size() / count) {
+            return mix_buffers.subspan(static_cast<u64>(index) * count, count);
+        }
+        invalid_mix_buffer.assign(count, 0);
+        return invalid_mix_buffer;
+    }
+
     /// Header info for this command list
     Renderer::CommandListHeader* header{};
     /// The command buffer
@@ -98,6 +109,8 @@ public:
     u32 target_sample_rate{};
     /// The mixing buffers used by the commands
     std::span<s32> mix_buffers{};
+    /// Stand-in for a mix buffer index that is out of range. Indices come from guest parameters.
+    mutable std::vector<s32> invalid_mix_buffer{};
     /// The number of mix buffers
     u32 buffer_count{};
     /// The number of processed commands so far

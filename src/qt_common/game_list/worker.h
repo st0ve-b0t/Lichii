@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include <QFuture>
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QRunnable>
@@ -69,6 +71,7 @@ public:
      * DonePopulating is called on the model when processing completes.
      */
     void ProcessEvents(GameListModel* model);
+    QFuture<bool> CheckWatchChanges(const QStringList& paths) const;
 
 signals:
     void DataAvailable();
@@ -91,6 +94,9 @@ private:
     const PlayTime::PlayTimeManager& play_time_manager;
     QStringList changed_paths;
     bool publish_snapshot;
+    QHash<QString, GameListScanCache::Directory> watched_directories;
+    QHash<QString, GameListScanCache::Stamp> watched_files;
+    QStringList loose_roots;
 
     GameListPatchCache patch_cache;
     QMap<quint64, QByteArray> title_configurations;

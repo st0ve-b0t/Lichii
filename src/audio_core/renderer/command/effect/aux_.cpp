@@ -185,9 +185,9 @@ void AuxCommand::Dump([[maybe_unused]] const AudioRenderer::CommandListProcessor
 
 void AuxCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
     auto input_buffer{
-        processor.mix_buffers.subspan(input * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(input)};
     auto output_buffer{
-        processor.mix_buffers.subspan(output * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(output)};
 
     if (effect_enabled) {
         WriteAuxBufferDsp(*processor.memory, send_buffer_info, processor.sample_count, send_buffer,

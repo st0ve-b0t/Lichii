@@ -26,6 +26,12 @@ file(GENERATE OUTPUT "${fixtures}/common/settings.h" CONTENT [=[
 #include <map>
 #include "common/settings_enums.h"
 namespace Settings {
+template <typename T> class Setting {
+public:
+    operator T() const { return true; }
+    T GetValue() const { return true; }
+    void SetValue(T) {}
+};
 class BasicSetting {
 public:
     u32 Id() const { return 0; }
@@ -54,7 +60,9 @@ template <auto Value> struct FixedSetting {
 };
 struct Values {
     Settings::Linkage linkage;
-    FixedSetting<AutomaticGameIconSize> game_cover_size;
+    FixedSetting<AutomaticGameIconSize> game_cover_size, game_icon_size;
+    Settings::Setting<bool> show_add_ons, show_types, show_size, show_play_time;
+    QByteArray gamelist_header_state;
     FixedSetting<false> show_game_name, system_title_bar;
     QSet<u64> favorited_ids;
 };
@@ -84,6 +92,22 @@ struct GameListItem {
 ${roles}
 };
 using GameListItemPath = GameListItem;
+struct GameListItemPlayTime {
+    static constexpr int PlayTimeRole = GameListItem::SortRole;
+};
+")
+set(model_header "${CMAKE_CURRENT_SOURCE_DIR}/../../qt_common/game_list/model.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${model_header}")
+file(STRINGS "${model_header}" columns REGEX "^ +COLUMN_[A-Z_]+,")
+list(JOIN columns "\n" columns)
+file(GENERATE OUTPUT "${fixtures}/qt_common/game_list/model.h" CONTENT
+"#pragma once
+#include \"qt_common/config/uisettings.h\"
+struct GameListModel {
+    enum Column {
+${columns}
+    };
+};
 ")
 
 add_executable(qt_big_picture_nav_tests
@@ -97,6 +121,8 @@ add_executable(qt_big_picture_nav_tests
     ../../lichii/game/game_card.h
     ../../lichii/game/game_grid.cpp
     ../../lichii/game/game_grid.h
+    ../../lichii/game/game_tree.cpp
+    ../../lichii/game/game_tree.h
     ../../lichii/game/search_field.cpp
     ../../lichii/game/search_field.h
     ../../lichii/spotlight/big_picture.cpp

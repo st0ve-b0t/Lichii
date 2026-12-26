@@ -23,9 +23,9 @@ void MultiTapBiquadFilterCommand::Process(const AudioRenderer::CommandListProces
     }
 
     auto input_buffer{
-        processor.mix_buffers.subspan(input * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(input)};
     auto output_buffer{
-        processor.mix_buffers.subspan(output * processor.sample_count, processor.sample_count)};
+        processor.GetMixBuffer(output)};
 
     // TODO: Fix this, currently just applies the filter to the input twice,
     // and doesn't chain the biquads together at all.

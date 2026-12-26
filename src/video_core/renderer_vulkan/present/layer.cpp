@@ -3,6 +3,9 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cmath>
+#include <utility>
 #include <variant>
 #include "video_core/present.h"
 #include "video_core/renderer_vulkan/present/anti_alias_pass.h"
@@ -11,6 +14,7 @@
 #undef BadValue
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
+#include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
@@ -38,7 +42,8 @@ u32 GetBytesPerPixel(const Tegra::FramebufferConfig& framebuffer) {
 }
 
 std::size_t GetSizeInBytes(const Tegra::FramebufferConfig& framebuffer) {
-    return static_cast<std::size_t>(framebuffer.stride) *
+    // The upload writes rows of the image's width, even when the guest gives a smaller stride.
+    return static_cast<std::size_t>((std::max)(framebuffer.stride, framebuffer.width)) *
            static_cast<std::size_t>(framebuffer.height) * GetBytesPerPixel(framebuffer);
 }
 
@@ -60,6 +65,15 @@ VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
                           static_cast<u32>(framebuffer.pixel_format));
         return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
     }
+}
+
+/// Whether the shown part of the picture has more columns or rows than its place in the window.
+bool IsReduced(const VkExtent2D& picture, const Common::Rectangle<f32>& crop,
+               const Common::Rectangle<u32>& screen) {
+    const f32 width = std::abs(crop.right - crop.left) * static_cast<f32>(picture.width);
+    const f32 height = std::abs(crop.bottom - crop.top) * static_cast<f32>(picture.height);
+    return std::lround(width) > static_cast<long>(screen.GetWidth()) ||
+           std::lround(height) > static_cast<long>(screen.GetHeight());
 }
 
 } // Anonymous namespace
@@ -98,7 +112,7 @@ Layer::DirectSource Layer::PrepareDirectSource(const Device& device,
     const u32 texture_width = texture_info ? texture_info->width : framebuffer.width;
     const u32 texture_height = texture_info ? texture_info->height : framebuffer.height;
 
-    RefreshResources(device, framebuffer);
+    RefreshResources(device, framebuffer, !texture_info);
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Wait(resource_ticks[image_index]);
     // The caller records its draw before anything flushes the scheduler.
@@ -116,7 +130,7 @@ Layer::DirectSource Layer::PrepareDirectSource(const Device& device,
     };
 }
 
-void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
+bool Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
                           VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                           VkSampler sampler, size_t image_index,
                           const Tegra::FramebufferConfig& framebuffer,
@@ -133,7 +147,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         (framebuffer.layer_stack_mask & Service::Nvnflinger::LayerStackBit(
                                             Service::Nvnflinger::LayerStackId::Recording)) == 0;
 
-    RefreshResources(device, framebuffer);
+    RefreshResources(device, framebuffer, !texture_info);
     if (!hdr_output) {
         SetAntiAliasPass(device);
     }
@@ -194,7 +208,19 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         .height = scaled_height,
     };
 
-    if (!already_upscaled && !hdr_output) {
+    const bool has_fsr =
+        std::holds_alternative<FSR>(sr_filter) || std::holds_alternative<FSR3>(sr_filter);
+    const bool reduce = has_fsr && !already_upscaled && !hdr_output &&
+                        IsReduced(render_extent, crop_rect, layout.screen);
+
+    if (reduce && !std::exchange(reduce_logged, true)) {
+        LOG_INFO(Render_Vulkan, "FSR 1 left out: a {}x{} picture (crop {:.3f}x{:.3f}) shown at {}x{}",
+                 scaled_width, scaled_height, std::abs(crop_rect.right - crop_rect.left),
+                 std::abs(crop_rect.bottom - crop_rect.top), layout.screen.GetWidth(),
+                 layout.screen.GetHeight());
+    }
+
+    if (!already_upscaled && !hdr_output && !reduce) {
         if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
             source_image_view = fsr->Draw(device, scheduler, image_index, source_image, source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};
@@ -216,6 +242,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
 
     UpdateDescriptorSet(device, source_image_view, sampler, image_index);
     *out_descriptor_set = descriptor_sets[image_index];
+    return reduce;
 }
 
 void Layer::CreateDescriptorPool(const Device& device) {
@@ -263,18 +290,29 @@ void Layer::CreateRawImage(const Device& device, const Tegra::FramebufferConfig&
     raw_image_views[image_index] = std::move(view);
 }
 
-void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
+void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer,
+                             bool needs_upload) {
     if (framebuffer.width == raw_width && framebuffer.height == raw_height &&
         framebuffer.pixel_format == pixel_format && !raw_images.empty()) {
+        // The staging buffer is sized from stride * height. Only an upload uses it.
+        if (needs_upload && framebuffer.stride != raw_stride) {
+            for (const u64 tick : resource_ticks) {
+                scheduler.Wait(tick);
+            }
+            raw_stride = framebuffer.stride;
+            CreateStagingBuffer(device, framebuffer);
+        }
         return;
     }
 
     raw_width = framebuffer.width;
     raw_height = framebuffer.height;
+    raw_stride = framebuffer.stride;
     pixel_format = framebuffer.pixel_format;
-    anti_alias.emplace<std::monostate>();
 
+    // This waits for earlier frames, which may still use the anti-aliasing pass.
     ReleaseRawImages();
+    anti_alias.emplace<std::monostate>();
     CreateStagingBuffer(device, framebuffer);
     CreateRawImages(device, framebuffer);
 }
@@ -415,6 +453,10 @@ void Layer::UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t i
     constexpr u32 block_height_log2 = 4;
     const u32 bytes_per_pixel = GetBytesPerPixel(framebuffer);
     const u64 linear_size{GetSizeInBytes(framebuffer)};
+    // The size comes from guest buffer fields. Never write outside the staging buffer.
+    if (image_offset > mapped_span.size() || linear_size > mapped_span.size() - image_offset) {
+        return;
+    }
     const u64 tiled_size{Tegra::Texture::CalculateSize(
         true, bytes_per_pixel, framebuffer.stride, framebuffer.height, 1, block_height_log2, 0)};
     if (host_ptr) {

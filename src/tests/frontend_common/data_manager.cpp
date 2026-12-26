@@ -324,3 +324,15 @@ TEST_CASE("AtomicReplaceDataDir preserves symlink resolution before parent-dir t
     CHECK(SaveDirFixture::ReadFile(unrelated_mods / "keep.txt") == "untouched-unrelated");
 #endif
 }
+
+TEST_CASE("A data folder that can't be made still has a path", "[frontend_common][data_manager]") {
+    const SaveDirFixture fixture;
+    const std::string user_id = "00000000000000010000000000000000";
+    const fs::path file = fixture.Root() / "save" / "user";
+    SaveDirFixture::WriteFile(file, "not a folder");
+
+    std::string path;
+    REQUIRE_NOTHROW(path = DM::GetDataDirString(DM::DataDir::Saves, user_id));
+    CHECK(fs::path{path} == fixture.TargetDir(user_id));
+    CHECK(SaveDirFixture::ReadFile(file) == "not a folder");
+}

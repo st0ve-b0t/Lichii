@@ -29,7 +29,7 @@ public:
     bool GetResetDetected();
     Result SetCurrentTime();
     Result GetRtcTimeInSeconds(s64& out_time);
-    void UpdateTime();
+    Result UpdateTime();
 
 private:
     Core::System& m_system;

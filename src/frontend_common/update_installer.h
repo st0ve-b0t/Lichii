@@ -65,12 +65,17 @@ inline constexpr std::string_view ManifestName = "install-manifest.txt";
 // Folder in an install folder that keeps what the last update replaced.
 inline constexpr std::string_view BackupName = ".update-backup";
 
+// Where an install in progress collects that backup. It only outlives a failed install when a file
+// could not be put back, and then holds the only copy of it until the next install puts it back.
+inline constexpr std::string_view PendingBackupName = ".update-backup.tmp";
+
 // Install the files under `staging` over `install_dir`. Files the previous update installed that
 // `staging` no longer has are removed. Everything replaced or removed is kept in
 // `install_dir`/BackupName, replacing the older backup, and `staging` is deleted. `staging` may
-// itself be that backup, which restores the previous version. The top-level folder `user`, which
-// holds portable settings and data, is never read, written or removed. When a step fails every
-// file is put back as it was.
+// itself be that backup, which restores the previous version. Anything else in `install_dir` can be
+// the player's and is never read, moved or removed; nor is a folder named `user`, which holds
+// portable settings and data. When a step fails every file is put back as it was, and one that
+// cannot be stays in `install_dir`/PendingBackupName. Errors are reported in `ec`, never thrown.
 bool Install(const std::filesystem::path& staging, const std::filesystem::path& install_dir,
              std::error_code& ec);
 

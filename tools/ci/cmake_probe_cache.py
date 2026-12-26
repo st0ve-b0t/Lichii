@@ -40,12 +40,24 @@ ALLOWED_NAME = re.compile(
     r"C_SUPPORTS_[A-Z0-9_]+|"
     r"CXX_SUPPORTS_[A-Z0-9_]+|"
     r"HAS_C_[A-Z0-9_]+|"
-    r"HAS_CXX_[A-Z0-9_]+"
+    r"HAS_CXX_[A-Z0-9_]+|"
+    r"HAS_(?:NULLPTR_WARNING|MSGHDR_FLAGS|FCNTL|POLL|GETADDRINFO|GETNAMEINFO|"
+    r"GETHOSTBYNAME_R|GETHOSTBYADDR_R|INET_PTON|INET_NTOP)|"
+    r"ARCHIVE_CRYPTO_[A-Z0-9]+_(?:LIBC[23]?|LIBMD)|"
+    r"BOOST_ATOMIC_TARGET_[A-Z0-9_]+|"
+    r"(?:C|CXX)_FLAG_[A-Z0-9_]+|"
+    r"(?:AVX2|FAST_MATH|STACK_PROTECTOR|STACK_PROTECTOR_DISABLED|VLA)_SUPPORTED|"
+    r"COMPILER_HAS_[A-Z0-9_]+|"
+    r"LINKER_SUPPORTS_[A-Z0-9_]+|"
+    r"CAN_PRESEED"
     r")$"
 )
 
-# Reject any variable that looks like a path/location setting rather than a feature probe.
-DENIED_SUFFIX = re.compile(r"_(?:PATH|DIR|DIRS|LIBRARY|LIBRARIES|INCLUDE_DIR|INCLUDE_DIRS|EXECUTABLE|PROGRAM)$")
+# Reject any variable that looks like a path/location setting rather than a feature probe, and xz's
+# TUKLIB_*_FOUND: it skips the search that also sets TUKLIB_*_DEFINITIONS, which isn't kept.
+DENIED_SUFFIX = re.compile(
+    r"_(?:PATH|DIR|DIRS|LIBRARY|LIBRARIES|INCLUDE_DIR|INCLUDE_DIRS|EXECUTABLE|PROGRAM|FOUND|DEFINITIONS)$"
+)
 
 ALLOWED_TYPES = {"INTERNAL", "BOOL"}
 ALLOWED_VALUE = re.compile(r"^(?:|0|1|ON|OFF|TRUE|FALSE|[0-9]{1,3})$")
@@ -53,8 +65,8 @@ CACHE_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):([A-Z]+)=(.*)$")
 
 
 def extract_probes(cache_text: str) -> list[tuple[str, str]]:
-    probes: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    probes: dict[str, str] = {}
+    internal: dict[str, str] = {}
     for raw_line in cache_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith(("#", "//")):
@@ -65,18 +77,26 @@ def extract_probes(cache_text: str) -> list[tuple[str, str]]:
         name, cache_type, value = match.groups()
         if cache_type not in ALLOWED_TYPES:
             continue
+        if cache_type == "INTERNAL":
+            internal[name] = value
         if not ALLOWED_NAME.match(name):
             continue
         if DENIED_SUFFIX.search(name):
             continue
         if not ALLOWED_VALUE.match(value):
             continue
-        if name in seen:
+        probes.setdefault(name, value)
+    # check_type_size(type NAME) looks nothing up once it finds HAVE_NAME, so NAME, the size, has to
+    # be there too.
+    for name in [name for name in probes if name.startswith("HAVE_")]:
+        size = name.removeprefix("HAVE_")
+        if size not in internal:
             continue
-        seen.add(name)
-        probes.append((name, value))
-    probes.sort(key=lambda item: item[0])
-    return probes
+        if ALLOWED_VALUE.match(internal[size]):
+            probes[size] = internal[size]
+        else:
+            del probes[name]
+    return sorted(probes.items())
 
 
 def render_preload(probes: list[tuple[str, str]]) -> str:

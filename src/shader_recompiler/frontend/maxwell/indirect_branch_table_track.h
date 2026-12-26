@@ -19,7 +19,10 @@ struct IndirectBranchTableInfo {
     IR::Reg branch_reg{};
 };
 
+/// Looks back from an indirect branch for the instructions that read its table, to block_begin or
+/// until it has read reads_left instructions, which it counts down
 std::optional<IndirectBranchTableInfo> TrackIndirectBranchTable(Environment& env, Location brx_pos,
-                                                                Location block_begin);
+                                                                Location block_begin,
+                                                                u32& reads_left);
 
 } // namespace Shader::Maxwell

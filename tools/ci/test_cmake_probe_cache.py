@@ -32,7 +32,31 @@ WORDS_BIGENDIAN:INTERNAL=0
 """
 
 
+# Results that a Windows configure looked up again on every run.
+SLOW_WINDOWS_PROBES = {
+    "ARCHIVE_CRYPTO_SHA512_LIBC3": "FALSE",
+    "ARCHIVE_CRYPTO_MD5_LIBMD": "FALSE",
+    "AVX2_SUPPORTED": "1",
+    "BOOST_ATOMIC_TARGET_X86": "1",
+    "CAN_PRESEED": "",
+    "COMPILER_HAS_DEPRECATED_ATTR": "1",
+    "CXX_FLAG_WSHADOW": "1",
+    "C_FLAG_WSHADOW": "1",
+    "HAS_GETADDRINFO": "",
+    "LINKER_SUPPORTS_WL_NO_UNDEFINED": "",
+    "VLA_SUPPORTED": "1",
+}
+
+
 class CMakeProbeCacheTest(unittest.TestCase):
+    def test_extracts_the_slow_windows_probes(self) -> None:
+        cache = "\n".join(f"{name}:INTERNAL={value}" for name, value in SLOW_WINDOWS_PROBES.items())
+        self.assertEqual(dict(cmake_probe_cache.extract_probes(cache)), SLOW_WINDOWS_PROBES)
+
+    def test_leaves_out_what_an_installed_package_decides(self) -> None:
+        cache = "USE_PULSE:INTERNAL=1\nARCHIVE_CRYPTO_MD5_OPENSSL:INTERNAL=TRUE\n"
+        self.assertEqual(cmake_probe_cache.extract_probes(cache), [])
+
     def test_extracts_only_safe_feature_probes(self) -> None:
         probes = dict(cmake_probe_cache.extract_probes(SAMPLE_CACHE))
         self.assertEqual(
@@ -63,6 +87,17 @@ class CMakeProbeCacheTest(unittest.TestCase):
             "Qt6_DIR",
         ):
             self.assertNotIn(forbidden, probes)
+
+    def test_keeps_a_type_size_with_its_check(self) -> None:
+        cache = ("HAVE_HAS_SOCKLEN_T:INTERNAL=TRUE\nHAS_SOCKLEN_T:INTERNAL=4\n"
+                 "HAVE_SIZE_T:INTERNAL=TRUE\nSIZE_T:INTERNAL=SIZE_T_KEYS\n")
+        self.assertEqual(dict(cmake_probe_cache.extract_probes(cache)),
+                         {"HAVE_HAS_SOCKLEN_T": "TRUE", "HAS_SOCKLEN_T": "4"})
+
+    def test_leaves_out_a_result_without_its_definitions(self) -> None:
+        cache = ("TUKLIB_PHYSMEM_FOUND:INTERNAL=1\nTUKLIB_PHYSMEM_SYSCONF:INTERNAL=1\n"
+                 "TUKLIB_PHYSMEM_DEFINITIONS:INTERNAL=TUKLIB_PHYSMEM_SYSCONF\n")
+        self.assertEqual(cmake_probe_cache.extract_probes(cache), [("TUKLIB_PHYSMEM_SYSCONF", "1")])
 
     def test_main_writes_valid_preload_script(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

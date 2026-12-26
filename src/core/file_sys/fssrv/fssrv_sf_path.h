@@ -27,6 +27,11 @@ struct Path {
         }
         return len;
     }
+
+    // The guest fills the whole array. What follows the terminator can be anything.
+    static constexpr bool IsTerminated(const Path& path) {
+        return path.str[GetPathLength(path)] == '\x00';
+    }
 };
 static_assert(std::is_trivially_copyable_v<Path>, "Path must be trivially copyable.");
 

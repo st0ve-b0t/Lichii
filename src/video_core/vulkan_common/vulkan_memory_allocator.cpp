@@ -256,7 +256,19 @@ MemoryAllocator::~MemoryAllocator() = default;
 vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicated) const
 {
     vk::Image image;
-    vk::Check(AllocateImage(ci, dedicated, false, image));
+    const VkResult result = AllocateImage(ci, dedicated, false, image);
+    if (vk::IsMemoryError(result)) {
+        // The size is only known of an image, which takes no memory yet.
+        const auto& dld = device.GetDispatchLoader();
+        VkImage probe{};
+        u64 bytes = 0;
+        if (dld.vkCreateImage(*device.GetLogical(), &ci, nullptr, &probe) == VK_SUCCESS) {
+            bytes = device.GetLogical().GetImageMemoryRequirements(probe).size;
+            dld.vkDestroyImage(*device.GetLogical(), probe, nullptr);
+        }
+        throw vk::Exception(result, RefusedRequest(result, bytes, MemoryUsage::DeviceLocal));
+    }
+    vk::Check(result);
     return image;
 }
 
@@ -267,6 +279,20 @@ vk::Image MemoryAllocator::TryCreateImage(const VkImageCreateInfo &ci, bool dedi
         vk::Check(result);
     }
     return image;
+}
+
+Common::MemoryNumbers::Refused MemoryAllocator::RefusedRequest(VkResult result, u64 bytes,
+                                                               MemoryUsage usage) const {
+    static_cast<void>(device.GetDeviceMemoryUsage());
+    using enum Common::MemoryNumbers::Refused::Memory;
+    // An integrated graphics chip has no memory of its own that would be full before the PC's.
+    const bool pc = device.IsIntegrated() || usage == MemoryUsage::Upload ||
+                    usage == MemoryUsage::Download;
+    if (!pc && result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+        // The driver lacked PC memory for its own use, and doesn't say how much.
+        return {};
+    }
+    return {.memory = pc ? Pc : Graphics, .bytes = bytes};
 }
 
 namespace {
@@ -596,9 +622,16 @@ bool MemoryAllocator::CreateBufferInSeparatePool(const VkBufferCreateInfo& ci,
     return true;
 }
 
+void MemoryAllocator::CheckRefused(VkResult result, u64 bytes, MemoryUsage usage) const {
+    if (vk::IsMemoryError(result)) {
+        throw vk::Exception(result, RefusedRequest(result, bytes, usage));
+    }
+    vk::Check(result);
+}
+
 vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const {
     vk::Buffer buffer;
-    vk::Check(AllocateBuffer(ci, usage, 0, buffer));
+    CheckRefused(AllocateBuffer(ci, usage, 0, buffer), ci.size, usage);
     return buffer;
 }
 
@@ -703,7 +736,7 @@ VkResult MemoryAllocator::AllocateBuffer(const VkBufferCreateInfo &ci, MemoryUsa
 vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
                                          VkDeviceSize min_alignment) const {
     vk::Buffer buffer;
-    vk::Check(AllocateBuffer(ci, usage, min_alignment, buffer));
+    CheckRefused(AllocateBuffer(ci, usage, min_alignment, buffer), ci.size, usage);
     return buffer;
 }
 
@@ -736,7 +769,7 @@ MemoryCommit MemoryAllocator::Commit(const VkMemoryRequirements &reqs, MemoryUsa
         }
     }
 
-    vk::Check(res);
+    CheckRefused(res, reqs.size, usage);
     return MemoryCommit(allocator, a, info);
 }
 
@@ -773,7 +806,7 @@ MemoryCommit MemoryAllocator::Commit(const vk::Buffer &buffer, MemoryUsage usage
         }
     }
 
-    vk::Check(res);
+    CheckRefused(res, device.GetLogical().GetBufferMemoryRequirements(raw).size, usage);
     vk::Check(vmaBindBufferMemory2(allocator, a, 0, raw, nullptr));
     return MemoryCommit(allocator, a, info);
 }

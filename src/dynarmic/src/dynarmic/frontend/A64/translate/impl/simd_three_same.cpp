@@ -1200,14 +1200,15 @@ bool TranslatorVisitor::FDIV_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
     const size_t esize = sz ? 64 : 32;
     const size_t datasize = Q ? 128 : 64;
 
-    const IR::U128 operand1 = V(datasize, Vn);
-    const IR::U128 operand2 = V(datasize, Vm);
-    IR::U128 result = ir.FPVectorDiv(esize, operand1, operand2);
-    if (datasize == 64) {
-        result = ir.VectorZeroUpper(result);
-    }
-
-    V(datasize, Vd, result);
+    // Replicate the active pair so packed division cannot raise invalid for 0/0
+    // in the unused lanes. V(64, ...) clears the upper half on writeback.
+    const auto operand = [&](Vec reg) {
+        const IR::U128 value = V(datasize, reg);
+        return Q ? value : ir.VectorBroadcastElement(64, value, 0);
+    };
+    const IR::U128 operand1 = operand(Vn);
+    const IR::U128 operand2 = operand(Vm);
+    V(datasize, Vd, ir.FPVectorDiv(esize, operand1, operand2));
     return true;
 }
 

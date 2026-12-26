@@ -82,6 +82,7 @@ void DeviceMemory::TrimZeroPages(std::stop_token stop) {
             std::unique_lock lock{mutex};
             wake.wait_for(lock, stop, interval, [] { return false; });
         }
+        buffer.ReportCommitFaults();
         if (stop.stop_requested()) {
             return;
         }
@@ -135,8 +136,9 @@ void DeviceMemory::TrimZeroPages(std::stop_token stop) {
         interval = 5s;
         LOG_INFO(HW_Memory,
                  "Trimmed {} MiB of all-zero guest pages out of {} MiB resident in {} ms; the kernel "
-                 "zero-filled {} MiB so far",
-                 trimmed >> 20, resident >> 20, ms, Common::HostMemory::ZeroFilledBytes() >> 20);
+                 "zero-filled {} MiB so far; {} MiB of guest memory committed",
+                 trimmed >> 20, resident >> 20, ms, Common::HostMemory::ZeroFilledBytes() >> 20,
+                 buffer.CommittedBytes() >> 20);
     }
 }
 #endif

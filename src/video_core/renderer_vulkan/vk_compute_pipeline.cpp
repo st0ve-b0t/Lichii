@@ -769,6 +769,17 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
             }
         }
         shadow = texture_runtime.CreateByteAddressedShadow(target_view);
+        if (!shadow) {
+            static std::atomic<u32> refused{};
+            if (refused.fetch_add(1, std::memory_order_relaxed) < 32) {
+                LOG_ERROR(Render_Vulkan,
+                          "No device memory for the R32 copy of R16 image {:#x} ({}x{}); dispatch "
+                          "{:016x} skipped",
+                          target->gpu_addr, target->info.size.width, target->info.size.height,
+                          ShaderHash());
+            }
+            return ConfigureResult::Skipped;
+        }
     }
 
     buffer_cache.UnbindComputeTextureBuffers();
@@ -1038,7 +1049,7 @@ bool ComputePipeline::ConfigureRender(BackHalf& half, const VideoCommon::Compute
             uses_descriptor_buffer, device_memory, buffer_runtime.RenderInlineSpan());
     }
     guest_descriptor_queue.AddEntries({half.entries.data(), half.entries.size()});
-    buffer_runtime.Arena().PlayCollected(half.commands, half.stamp);
+    buffer_runtime.Arena().PlayDrawCommands(half.commands, 0); // Mapped once recorded
     if (!half.stream_uniforms.empty() && scheduler.CurrentTick() != uniform_resolve_tick)
         [[unlikely]] {
         buffer_runtime.ExtendRenderUniformsTick(uniform_resolve_tick);

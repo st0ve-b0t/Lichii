@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "core/core.h"
 #ifdef HAS_NCE
 #include "core/device_memory.h"

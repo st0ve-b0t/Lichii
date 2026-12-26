@@ -18,6 +18,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QSet>
+#include <QtConcurrentRun>
 
 #include "common/fs/fs.h"
 #include "common/fs/fs_util.h"
@@ -479,6 +480,25 @@ bool VerifyStorage(const QStringList& changed_paths) {
             return Scan::InDirectory(path, root) || Scan::InDirectory(root, path);
         });
     });
+}
+
+fs::path ScanCachePath() {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "game_list/scan.v1";
+}
+
+// Leaves out the scan cache and the temporary file QSaveFile writes it to. A library can hold them,
+// and each scan saves the cache, so listing them would make every scan look like a change.
+template <typename Stopped>
+GameListDiscovery::DirectoryEntries ReadLibraryDirectory(const fs::path& path, Stopped stopped) {
+    auto result = GameListDiscovery::ReadDirectory(path, stopped);
+    const auto cache = ScanCachePath();
+    const auto name = Scan::ToString(cache.filename());
+    std::erase_if(result.files, [&](const fs::path& file) {
+        std::error_code ec;
+        return Scan::ToString(file.filename()).startsWith(name) &&
+               fs::equivalent(path, cache.parent_path(), ec);
+    });
+    return result;
 }
 
 GameListDiscovery::DirectoryEntries UnpackDirectory(const Scan::Directory& cached) {
@@ -1061,6 +1081,47 @@ void GameListWorker::PublishRows(const Scan::Cache& cache, bool reset) {
     });
 }
 
+QFuture<bool> GameListWorker::CheckWatchChanges(const QStringList& paths) const {
+    return QtConcurrent::run([paths, directories = watched_directories, files = watched_files,
+                              roots = loose_roots, storage = VerifyStorage(paths)] {
+        if (storage) {
+            return true;
+        }
+        const auto unchanged = [&](const QString& path) {
+            const auto file = files.constFind(path);
+            return file == files.cend() || Scan::ReadStamp(path) == file.value();
+        };
+        const auto same_entries = [&](const auto& entries, const QStringList& names) {
+            return std::ranges::equal(entries, names,
+                                      [&](const fs::path& entry, const QString& name) {
+                                          return Scan::ToString(entry) == name && unchanged(name);
+                                      });
+        };
+        for (const auto& path : paths) {
+            if (std::ranges::any_of(roots, [&](const auto& root) {
+                    return Scan::InDirectory(path, root);
+                })) {
+                return true;
+            }
+            const auto dir = directories.constFind(path);
+            if (dir == directories.cend()) {
+                if (!files.contains(path) || !unchanged(path)) {
+                    return true;
+                }
+                continue;
+            }
+            const auto listing =
+                ReadLibraryDirectory(fs::path{path.toStdU16String()}, [] { return false; });
+            if (listing.error || !listing.present || !unchanged(path) ||
+                !same_entries(listing.directories, dir->directories) ||
+                !same_entries(listing.files, dir->files)) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
 void GameListWorker::run() {
     // Registering content needs whatever it reads, so only a stop ends its reads early.
     const Core::Crypto::SolidDecodeLimit stop_reads{stop_requested, ~u64{}};
@@ -1071,8 +1132,7 @@ void GameListWorker::run() {
             .count();
     };
     const auto stopped = [this] { return stop_requested.load(); };
-    const auto cache_path = Scan::ToString(
-        Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "game_list/scan.v1");
+    const auto cache_path = Scan::ToString(ScanCachePath());
     const bool cache_enabled = UISettings::values.cache_game_list.GetValue();
     Scan::Cache current;
     current.context = ScanContext();
@@ -1162,7 +1222,7 @@ void GameListWorker::run() {
                 return UnpackDirectory(*cached);
             }
 
-            auto result = GameListDiscovery::ReadDirectory(path, stopped);
+            auto result = ReadLibraryDirectory(path, stopped);
             if (result.present) {
                 ++listed;
             }
@@ -1222,6 +1282,7 @@ void GameListWorker::run() {
             const bool stat = !cached || FileAffected(changed_paths, path);
             const auto stamp = stat ? Scan::ReadStamp(path) : std::optional{cached->stamp};
             if (!stamp || stamp->size < 0) {
+                stable = false;
                 continue;
             }
             source.watch_files.append(path);
@@ -1265,6 +1326,8 @@ void GameListWorker::run() {
                         }
                         if (const auto sidecar_stamp = Scan::ReadStamp(sidecar)) {
                             sidecars.insert(sidecar, *sidecar_stamp);
+                        } else {
+                            stable = false;
                         }
                     }
                 }
@@ -1392,8 +1455,8 @@ void GameListWorker::run() {
                 if (row.can_forward && row.program_id != 0) {
                     application_paths.try_emplace(row.program_id, row.path.toStdString());
                 }
-                if (row.loose) {
-                    loose_dumps.insert(row.path);
+                if (row.loose && loose_dumps.insert(row.path).second) {
+                    loose_roots.append(Scan::ToString(LooseDumpContentDir(row.path.toStdString())));
                 }
             }
         }
@@ -1405,6 +1468,22 @@ void GameListWorker::run() {
              "manual_parsed={} cancelled={}",
              elapsed_ms(), watch_list.size(), parsed, reused, listed, manual_parsed, stopped());
     if (!stopped()) {
+        if (stable) {
+            for (const auto& source : std::as_const(current.sources)) {
+                for (const auto& path : source.watch_paths) {
+                    const auto dir = source.directories.constFind(path);
+                    if (dir != source.directories.cend() && dir->present) {
+                        watched_directories.insert(path, dir.value());
+                    }
+                }
+                for (auto file = source.files.cbegin(); file != source.files.cend(); ++file) {
+                    watched_files.insert(file.key(), file->stamp);
+                    for (auto it = file->sidecars.cbegin(); it != file->sidecars.cend(); ++it) {
+                        watched_files.insert(it.key(), it.value());
+                    }
+                }
+            }
+        }
         if (!incremental && (!snapshot_shown || !SameRows(previous, current))) {
             PublishRows(current, true);
         }

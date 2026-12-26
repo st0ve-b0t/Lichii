@@ -25,6 +25,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
+#include "common/fs/path_util.h"
 #include "common/hex_util.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -414,6 +415,56 @@ TEST_CASE("RomFS with a valid tree extracts", "[core][file_sys]") {
     REQUIRE(file->ReadAllBytes() == std::vector<u8>{'h', 'i'});
 }
 
+TEST_CASE("RomFS names that lead out of the extraction directory are not written",
+          "[core][file_sys]") {
+    namespace fs = std::filesystem;
+    const auto temp =
+        fs::temp_directory_path() /
+        fmt::format("lichii-romfs-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto dump = temp / "dump";
+    REQUIRE(fs::create_directories(dump));
+    SCOPE_EXIT {
+        std::error_code ec;
+        fs::remove_all(temp, ec);
+    };
+    RealVfsFilesystem vfs;
+    const auto output =
+        vfs.OpenDirectory(Common::FS::PathToUTF8String(dump), OpenMode::ReadWrite);
+    REQUIRE(output != nullptr);
+
+    SECTION("A file") {
+        RomFSBuilder romfs;
+        romfs.AddDirectory(0, Empty, Empty, 0, "");
+        romfs.AddFile(0, Empty, "../outside", "hi");
+        const auto extracted = ExtractRomFS(MakeFile(romfs.Build()));
+        REQUIRE(extracted != nullptr);
+        CHECK_FALSE(VfsRawCopyD(extracted, output));
+        CHECK_FALSE(fs::exists(temp / "outside"));
+    }
+    SECTION("A directory") {
+        RomFSBuilder romfs;
+        romfs.AddDirectory(0, Empty, 0x18, Empty, "");
+        romfs.AddDirectory(0, Empty, Empty, 0, "../outside");
+        romfs.AddFile(0x18, Empty, "f", "hi");
+        const auto extracted = ExtractRomFS(MakeFile(romfs.Build()));
+        REQUIRE(extracted != nullptr);
+        CHECK_FALSE(VfsRawCopyD(extracted, output));
+        CHECK_FALSE(fs::exists(temp / "outside"));
+    }
+    SECTION("A directory whose name only starts like the extraction directory's") {
+        CHECK(output->CreateSubdirectory("../dump2") == nullptr);
+        CHECK_FALSE(fs::exists(temp / "dump2"));
+    }
+    SECTION("Names that stay inside are written") {
+        CHECK(VfsRawCopyD(ExtractRomFS(MakeFile(MakeSmallRomFS().Build())), output));
+        CHECK(fs::is_regular_file(dump / "a" / "f"));
+        CHECK(output->CreateFile("..name") != nullptr);
+        CHECK(fs::is_regular_file(dump / "..name"));
+        CHECK(output->CreateFile("a/g") != nullptr);
+        CHECK(fs::is_regular_file(dump / "a" / "g"));
+    }
+}
+
 TEST_CASE("RomFS rejects a directory that is its own sibling", "[core][file_sys]") {
     auto romfs = MakeSmallRomFS();
     romfs.SetDirectory(0x18, Sibling, 0x18);
@@ -797,6 +848,29 @@ TEST_CASE("A secondary update program keeps its package's CNMT version", "[boot-
     const auto versions = provider.ListUpdateVersions(Update + 1);
     REQUIRE(versions.size() == 1);
     CHECK(versions.front().version == 0x90000);
+}
+
+TEST_CASE("Manual update registration ignores unsupported content record types", "[boot-version]") {
+    constexpr u64 Update = GetUpdateTitleID(0x0400ABCD00010000ULL);
+    constexpr u32 Version = 0x90000;
+    const auto file = MakeFile({0});
+    ManualContentProvider provider;
+
+    provider.AddEntryWithVersion(TitleType::Update, ContentRecordType::Count, Update, Version,
+                                 "ignored", file);
+    CHECK(provider.ListUpdateVersions(Update).empty());
+    CHECK(provider.ListEntriesFilter(TitleType::Update, {}, Update).empty());
+
+    provider.AddEntryWithVersion(TitleType::Update, ContentRecordType::DeltaFragment, Update,
+                                 Version, "valid", file);
+    provider.AddEntryWithVersion(TitleType::Update, ContentRecordType::Count, Update, Version,
+                                 "ignored", file);
+
+    const auto versions = provider.ListUpdateVersions(Update);
+    REQUIRE(versions.size() == 1);
+    CHECK(versions.front().version_string == "valid");
+    CHECK(provider.GetEntryForVersion(Update, ContentRecordType::DeltaFragment, Version) == file);
+    CHECK(provider.ListEntriesFilter(TitleType::Update, {}, Update).size() == 1);
 }
 
 TEST_CASE("Boot version tolerates an XCI with no secure partition", "[boot-version]") {

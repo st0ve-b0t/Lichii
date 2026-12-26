@@ -57,6 +57,7 @@ add_library(
     code_module.h
     nx2_activity.cpp
     nx2_activity.h
+    nx2_autopilot_state.h
     nx2_module_table.h
     nx2_sampler.cpp
     nx2_sampler.h
@@ -105,6 +106,8 @@ add_library(
     math_util.h
     memory_detect.cpp
     memory_detect.h
+    memory_numbers.cpp
+    memory_numbers.h
     multi_level_page_table.cpp
     multi_level_page_table.h
     overflow.h

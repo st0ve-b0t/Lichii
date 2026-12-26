@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstdlib>
+#include <limits>
+
 #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
 #include "audio_core/renderer/command/effect/delay.h"
 
@@ -36,13 +40,39 @@ static void InitializeDelayEffect(const DelayInfo::ParameterVersion1& params,
     state = {};
 
     for (u32 channel = 0; channel < params.channel_count; channel++) {
-        Common::FixedPoint<32, 32> sample_count_max{0.064f};
-        sample_count_max *= params.sample_rate.to_int_floor() * params.delay_time_max;
+        // delay_time, delay_time_max and the sample rate come from the guest and size a host
+        // vector below. The fixed-point constructor and multiplies are only defined for values
+        // that fit their types, so clamp the guest values into range first: anything past the
+        // limit clamps to the same cap below, and well-formed values are unchanged.
+        constexpr u32 MaxDelayLineSamples{0x800000};
+        const s64 sample_rate_int{params.sample_rate.to_int_floor()};
+        u32 delay_time_max{params.delay_time_max};
+        if (sample_rate_int != 0 && delay_time_max != 0 &&
+            static_cast<u64>(delay_time_max) >
+                static_cast<u64>(std::numeric_limits<s32>::max()) /
+                    static_cast<u64>(std::abs(sample_rate_int))) {
+            delay_time_max = static_cast<u32>(std::numeric_limits<s32>::max() /
+                                              std::abs(sample_rate_int));
+        }
+        // FixedPoint<18, 14> holds delays up to 2^17 ms.
+        const u32 delay_time_ms{std::min(params.delay_time, 0x1FFFFu)};
 
-        Common::FixedPoint<18, 14> delay_time{params.delay_time};
+        Common::FixedPoint<32, 32> sample_count_max{0.064f};
+        sample_count_max *= sample_rate_int * delay_time_max;
+
+        Common::FixedPoint<18, 14> delay_time{delay_time_ms};
         delay_time *= params.sample_rate / 1000;
         Common::FixedPoint<32, 32> sample_count{delay_time};
 
+        // The clamping above keeps the math defined; also catch negative results.
+        if (sample_count_max < 0) {
+            sample_count_max = 0;
+        } else if (sample_count_max > MaxDelayLineSamples) {
+            sample_count_max = MaxDelayLineSamples;
+        }
+        if (sample_count < 0) {
+            sample_count = 0;
+        }
         if (sample_count > sample_count_max) {
             sample_count = sample_count_max;
         }
@@ -211,10 +241,8 @@ void DelayCommand::Process(const AudioRenderer::CommandListProcessor& processor)
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
     for (s16 i = 0; i < parameter.channel_count; i++) {
-        input_buffers[i] = processor.mix_buffers.subspan(inputs[i] * processor.sample_count,
-                                                         processor.sample_count);
-        output_buffers[i] = processor.mix_buffers.subspan(outputs[i] * processor.sample_count,
-                                                          processor.sample_count);
+        input_buffers[i] = processor.GetMixBuffer(inputs[i]);
+        output_buffers[i] = processor.GetMixBuffer(outputs[i]);
     }
 
     auto state_{reinterpret_cast<DelayInfo::State*>(state)};

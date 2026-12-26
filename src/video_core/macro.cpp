@@ -1448,6 +1448,8 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
                     // fence: write them out, or occlusion predicates read stale values.
                     const bool owns_caches = !VideoCommon::GpuSplit::Get().Active() ||
                                              VideoCommon::GpuSplit::OnBackThread();
+                    VideoCommon::GpuSplit::Get().LandAcquiredReleases(maxwell3d.Rasterizer(), memory,
+                                                                      source, read_bytes);
                     if (owns_caches && VideoCommon::QueryDma::TraceEnabled() &&
                         VideoCommon::QueryDma::HasPendingQueries(memory, maxwell3d.Rasterizer(),
                                                                  source, read_bytes)) {
@@ -1521,6 +1523,8 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
                         for (u32 i = 0; i < word_count; ++i) {
                             dma_words[i] = ram + i < dram.size() ? dram[ram + i] : 0U;
                         }
+                        VideoCommon::GpuSplit::Get().LandAcquiredReleases(
+                            maxwell3d.Rasterizer(), memory, dest, size_t{word_count} * sizeof(u32));
                         memory.WriteBlock(dest, dma_words.data(), size_t{word_count} * sizeof(u32));
                     }
                 } else if (address == DmaReduction) {
@@ -1532,6 +1536,8 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
                     const u32 ram = maxwell3d.GetRegisterValue(DataRamAddress);
                     const bool is_64 = ((value >> 8) & 1) != 0;
                     const size_t bytes = is_64 ? sizeof(u64) : sizeof(u32);
+                    VideoCommon::GpuSplit::Get().LandAcquiredReleases(maxwell3d.Rasterizer(), memory,
+                                                                      dest, bytes);
                     const bool owns_caches = !VideoCommon::GpuSplit::Get().Active() ||
                                              VideoCommon::GpuSplit::OnBackThread();
                     if (owns_caches) {

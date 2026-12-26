@@ -10,6 +10,7 @@
 #include <iterator>
 #include <optional>
 #include <algorithm>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -111,6 +112,33 @@ std::optional<int> GetProcessorCount() {
 #endif
 }
 
+bool ListsTsc(std::string_view clock_sources) {
+    constexpr std::string_view separators{" \n"};
+    size_t begin = 0;
+    while ((begin = clock_sources.find_first_not_of(separators, begin)) !=
+           std::string_view::npos) {
+        const size_t end = (std::min)(clock_sources.find_first_of(separators, begin),
+                                      clock_sources.size());
+        if (clock_sources.substr(begin, end - begin) == "tsc") {
+            return true;
+        }
+        begin = end;
+    }
+    return false;
+}
+
+// Linux compares the TSC between CPUs and against other timers, and takes it off this list when
+// they disagree. CPUID still calls such a TSC invariant.
+static bool KernelRejectedTsc() {
+#ifdef __linux__
+    std::ifstream file{"/sys/devices/system/clocksource/clocksource0/available_clocksource"};
+    std::string clock_sources;
+    return std::getline(file, clock_sources) && !ListsTsc(clock_sources);
+#else
+    return false;
+#endif
+}
+
 /// @brief Detects the various CPU features
 const CPUCaps g_cpu_caps = [] {
     CPUCaps caps = {};
@@ -204,7 +232,7 @@ const CPUCaps g_cpu_caps = [] {
 
     if (max_ex_fn >= 0x80000007) {
         __cpuid(cpu_id, 0x80000007);
-        caps.invariant_tsc = Common::Bit<8>(cpu_id[3]);
+        caps.invariant_tsc = Common::Bit<8>(cpu_id[3]) && !KernelRejectedTsc();
     }
 
     if (max_std_fn >= 0x15) {
@@ -293,7 +321,7 @@ void WallClock::SetGuestCNTFRQ(u64 frequency) {
 
 s64 WallClock::GetGPUTick() const {
     if (!invariant)
-        return GetUptime() * NsToGPUTickRatio::num / NsToGPUTickRatio::den;
+        return MultiplyAndDivide64(GetUptime(), NsToGPUTickRatio::num, NsToGPUTickRatio::den);
     return MultiplyHigh(GetUptime(), gputick_rdtsc_factor);
 }
 

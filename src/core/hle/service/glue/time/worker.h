@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <chrono>
+
 #include "common/common_types.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/service/glue/time/alarm_worker.h"
@@ -62,6 +64,9 @@ private:
     std::shared_ptr<Core::Timing::EventType> m_timer_steady_clock_timing_event;
     Kernel::KEvent* m_timer_file_system{};
     std::shared_ptr<Core::Timing::EventType> m_timer_file_system_timing_event;
+    Kernel::KEvent* m_host_resumed{};
+    std::shared_ptr<Core::Timing::EventType> m_host_sleep_timing_event;
+    std::chrono::nanoseconds m_host_suspended_time;
     AlarmWorker m_alarm_worker;
     PmStateChangeHandler m_pm_state_change_handler;
 

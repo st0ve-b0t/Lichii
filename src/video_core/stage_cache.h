@@ -65,6 +65,7 @@ public:
 
         u64 ReadInstruction(u32 address) override;
         u32 TranslateProgramAddress(u32 address) const override;
+        u32 ProgramSizeLimit() const override;
         bool IsNativeProgram() const override;
         bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
         bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) override;

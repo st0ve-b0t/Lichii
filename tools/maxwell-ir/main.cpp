@@ -30,7 +30,13 @@ int IrShaderRecompilerImpl(int argc, char *argv[]) {
         fclose(fp);
     }
 
-    env.read_highest = env.read_lowest + env.code.size() * sizeof(u64);
+    if (env.code.empty()) {
+        std::fprintf(stderr, "cannot read %s\n", argv[1]);
+        return EXIT_FAILURE;
+    }
+    // The last word read is the zero after the file's words (ReadInstruction takes read_highest as
+    // the last address it may read).
+    env.read_highest = env.read_lowest + (env.code.size() - 1) * sizeof(u64);
 
     Shader::Maxwell::Flow::CFG cfg(env, cfg_blocks, cfg_offset);
 

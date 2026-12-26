@@ -4,7 +4,7 @@
 #include "frontend_common/update_installer.h"
 
 #include <algorithm>
-#include <cctype>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <set>
@@ -27,14 +27,33 @@ namespace {
 
 constexpr std::string_view ProtectedFolder = "user";
 
+// Never one of Lichii's own files, whatever a manifest says.
+constexpr std::array<std::string_view, 6> GameExtensions{".nsp", ".xci", ".nsz",
+                                                         ".xcz", ".nca", ".keys"};
+
+// Names are compared and checked in their native form: on Windows, converting one to a narrow
+// string throws when the code page lacks a character.
+bool EqualsIgnoringCase(const fs::path& name, std::string_view lower) {
+    return std::ranges::equal(name.native(), lower, [](auto a, char b) {
+        return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+    });
+}
+
+bool IsAscii(const fs::path& path) {
+    return std::ranges::all_of(path.native(), [](auto c) { return c >= 0 && c < 0x80; });
+}
+
+bool IsGameFile(const fs::path& relative) {
+    return std::ranges::any_of(GameExtensions, [&](std::string_view extension) {
+        return EqualsIgnoringCase(relative.extension(), extension);
+    });
+}
+
 // The portable data folder is user/ beside the executable on Windows, but user/ in the working
 // directory on Linux, which can be usr/bin. No package has a folder of that name anywhere.
 bool IsProtected(const fs::path& relative) {
-    return std::ranges::any_of(relative, [](const fs::path& part) {
-        return std::ranges::equal(
-            part.generic_string(), ProtectedFolder,
-            [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
-    });
+    return std::ranges::any_of(
+        relative, [](const fs::path& part) { return EqualsIgnoringCase(part, ProtectedFolder); });
 }
 
 // A link is installed as the link itself, so a package can change where it points.
@@ -80,6 +99,11 @@ std::set<fs::path> ReadManifest(const fs::path& install_dir) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
+        // No package has such a name. Older versions could list a player's file here, in the code
+        // page of that PC.
+        if (std::ranges::any_of(line, [](unsigned char c) { return c >= 0x80; })) {
+            continue;
+        }
         const fs::path relative{line};
         if (!line.empty() && relative.is_relative() &&
             std::ranges::none_of(relative, [](const fs::path& part) { return part == ".."; })) {
@@ -89,11 +113,149 @@ std::set<fs::path> ReadManifest(const fs::path& install_dir) {
     return files;
 }
 
+void WriteManifest(const fs::path& dir, const std::set<fs::path>& files, std::error_code& ec) {
+    std::ofstream stream{dir / ManifestName, std::ios::binary};
+    for (const auto& relative : files) {
+        if (IsAscii(relative)) {
+            stream << relative.generic_string() << '\n';
+        }
+    }
+    stream.close();
+    if (!stream) {
+        ec = std::make_error_code(std::errc::io_error);
+    }
+}
+
+// The files under `dir`, relative to it, without its manifest and portable data.
+std::set<fs::path> ListFiles(const fs::path& dir, std::error_code& ec) {
+    std::set<fs::path> files;
+    for (fs::recursive_directory_iterator it{dir, ec}, end; !ec && it != end; it.increment(ec)) {
+        const auto relative = it->path().lexically_relative(dir);
+        if (IsProtected(relative)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (IsInstallable(*it, ec) && relative != fs::path{ManifestName}) {
+            files.insert(relative);
+        }
+    }
+    return files;
+}
+
+// Move files under `from` that `install_dir` lacks back to where they were. Returns those moved.
+std::set<fs::path> PutBackMissing(const fs::path& from, const fs::path& install_dir,
+                                  bool games_only, std::error_code& ec) {
+    std::set<fs::path> moved;
+    if (!Present(from, ec)) {
+        ec.clear();
+        return moved;
+    }
+    const auto files = ListFiles(from, ec);
+    if (ec) {
+        return moved;
+    }
+    for (const auto& relative : files) {
+        if (games_only && !IsGameFile(relative)) {
+            continue;
+        }
+        const auto target = install_dir / relative;
+        if (!Present(target, ec)) {
+            Move(from / relative, target, ec);
+            moved.insert(relative);
+        }
+        // Without an answer whether the target is there, `from` can hold the only copy.
+        if (ec) {
+            return moved;
+        }
+    }
+    return moved;
+}
+
 struct Step {
     fs::path relative;
     bool had_old;
     bool placed_new;
 };
+
+// Moves the old files to `pending_backup` and the new ones in, and records each move in `steps`.
+// `put_back` are files of the old version that its manifest can lack.
+bool ReplaceFiles(const fs::path& staging, const fs::path& install_dir,
+                  const fs::path& pending_backup, const std::set<fs::path>& put_back,
+                  std::vector<Step>& steps, std::error_code& ec) {
+    auto new_files = ListFiles(staging, ec);
+    if (ec) {
+        return false;
+    }
+    // Only a backup made by an older version holds games. Install puts back those that are missing.
+    std::erase_if(new_files, IsGameFile);
+    WriteManifest(staging, new_files, ec);
+    if (ec) {
+        return false;
+    }
+
+    std::vector<fs::path> obsolete;
+    const auto installed_manifest = ReadManifest(install_dir);
+    auto old_files = put_back;
+    old_files.insert(installed_manifest.begin(), installed_manifest.end());
+    for (const auto& relative : old_files) {
+        if (!new_files.contains(relative) && !IsProtected(relative) && !IsGameFile(relative)) {
+            obsolete.push_back(relative);
+        }
+    }
+
+    fs::remove_all(pending_backup, ec);
+    fs::create_directories(pending_backup, ec);
+    if (ec) {
+        return false;
+    }
+
+    // Without a manifest from an earlier update, only the files the new version also has are known
+    // to be Lichii's. The rest of the folder can be the player's, so it is not even read.
+    if (installed_manifest.empty()) {
+        std::set<fs::path> replaced;
+        for (const auto& relative : new_files) {
+            if (Present(install_dir / relative, ec)) {
+                replaced.insert(relative);
+            }
+        }
+        ec.clear();
+        WriteManifest(pending_backup, replaced, ec);
+        if (ec) {
+            return false;
+        }
+    }
+
+    new_files.insert(fs::path{ManifestName});
+    for (const auto& relative : obsolete) {
+        const auto target = install_dir / relative;
+        if (!Present(target, ec)) {
+            continue;
+        }
+        steps.push_back({relative, false, false});
+        Move(target, pending_backup / relative, ec);
+        if (ec) {
+            return false;
+        }
+        steps.back().had_old = true;
+    }
+    for (const auto& relative : new_files) {
+        const auto target = install_dir / relative;
+        steps.push_back({relative, false, false});
+        if (Present(target, ec)) {
+            Move(target, pending_backup / relative, ec);
+            if (ec) {
+                return false;
+            }
+            steps.back().had_old = true;
+        }
+        Move(staging / relative, target, ec);
+        if (ec) {
+            return false;
+        }
+        steps.back().placed_new = true;
+    }
+    return true;
+}
 
 } // namespace
 
@@ -179,11 +341,11 @@ fs::path PackageRoot(const fs::path& exe) {
 fs::path UnpackedRoot(const fs::path& dir) {
     std::error_code ec;
     fs::path only;
-    for (const auto& entry : fs::directory_iterator{dir, ec}) {
-        if (!only.empty() || !entry.is_directory(ec) || entry.is_symlink(ec)) {
+    for (fs::directory_iterator it{dir, ec}, end; !ec && it != end; it.increment(ec)) {
+        if (!only.empty() || !it->is_directory(ec) || it->is_symlink(ec)) {
             return dir;
         }
-        only = entry.path();
+        only = it->path();
     }
     return only.empty() ? dir : only;
 }
@@ -251,140 +413,64 @@ bool Rollback(const fs::path& target, std::error_code& ec) {
 }
 
 bool Install(const fs::path& staging, const fs::path& install_dir, std::error_code& ec) {
-    std::set<fs::path> new_files;
-    for (fs::recursive_directory_iterator it{staging, ec}, end; !ec && it != end;
-         it.increment(ec)) {
-        const auto relative = it->path().lexically_relative(staging);
-        if (IsProtected(relative)) {
-            it.disable_recursion_pending();
-            continue;
-        }
-        if (IsInstallable(*it, ec) && relative != fs::path{ManifestName}) {
-            new_files.insert(relative);
-        }
-    }
-    if (ec) {
-        return false;
-    }
-
-    // A fresh update is the whole new version. A backup brings its own manifest, which lists the
-    // whole version it holds, while its files are only the ones that changed.
-    const fs::path manifest_name{ManifestName};
-    auto target_manifest = ReadManifest(staging);
-    if (target_manifest.empty()) {
-        target_manifest = new_files;
-        std::ofstream stream{staging / manifest_name, std::ios::binary};
-        for (const auto& relative : new_files) {
-            stream << relative.generic_string() << '\n';
-        }
-        if (!stream.good()) {
-            ec = std::make_error_code(std::errc::io_error);
-            return false;
-        }
-    }
-    new_files.insert(manifest_name);
-
-    std::vector<fs::path> obsolete;
-    const auto installed_manifest = ReadManifest(install_dir);
-    for (const auto& relative : installed_manifest) {
-        if (!target_manifest.contains(relative) && !IsProtected(relative)) {
-            obsolete.push_back(relative);
-        }
-    }
-
     const auto backup = install_dir / BackupName;
-    const auto pending_backup = fs::path{backup}.concat(".tmp");
-    fs::remove_all(pending_backup, ec);
-    fs::create_directories(pending_backup, ec);
-    if (ec) {
-        return false;
-    }
-
-    // Without a manifest from an earlier update, record the files that are there now, so that
-    // restoring this backup knows the whole version it brings back.
-    if (installed_manifest.empty()) {
-        std::ofstream stream{pending_backup / manifest_name, std::ios::binary};
-        for (const auto& entry : fs::directory_iterator{install_dir, ec}) {
-            const auto name = entry.path().filename();
-            if (name.generic_string().starts_with('.') || IsProtected(name)) {
-                continue;
-            }
-            if (IsInstallable(entry, ec)) {
-                stream << name.generic_string() << '\n';
-                continue;
-            }
-            for (fs::recursive_directory_iterator it{entry.path(), ec}, end; !ec && it != end;
-                 it.increment(ec)) {
-                const auto relative = it->path().lexically_relative(install_dir);
-                if (IsProtected(relative)) {
-                    it.disable_recursion_pending();
-                } else if (IsInstallable(*it, ec)) {
-                    stream << relative.generic_string() << '\n';
-                }
-            }
-        }
-        if (ec || !stream.good()) {
-            fs::remove_all(pending_backup, ec);
-            ec = std::make_error_code(std::errc::io_error);
-            return false;
-        }
-    }
-
+    const auto pending_backup = install_dir / PendingBackupName;
     std::vector<Step> steps;
-    const auto roll_back = [&] {
+    bool replaced = false;
+    // Whether nothing in the pending backup is the only copy of a file.
+    bool restored = false;
+    try {
+        // An install that was cut off, or could not be undone, left the only copy of some files.
+        const auto put_back = PutBackMissing(pending_backup, install_dir, false, ec);
+        restored = !ec;
+        replaced =
+            restored && ReplaceFiles(staging, install_dir, pending_backup, put_back, steps, ec);
+    } catch (const std::system_error& error) {
+        ec = error.code();
+    } catch (const std::exception&) {
+        ec = std::make_error_code(std::errc::not_enough_memory);
+    }
+
+    if (replaced) {
+        // The new version is in place, so a backup that cannot be swapped no longer fails the
+        // install. Older versions could move games into the backup: take them out first.
+        std::error_code cleanup_ec;
+        try {
+            PutBackMissing(backup, install_dir, true, cleanup_ec);
+        } catch (const std::exception&) {
+            cleanup_ec = std::make_error_code(std::errc::io_error);
+        }
+        if (!cleanup_ec) {
+            fs::remove_all(backup, cleanup_ec);
+            fs::rename(pending_backup, backup, cleanup_ec);
+        }
+        if (cleanup_ec) {
+            fs::remove_all(pending_backup, cleanup_ec);
+        }
+        if (!fs::equivalent(staging, backup, cleanup_ec)) {
+            fs::remove_all(staging, cleanup_ec);
+        }
+        ec.clear();
+        return true;
+    }
+
+    for (auto step = steps.rbegin(); step != steps.rend(); ++step) {
+        const auto target = install_dir / step->relative;
+        std::error_code undo_ec;
+        if (step->placed_new) {
+            Move(target, staging / step->relative, undo_ec);
+        }
+        if (step->had_old) {
+            Move(pending_backup / step->relative, target, undo_ec);
+            restored = restored && !undo_ec;
+        }
+    }
+    // A file that could not be put back has its only copy in the pending backup.
+    if (restored) {
         std::error_code ignored;
-        for (auto step = steps.rbegin(); step != steps.rend(); ++step) {
-            const auto target = install_dir / step->relative;
-            if (step->placed_new) {
-                Move(target, staging / step->relative, ignored);
-            }
-            if (step->had_old) {
-                Move(pending_backup / step->relative, target, ignored);
-            }
-        }
         fs::remove_all(pending_backup, ignored);
-    };
-
-    for (const auto& relative : obsolete) {
-        const auto target = install_dir / relative;
-        if (!Present(target, ec)) {
-            continue;
-        }
-        Move(target, pending_backup / relative, ec);
-        if (ec) {
-            roll_back();
-            return false;
-        }
-        steps.push_back({relative, true, false});
     }
-    for (const auto& relative : new_files) {
-        const auto target = install_dir / relative;
-        const bool had_old = Present(target, ec);
-        if (had_old) {
-            Move(target, pending_backup / relative, ec);
-            if (ec) {
-                roll_back();
-                return false;
-            }
-        }
-        steps.push_back({relative, had_old, false});
-        Move(staging / relative, target, ec);
-        if (ec) {
-            roll_back();
-            return false;
-        }
-        steps.back().placed_new = true;
-    }
-
-    // The new version is in place, so a backup that cannot be swapped no longer fails the install.
-    std::error_code cleanup_ec;
-    fs::remove_all(backup, cleanup_ec);
-    fs::rename(pending_backup, backup, cleanup_ec);
-    if (!fs::equivalent(staging, backup, cleanup_ec)) {
-        fs::remove_all(staging, cleanup_ec);
-    }
-    ec.clear();
-    return true;
+    return false;
 }
 
 std::string StripPathListEntries(std::string_view list, std::string_view dir) {

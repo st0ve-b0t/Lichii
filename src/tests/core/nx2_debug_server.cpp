@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
 #include <limits>
 #include <thread>
+#include <vector>
 
 #include <boost/asio.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -19,6 +21,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#include "tests/common/committed_guest_memory.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/nx2_debug_control.h"
 
@@ -51,6 +54,7 @@ struct GuestPages {
         system.Initialize();
         auto& table = process.GetPageTable().GetImpl();
         table.Resize(20, 12);
+        Tests::CommitFixtureMemory(system.DeviceMemory());
         backing = system.DeviceMemory().buffer.BackingBasePointer() + 0x10000;
         std::memset(backing, 0, 0x4000);
         MapPage(table, 4, backing + 0x1000, Common::PageType::Memory);
@@ -143,9 +147,9 @@ TEST_CASE("Guest presents call the present hook after their count", "[core][nx2_
         ring[12].store(previous_12);
     };
     count.store(10);
-    Core::g_nx2_present_hook.store(+[](u64 present) {
+    Core::g_nx2_present_hook.store(+[](Core::GuestPresents present) {
         ++calls;
-        hooked = present;
+        hooked = present.count;
         const auto input = Core::Nx2Debug::InputAt(steps, 10, Core::g_nx2_present_count.load());
         seen = input ? input->buttons : Core::HID::NpadButton::None;
     });
@@ -205,6 +209,211 @@ TEST_CASE("Debug frame times measure intervals and retain the ring tail", "[core
     const auto pending = read(5000, 5'000'000'000);
     REQUIRE(pending["frames"] == ring.size() - 2);
     REQUIRE(pending["max_ms"] == 1.0);
+}
+
+TEST_CASE("Debug frame history returns the exact time of each present",
+          "[core][nx2_debug_server]") {
+    auto& count = Core::g_nx2_present_count;
+    auto& ring = Core::g_nx2_present_times_ns;
+    const u64 previous_count = count.load();
+    SCOPE_EXIT {
+        count.store(previous_count);
+        for (auto& timestamp : ring) {
+            timestamp.store(0);
+        }
+    };
+    for (auto& timestamp : ring) {
+        timestamp.store(0);
+    }
+    using Core::Nx2Debug::ReadFrameHistory;
+    count = 0;
+    const auto none = ReadFrameHistory({}, {});
+    REQUIRE(none["times_ns"].empty());
+    REQUIRE(none["truncated"] == false);
+    REQUIRE(ReadFrameHistory(u64{1}, {})["truncated"] == true);
+    ring[1] = 1'000;
+    ring[2] = 16'667'667;
+    ring[3] = 50'000'001;
+    count = 3;
+    const auto all = ReadFrameHistory({}, {});
+    REQUIRE(all["first_present"] == 1);
+    REQUIRE(all["last_present"] == 3);
+    REQUIRE(all["times_ns"] == json::array({1'000, 16'667'667, 50'000'001}));
+    REQUIRE(all["truncated"] == false);
+    const auto part = ReadFrameHistory(u64{2}, u64{2});
+    REQUIRE(part["times_ns"] == json::array({16'667'667}));
+    REQUIRE(part["truncated"] == false);
+    // Present 4 is asked for before it happens.
+    const auto early = ReadFrameHistory(u64{2}, u64{4});
+    REQUIRE(early["last_present"] == 3);
+    REQUIRE(early["truncated"] == true);
+    // Nothing to return: neither present has happened.
+    for (const u64 missing : {u64{4}, u64{9}}) {
+        const auto future = ReadFrameHistory(missing, {});
+        REQUIRE(future["times_ns"].empty());
+        REQUIRE(future["truncated"] == true);
+    }
+
+    for (u64 present = 1; present <= 5000; ++present) {
+        ring[present % ring.size()] = present * 1'000'000;
+    }
+    count = 5000;
+    const u64 kept = ring.size() - 32;
+    const auto newest = ReadFrameHistory({}, {});
+    REQUIRE(newest["first_present"] == 5001 - kept);
+    REQUIRE(newest["last_present"] == 5000);
+    REQUIRE(newest["times_ns"].size() == kept);
+    REQUIRE(newest["times_ns"].front() == (5001 - kept) * 1'000'000);
+    REQUIRE(newest["truncated"] == false);
+    const auto overwritten = ReadFrameHistory(u64{1}, {});
+    REQUIRE(overwritten["first_present"] == 5001 - kept);
+    REQUIRE(overwritten["truncated"] == true);
+    const auto gone = ReadFrameHistory({}, u64{100});
+    REQUIRE(gone["times_ns"].empty());
+    REQUIRE(gone["truncated"] == true);
+}
+
+TEST_CASE("A new game session starts the present times over", "[core][nx2_debug_server]") {
+    SCOPE_EXIT {
+        Core::ResetGuestPresents();
+    };
+    using Core::Nx2Debug::ReadFrameHistory;
+    Core::ResetGuestPresents();
+    for (int present = 0; present < 3; ++present) {
+        Core::RecordGuestPresent();
+    }
+    const auto old = ReadFrameHistory({}, {});
+    const u64 session = old["session"].get<u64>();
+    REQUIRE(old["times_ns"].size() == 3);
+    REQUIRE(ReadFrameHistory(u64{1}, u64{3}, session) == old);
+    const auto last = Core::ReadGuestPresents();
+
+    Core::ResetGuestPresents();
+    // The old times are still in the ring, but no present of the new session has them.
+    REQUIRE(ReadFrameHistory({}, {})["times_ns"].empty());
+    Core::RecordGuestPresent();
+    const auto fresh = ReadFrameHistory({}, {});
+    REQUIRE(fresh["session"].get<u64>() > session);
+    REQUIRE(fresh["last_present"] == 1);
+    // Present 1 of the new game is later than present 3 of the old one.
+    REQUIRE(last.count == 3);
+    REQUIRE(Core::ReadGuestPresents() > last);
+    REQUIRE(fresh["times_ns"].size() == 1);
+    REQUIRE(fresh["times_ns"].front().get<u64>() >= old["times_ns"].back().get<u64>());
+    REQUIRE(ReadFrameHistory({}, {}, fresh["session"].get<u64>()) == fresh);
+    REQUIRE_THROWS_AS(ReadFrameHistory(u64{1}, u64{1}, session), std::runtime_error);
+}
+
+TEST_CASE("Presents from two threads have their times in order", "[core][nx2_debug_server]") {
+    SCOPE_EXIT {
+        Core::ResetGuestPresents();
+    };
+    Core::ResetGuestPresents();
+    const auto present = [] {
+        for (int i = 0; i < 2000; ++i) {
+            Core::RecordGuestPresent();
+        }
+    };
+    std::thread other{present};
+    present();
+    other.join();
+    const auto history = Core::Nx2Debug::ReadFrameHistory({}, {});
+    const auto times = history["times_ns"].get<std::vector<u64>>();
+    REQUIRE(times.size() == 4000);
+    REQUIRE(std::ranges::is_sorted(times));
+    REQUIRE(history["truncated"] == false);
+}
+
+TEST_CASE("A replay's presents are those from its start up to its end",
+          "[core][nx2_debug_server]") {
+    auto& count = Core::g_nx2_present_count;
+    auto& ring = Core::g_nx2_present_times_ns;
+    SCOPE_EXIT {
+        Core::ResetGuestPresents();
+        for (auto& timestamp : ring) {
+            timestamp.store(0);
+        }
+    };
+    Core::ResetGuestPresents();
+    const auto before = [](u64 time_ns) { return Core::ReadGuestPresents(time_ns).count; };
+    REQUIRE(before(1'000) == 0);
+    ring[1] = 1'000;
+    ring[2] = 2'000;
+    ring[3] = 3'000;
+    count = 3;
+    REQUIRE(Core::ReadGuestPresents().count == 3);
+    // input_replay reports before(start) + 1 to before(end). From 1000 to 3000: presents 1 and 2,
+    // as the input is held at its start and no longer at its end.
+    REQUIRE(before(1'000) + 1 == 1);
+    REQUIRE(before(3'000) == 2);
+    // From 2001 to 2999: none, so the last is one below the first.
+    REQUIRE(before(2'001) + 1 == 3);
+    REQUIRE(before(2'999) == 2);
+    // A ring that is exactly full still has every present of the session. One more present and the
+    // first one is gone.
+    for (u64 present = 1; present <= ring.size(); ++present) {
+        ring[present % ring.size()] = present * 1'000;
+    }
+    count = ring.size();
+    REQUIRE(before(1'000) == 0);
+    REQUIRE(before(1'001) == 1);
+    ring[1] = (ring.size() + 1) * 1'000;
+    count = ring.size() + 1;
+    REQUIRE(before(2'001) == 2);
+    REQUIRE_THROWS_AS(before(2'000), std::runtime_error);
+    // The end is found after the ring was filled again, as long as it is still in there.
+    for (u64 present = 1; present <= 5000; ++present) {
+        ring[present % ring.size()] = present * 1'000;
+    }
+    count = 5000;
+    REQUIRE(before(4'000'000) == 3999);
+    REQUIRE(before((5000 - ring.size() + 1) * 1'000 + 1) == 5000 - ring.size() + 1);
+    REQUIRE_THROWS_AS(before(1'000), std::runtime_error);
+}
+
+TEST_CASE("The first hooked present after a replay's end sees its input released",
+          "[core][nx2_debug_server]") {
+    // The hook stands in for the npad sync. input_replay waits until it ran for a present above the
+    // replay's last one.
+    static const auto steps = Core::Nx2Debug::ParseTimedInputSteps(
+        json::array({json{{"buttons", {"A"}}, {"seconds", 1}}}));
+    static std::chrono::steady_clock::time_point start;
+    static std::atomic<u64> synced;
+    static std::atomic<u64> session;
+    static std::atomic<bool> held;
+    SCOPE_EXIT {
+        Core::g_nx2_present_hook.store(nullptr);
+        Core::ResetGuestPresents();
+    };
+    Core::ResetGuestPresents();
+    synced = 0;
+    session = 0;
+    held = true;
+    Core::RecordGuestPresent();
+    // The replay ends after present 1 and not after present 2.
+    std::chrono::steady_clock::time_point end;
+    u64 end_ns{};
+    do {
+        end = std::chrono::steady_clock::now();
+        end_ns = std::chrono::nanoseconds{end.time_since_epoch()}.count();
+    } while (end_ns <= Core::g_nx2_present_times_ns[1].load());
+    start = end - steps.back().end;
+    Core::RecordGuestPresent();
+    const u64 last = Core::ReadGuestPresents(end_ns).count;
+    REQUIRE(last == 1);
+    REQUIRE(Core::Nx2Debug::TimedInputAt(steps, end - start - 1ns));
+    Core::g_nx2_present_hook.store(+[](Core::GuestPresents present) {
+        held = Core::Nx2Debug::TimedInputAt(steps, std::chrono::steady_clock::now() - start)
+                   .has_value();
+        synced = present.count;
+        session = present.session;
+    });
+    // Present 2 came before the hook, so it wrote no release.
+    REQUIRE(synced.load() <= last);
+    Core::RecordGuestPresent();
+    REQUIRE(synced.load() > last);
+    REQUIRE(session.load() == Core::ReadGuestPresents().session);
+    REQUIRE_FALSE(held.load());
 }
 
 TEST_CASE("Debug server requests map to handlers", "[core][nx2_debug_server]") {
@@ -483,8 +692,12 @@ TEST_CASE("Debug input steps parse buttons, sticks and frames", "[core][nx2_debu
     REQUIRE_FALSE(step.input.right);
     const auto idle = Core::Nx2Debug::ParseInputStep(json{{"frames", 1}});
     REQUIRE(idle.input.buttons == Core::HID::NpadButton::None);
+    const auto null = Core::Nx2Debug::ParseInputStep(json{{"frames", 1}, {"buttons", nullptr}});
+    REQUIRE(null.input.buttons == Core::HID::NpadButton::None);
     for (const json& bad : {json{{"buttons", {"A"}}}, json{{"frames", 0}}, json{{"frames", 36001}},
                             json{{"frames", 1}, {"buttons", {"Home"}}},
+                            json{{"frames", 1}, {"buttons", "A"}},
+                            json{{"frames", 1}, {"buttons", json::object({{"first", "A"}})}},
                             json{{"frames", 1}, {"stick_l", {0, 0}}},
                             json{{"frames", 1}, {"left_stick", {1.5, 0}}},
                             json{{"frames", 1}, {"right_stick", {0}}}, json::array()}) {
@@ -504,6 +717,56 @@ TEST_CASE("Debug input steps follow the present count exactly", "[core][nx2_debu
     REQUIRE(Core::Nx2Debug::InputAt(steps, 10, 12)->buttons == Core::HID::NpadButton::None);
     REQUIRE(Core::Nx2Debug::InputAt(steps, 10, 13)->buttons == Core::HID::NpadButton::B);
     REQUIRE_FALSE(Core::Nx2Debug::InputAt(steps, 10, 14));
+}
+
+TEST_CASE("Debug replay steps follow the clock", "[core][nx2_debug_server]") {
+    const auto steps = Core::Nx2Debug::ParseTimedInputSteps(
+        json::array({json{{"buttons", {"A"}}, {"left_stick", {0.0, 1.0}}, {"seconds", 0.5}},
+                     json{{"seconds", 0.25}}, json{{"buttons", {"B"}}, {"seconds", 1}}}));
+    REQUIRE(steps.size() == 3);
+    REQUIRE(steps[0].end == 500ms);
+    REQUIRE(steps[1].end == 750ms);
+    REQUIRE(steps[2].end == 1750ms);
+    REQUIRE(steps[0].input.left->y == Core::HID::HID_JOYSTICK_MAX);
+    const auto buttons = [&steps](std::chrono::nanoseconds elapsed) {
+        const auto input = Core::Nx2Debug::TimedInputAt(steps, elapsed);
+        REQUIRE(input);
+        return input->buttons;
+    };
+    REQUIRE(buttons(0ns) == Core::HID::NpadButton::A);
+    REQUIRE(buttons(500ms - 1ns) == Core::HID::NpadButton::A);
+    REQUIRE(buttons(500ms) == Core::HID::NpadButton::None);
+    REQUIRE(buttons(750ms) == Core::HID::NpadButton::B);
+    REQUIRE(buttons(1750ms - 1ns) == Core::HID::NpadButton::B);
+    REQUIRE_FALSE(Core::Nx2Debug::TimedInputAt(steps, 1750ms));
+    REQUIRE_FALSE(Core::Nx2Debug::TimedInputAt(steps, 1h));
+    const auto null = Core::Nx2Debug::ParseTimedInputSteps(
+        json::array({json{{"seconds", 1}, {"buttons", nullptr}}}));
+    REQUIRE(null.size() == 1);
+    REQUIRE(null[0].input.buttons == Core::HID::NpadButton::None);
+}
+
+TEST_CASE("Debug replay steps refuse bad input", "[core][nx2_debug_server]") {
+    const auto one = [](json step) { return json::array({std::move(step)}); };
+    for (const json& bad :
+         {json::array(), json::object(), one(json::array()), one(json::object()),
+          one(json{{"frames", 1}}), one(json{{"seconds", 0}}), one(json{{"seconds", -1}}),
+          one(json{{"seconds", 0.0005}}), one(json{{"seconds", "1"}}),
+          one(json{{"seconds", 600.5}}), one(json{{"seconds", 1}, {"buttons", {"Home"}}}),
+          one(json{{"seconds", 1}, {"buttons", "A"}}),
+          one(json{{"seconds", 1}, {"buttons", json::object({{"first", "A"}})}}),
+          one(json{{"seconds", 1}, {"left_stick", {1.5, 0}}}),
+          json::array({json{{"seconds", 400}}, json{{"seconds", 400}}})}) {
+        CAPTURE(bad.dump());
+        REQUIRE_THROWS_AS(Core::Nx2Debug::ParseTimedInputSteps(bad), std::runtime_error);
+    }
+    json many = json::array();
+    for (int step = 0; step < 1000; ++step) {
+        many.push_back(json{{"seconds", 0.1}});
+    }
+    REQUIRE(Core::Nx2Debug::ParseTimedInputSteps(many).size() == 1000);
+    many.push_back(json{{"seconds", 0.1}});
+    REQUIRE_THROWS_AS(Core::Nx2Debug::ParseTimedInputSteps(many), std::runtime_error);
 }
 
 TEST_CASE("Injected input merges buttons and replaces sticks while installed", "[core][nx2_debug_server]") {

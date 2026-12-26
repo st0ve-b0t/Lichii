@@ -234,5 +234,56 @@ class CacheMetricsTest(unittest.TestCase):
         self.assertIn("| precache_s | 190 | 190 | +0 | +0.0% |", output.getvalue())
 
 
+class TopStutters(unittest.TestCase):
+    def test_window_and_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trace.log")
+            with open(path, "w", encoding="utf-8") as log:
+                log.write(stutter(1, 1, 200, "other"))
+                log.write(stutter(2, 2, 45, "texture"))
+                log.write(stutter(3, 3, 75, "buffer"))
+                log.write(line(3.01, "Nx2StutterDetail frame=3 ms=75.0 "
+                                     "zones=back:update buffers 41.2/3120,draw 9.8/3120 "
+                                     "sites=buffer_download:1x40.2,memory_allocate:2x1.0 "
+                                     "long=back:buffer_download 40.2"))
+                log.write(stutter(4, 4, 75, "present"))
+                log.write(stutter(5, 5, 300, "other"))
+            self.assertNotIn("top_stutters", cache_metrics.parse_log(path))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                cache_metrics.main(["parse", path, "--top", "2", "--start-s", "2", "--end-s", "4"])
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["frames_over_33ms"], 3)
+            rows = result["top_stutters"]
+            self.assertEqual([row["frame"] for row in rows], [3, 4])
+            self.assertEqual(rows[0]["builds"], {"gfx": 1, "compute": 0})
+            self.assertEqual(rows[0]["detail"], {
+                "zones": "back:update buffers 41.2/3120,draw 9.8/3120",
+                "sites": "buffer_download:1x40.2,memory_allocate:2x1.0",
+                "long": "back:buffer_download 40.2",
+            })
+            self.assertIsNone(rows[1]["detail"])
+
+    def test_truncated_builds(self):
+        lines = [cache_metrics.Line(1, "Nx2Stutter frame=1 ms=55.0 cause=other builds=gfx:1,compute:")]
+        rows = cache_metrics.analyze(lines, top=1)["top_stutters"]
+        self.assertIsNone(rows[0]["builds"])
+
+    def test_separate_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trace.log")
+            with open(path, "w", encoding="utf-8") as log:
+                log.write(line(1, "Booting game: 0000000000000001"))
+                log.write(stutter(2, 1, 80, "other"))
+                log.write(line(2.01, "Nx2StutterDetail frame=1 ms=80.0 zones=none sites=none long=none"))
+                log.write(line(3, "Booting game: 0000000000000002"))
+                log.write(stutter(4, 1, 40, "other"))
+            rows = cache_metrics.parse_log(path, top=10)["top_stutters"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["ms"], 40)
+            self.assertIsNone(rows[0]["detail"])
+            self.assertEqual(cache_metrics.parse_log(path, start_s=5, top=1)["top_stutters"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

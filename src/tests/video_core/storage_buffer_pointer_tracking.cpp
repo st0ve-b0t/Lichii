@@ -23,10 +23,12 @@ class TestEnvironment final : public Shader::Environment {
 public:
     bool native{};
     std::vector<u32> scalar_offsets;
+    u32 record_bank{}; ///< Another constant buffer that holds pointers
     TestEnvironment() { stage = Shader::Stage::Compute; }
     bool IsNativeProgram() const override { return native; }
     bool IsCbufStorageBufferPointer(u32 index, u32 offset) override {
-        return index == 0 && std::ranges::find(scalar_offsets, offset) == scalar_offsets.end();
+        return (index == 0 || index == record_bank) &&
+               std::ranges::find(scalar_offsets, offset) == scalar_offsets.end();
     }
     u64 ReadInstruction(u32) override { return 0; }
     u32 ReadCbufValue(u32, u32) override { return 0; }
@@ -552,6 +554,135 @@ TEST_CASE("Pointer table entries stay within the stage's storage buffer limit",
     CHECK(fixture.TrackedOffsets().size() == 31);
     CHECK(std::ranges::count_if(fixture.program.info.storage_buffers_descriptors,
                                 [](const auto& desc) { return desc.indirect_offset != ~0U; }) == 1);
+}
+
+namespace {
+/// Reads 128 bits through the pointer at an offset of a constant buffer
+void LoadThroughSlot(IR::IREmitter& ir, const IR::U32& offset, u32 bank = 0) {
+    const IR::Value pointer{ir.GetCbuf(ir.Imm32(bank), offset, 64, false)};
+    static_cast<void>(ir.LoadGlobal128(Address(ir, IR::U32{ir.CompositeExtract(pointer, 0)},
+                                               IR::U32{ir.CompositeExtract(pointer, 1)})));
+}
+
+/// A copy kernel's records in a constant buffer: a destination pointer at the start of each 32-byte
+/// record and a source pointer 8 bytes in, with the record's offset chosen by a select.
+void EmitRecordCopy(IR::IREmitter& ir, u32 bank = 0) {
+    const IR::U32 lane{ir.LocalInvocationIdX()};
+    const IR::U32 other{ir.LocalInvocationIdY()};
+    const IR::U1 cond{ir.INotEqual(lane, ir.Imm32(0))};
+    const IR::U32 record{ir.Select(cond, IR::U32{ir.ShiftLeftLogical(lane, ir.Imm32(5))},
+                                   IR::U32{ir.ShiftLeftLogical(other, ir.Imm32(5))})};
+    LoadThroughSlot(ir, record, bank);
+    LoadThroughSlot(ir, ir.IAdd(record, ir.Imm32(8)), bank);
+}
+} // Anonymous namespace
+
+TEST_CASE("A field added to a chosen record offset binds that field of every record",
+          "[shader][storage_buffer]") {
+    KernelProgram fixture;
+    fixture.env.native = true;
+    IR::IREmitter ir{fixture.entry};
+    EmitRecordCopy(ir);
+
+    std::vector<u32> expected;
+    for (u32 record = 0; record < 16; ++record) {
+        expected.push_back(record * 32);
+        expected.push_back(record * 32 + 8);
+    }
+    std::vector<u32> offsets{fixture.TrackedOffsets()};
+    std::ranges::sort(offsets);
+    CHECK(offsets == expected);
+}
+
+TEST_CASE("Field pointers that would overflow the storage buffers are left out",
+          "[shader][storage_buffer]") {
+    // The records' first pointers fit the stage and their second ones don't: the program keeps the
+    // first ones instead of being refused. With a limit of 32 both fit, but not with the 16 NVN
+    // buffers that reads of constant buffer 0 at a dynamic offset can add later.
+    KernelProgram fixture;
+    fixture.env.native = true;
+    fixture.storage_buffer_limit = GENERATE(20U, 32U);
+    IR::IREmitter ir{fixture.entry};
+    EmitRecordCopy(ir);
+
+    const std::vector<u32> offsets{fixture.TrackedOffsets()};
+    CHECK(offsets.size() == 16);
+    CHECK(std::ranges::all_of(offsets, [](u32 offset) { return offset % 32 == 0; }));
+}
+
+TEST_CASE("Field pointers count an NVN buffer that is already bound once",
+          "[shader][storage_buffer]") {
+    // 32 pointers in the records and 4 of the NVN buffers, which nothing adds again later.
+    KernelProgram fixture;
+    fixture.env.native = true;
+    fixture.env.record_bank = 3;
+    fixture.storage_buffer_limit = 36;
+    IR::IREmitter ir{fixture.entry};
+    EmitRecordCopy(ir, 3);
+    for (u32 offset = 0x310; offset < 0x350; offset += 0x10) {
+        static_cast<void>(ir.LoadGlobal32(Address(ir, Word(ir, offset), Word(ir, offset + 4))));
+    }
+
+    CHECK(fixture.TrackedOffsets().size() == 36);
+}
+
+TEST_CASE("Pointer table entries leave room for NVN buffers beside field pointers",
+          "[shader][storage_buffer]") {
+    // 32 pointers in the records, the table's 2 holders and up to 16 NVN buffers leave one binding
+    // for the table's 2 entries.
+    KernelProgram fixture;
+    fixture.storage_buffer_limit = 51;
+    EmitTableLoop(fixture, 0);
+    IR::IREmitter ir{fixture.entry};
+    EmitRecordCopy(ir);
+
+    CHECK(fixture.TrackedOffsets().size() == 35);
+    CHECK(std::ranges::count_if(fixture.program.info.storage_buffers_descriptors,
+                                [](const auto& desc) { return desc.indirect_offset != ~0U; }) == 1);
+}
+
+TEST_CASE("A field below the start of the constant buffer leaves its access unrouted",
+          "[shader][storage_buffer]") {
+    // The slots of c0[select(i * 32, j * 32) - 8] start below the buffer, so its access can reach
+    // more of the other access's buffers than a search upwards from there finds.
+    KernelProgram fixture;
+    fixture.env.native = true;
+    fixture.env.scalar_offsets = {0xfffffff8};
+    IR::IREmitter ir{fixture.entry};
+    const IR::U32 lane{ir.LocalInvocationIdX()};
+    const IR::U32 other{ir.LocalInvocationIdY()};
+    const IR::U32 record{ir.Select(ir.INotEqual(lane, ir.Imm32(0)),
+                                   IR::U32{ir.ShiftLeftLogical(lane, ir.Imm32(5))},
+                                   IR::U32{ir.ShiftLeftLogical(other, ir.Imm32(5))})};
+    LoadThroughSlot(ir, ir.IAdd(record, ir.Imm32(0xfffffff8)));
+    LoadThroughSlot(ir, ir.IAdd(ir.ShiftLeftLogical(ir.LocalInvocationIdZ(), ir.Imm32(5)),
+                                ir.Imm32(24)));
+
+    const std::vector<u32> offsets{fixture.TrackedOffsets()};
+    CHECK(offsets.size() == 16);
+    CHECK(std::ranges::find(offsets, 504U) != offsets.end());
+    CHECK(fixture.program.global_memory_route.empty());
+}
+
+TEST_CASE("A record offset that grows around a loop binds one step", "[shader][storage_buffer]") {
+    // P = phi(0x100, P + 8): the slots at the loop's entry and after one step, and no more.
+    KernelProgram fixture;
+    fixture.env.native = true;
+    fixture.entry.AddBranch(&fixture.loop);
+    fixture.loop.AddBranch(&fixture.loop);
+    fixture.program.blocks = {&fixture.entry, &fixture.loop};
+    fixture.program.post_order_blocks = {&fixture.loop, &fixture.entry};
+    fixture.loop.AppendNewInst(IR::Opcode::Phi, {});
+    IR::Inst& phi{fixture.loop.back()};
+    phi.SetFlags(IR::Type::U32);
+    IR::IREmitter ir{fixture.loop};
+    phi.AddPhiOperand(&fixture.entry, ir.Imm32(0x100));
+    phi.AddPhiOperand(&fixture.loop, ir.IAdd(IR::U32{&phi}, ir.Imm32(8)));
+    LoadThroughSlot(ir, IR::U32{&phi});
+
+    std::vector<u32> offsets{fixture.TrackedOffsets()};
+    std::ranges::sort(offsets);
+    CHECK(offsets == std::vector<u32>{0x100, 0x108});
 }
 
 TEST_CASE("Programs that read more pointers than a stage binds are rejected",
