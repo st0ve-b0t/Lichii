@@ -811,7 +811,7 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
             Service::BCAT::Nextendo::PrepareForGame(title_id);
         }
     }
-    const Core::SystemResultStatus load_result = state->system.Load(*state->emu_window, lp.filepath, load_parameters);
+    const Core::SystemResultStatus load_result = state->system.TryLoad(*state->emu_window, lp.filepath, load_parameters);
     switch (load_result) {
     case Core::SystemResultStatus::Success:
         if (restarted) {
@@ -844,6 +844,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         return SDL_APP_FAILURE;
     case Core::SystemResultStatus::ErrorVideoCore:
         LOG_CRITICAL(Frontend, "Failed to initialize VideoCore!");
+        return SDL_APP_FAILURE;
+    case Core::SystemResultStatus::ErrorUnknown:
+        LOG_CRITICAL(Frontend, "The game could not be loaded. The error above says why.");
         return SDL_APP_FAILURE;
     default:
         const u16 loader_id = u16(Core::SystemResultStatus::ErrorLoader);

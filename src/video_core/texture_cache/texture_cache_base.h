@@ -608,9 +608,19 @@ public:
     void WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t size,
                       std::span<const std::pair<DAddr, size_t>> gpu_written_dest);
 
-    /// Copies any existing GPU-modified cached images covered by a compute shader's storage-buffer
-    /// write range into the GPU buffer before the dispatch, preserving untouched pixels on partial
-    /// or sparse writes. Returns true if any GPU work was recorded.
+    /// After a DMA fill or copy of [gpu_addr, +size), which the buffer cache's buffer has or will
+    /// take from guest memory: a dispatch needs nothing from the images it covers.
+    void NoteBufferReplaced(GPUVAddr gpu_addr, size_t size);
+
+    /// After [device_addr, +size) in the buffers may have lost what the images there hold: the
+    /// next dispatch over one takes it from the image again.
+    void ForgetBufferContents(DAddr device_addr, size_t size);
+
+    /// Copies the cached images covered by a compute shader's storage-buffer write range that the
+    /// GPU wrote since the buffer last had their contents into the GPU buffer before the dispatch,
+    /// preserving untouched pixels on partial or sparse writes. Returns true if a copy to the
+    /// buffer was recorded. Copies between aliased images don't count: the callers only reset the
+    /// state they track, and those copies either bind nothing or reset it themselves.
     bool PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_offset, DAddr device_addr,
                                     GPUVAddr gpu_addr, u32 write_size, bool exact_size);
 
@@ -688,6 +698,10 @@ public:
                                  std::span<const VideoCommon::BufferImageCopy> copies,
                                  GPUVAddr address = 0, size_t size = 0,
                                  std::optional<bool> stencil_low_override = std::nullopt);
+
+    /// Logs, at most every ten seconds, that a multisampled image had no device memory for the
+    /// image it is copied through, so that `operation` left it as it was.
+    void NoteRefusedHelper(std::string_view operation, const ImageBase& image);
 
     /// Return true when a CPU region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(DAddr addr, size_t size);
@@ -783,8 +797,15 @@ private:
     [[nodiscard]] bool TryUnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size,
                                          bool can_download);
     void LandPendingDownloads(WritebackRanges::TickedRanges& landed);
+    /// Images without memory for their helper image, and those written after them, stay marked as
+    /// GPU modified for a later read.
     void DownloadImages(std::span<ImageId> images,
                         std::span<const WritebackRanges::TickedRange> landed);
+    /// Records the image's download. False when it is multisampled and the image it is copied
+    /// through has no memory; nothing was recorded or changed then.
+    template <typename Map>
+    [[nodiscard]] bool DownloadUnlessRefused(Image& image, Map& map,
+                                             std::span<const BufferImageCopy> copies);
 
     void RefreshContents(Image& image, ImageId image_id);
     void NoteHostOutOfMemory(std::string_view operation, const ImageBase& image);
@@ -1339,6 +1360,12 @@ private:
     Common::ScratchBuffer<u8> unswizzle_data_buffer;
     u64 host_oom_retry_frame{};
     u64 download_oom_retry_frame{};
+    /// Guest memory of images a read couldn't download. The read disarmed its traps, and they are
+    /// armed again at the frame below: at once, the read would trap forever.
+    KeepRanges refused_read_ranges;
+    u64 refused_read_retry_frame{};
+    u64 refused_helpers{};
+    std::chrono::steady_clock::time_point refused_helper_log_time{};
     u64 host_oom_failures{};
     std::chrono::steady_clock::time_point host_oom_log_time{};
     /// What the last CPU upload spent touching, reading and untiling guest memory, for

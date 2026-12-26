@@ -69,7 +69,9 @@ std::pair<std::array<Shader::TransformFeedbackVarying, 256>, u32> MakeTransformF
     for (size_t buffer = 0; buffer < state.layouts.size(); ++buffer) {
         const auto& locations = state.varyings[buffer];
         const auto& layout = state.layouts[buffer];
-        const u32 varying_count = layout.varying_count;
+        // A layout register names four attributes; those past a buffer's last one don't exist.
+        const u32 varying_count =
+            (std::min)(layout.varying_count, static_cast<u32>(locations.size() * 4));
         u32 highest = 0;
         for (u32 offset = 0; offset < varying_count; ++offset) {
             const auto get_attribute = [&locations](u32 index) -> u32 {
@@ -100,7 +102,8 @@ std::pair<std::array<Shader::TransformFeedbackVarying, 256>, u32> MakeTransformF
                 UNIMPLEMENTED_IF_MSG(attribute % 4 != 0, "Unaligned TFB {}", attribute);
 
                 const auto base_index = attribute / 4;
-                while (offset + 1 < varying_count && base_index == get_attribute(offset + 1) / 4) {
+                while (offset + 1 < varying_count && varying.components < 4 - attribute % 4 &&
+                       base_index == get_attribute(offset + 1) / 4) {
                     ++offset;
                     ++varying.components;
                 }

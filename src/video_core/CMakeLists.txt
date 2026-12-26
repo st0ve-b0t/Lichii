@@ -44,6 +44,7 @@ add_library(video_core STATIC
     dirty_flags.h
     dma_pusher.cpp
     dma_pusher.h
+    dma_pusher_report.cpp
     due_composites.h
     engines/sw_blitter/blitter.cpp
     engines/sw_blitter/blitter.h

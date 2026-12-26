@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sockets/sfdnsres.h"
 #include "core/hle/service/sockets/sockets.h"

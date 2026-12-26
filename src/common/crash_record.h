@@ -4,9 +4,12 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <source_location>
 #include <span>
 #include <string>
+
+#include "common/memory_numbers.h"
 
 /// A small text file that a dying process leaves for the next start, which can make an automatic
 /// report of it (docs/nx2/automatic-reports.md). Off until Enable, and it stays on this PC.
@@ -41,10 +44,11 @@ struct Failure {
 /// crashed thread: it allocates nothing and takes no lock of Lichii's.
 void Write(const Failure& failure);
 
-/// Says whether the calling thread handles an error about memory. A crash while it does is recorded
-/// as a lack of memory, and an error that the thread recovers from leaves nothing. Returns what it
-/// was before.
-bool SetOutOfMemory(bool out_of_memory);
+/// The refused request while the calling thread handles an error about memory, or nothing. A crash
+/// while it does is recorded as a lack of memory, and an error that the thread recovers from leaves
+/// nothing. Returns what it was before.
+std::optional<MemoryNumbers::Refused> SetOutOfMemory(
+    std::optional<MemoryNumbers::Refused> refused);
 
 /// Write for a failure that Lichii noticed itself, with the calling thread's stack.
 void WriteHere(Kind kind, std::source_location where = std::source_location::current(),

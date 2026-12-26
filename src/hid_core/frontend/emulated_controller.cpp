@@ -12,6 +12,7 @@
 #include <ranges>
 #include <thread>
 #include <utility>
+#include "common/settings.h"
 #include "common/thread.h"
 #include "common/assert.h"
 #include "hid_core/frontend/emulated_controller.h"

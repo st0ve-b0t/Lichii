@@ -3,15 +3,23 @@
 
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/page_table.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/device_memory.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/kernel.h"
+#include "core/memory.h"
 #include "tests/core/system_test_context.h"
+#include "tests/video_core/null_rasterizer.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/engines/fermi_2d.h"
@@ -190,6 +198,159 @@ TEST_CASE("GPFIFO returns to a parked register write even when word counts match
                                  {0x4c8, 12}, {0x5c9, 23}, {0x5ca, 24}});
     CHECK(pusher.parked_methods.empty());
     CHECK(pusher.dma_state.method_count == 0);
+}
+
+TEST_CASE("GPFIFO runs lists the game writes after it submits them",
+          "[video_core][dma_pusher]") {
+    REQUIRE_FALSE(VideoCommon::GpuSplit::Get().Active());
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    NullRasterizer rasterizer;
+    auto process = std::make_unique<Kernel::KProcess>(system.Kernel());
+    auto& table = process->GetPageTable().GetImpl();
+    table.Resize(24, 12);
+    u8* const backing = physical.GetPointerFromRaw<u8>(0x10000);
+    std::memset(backing, 0, 0x4000);
+    for (u64 page = 0; page < 4; ++page) {
+        table.entries.GetAndFault(0x10 + page)
+            .Store(false, Common::PageType::Memory, 1,
+                   reinterpret_cast<uintptr_t>(backing) - 0x10000);
+    }
+    process->GetMemory().SetCurrentPageTable(*process);
+    const Core::Asid asid = device_memory.RegisterProcess(&process->GetMemory());
+    device_memory.BindInterface(&rasterizer);
+    device_memory.Map(0x10000, 0x10000, 0x4000, asid);
+    SCOPE_EXIT {
+        device_memory.Unmap(0x10000, 0x4000);
+        device_memory.UnregisterProcess(asid);
+        system.Kernel().UnregisterKernelObject(process.get());
+    };
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31};
+    memory.BindRasterizer(&rasterizer);
+    memory.Map(0x100000, 0x10000, 0x4000, Tegra::PTEKind::PITCH, false);
+    Tegra::Control::ChannelState channel{0};
+    Tegra::DmaPusher pusher{system, memory, channel};
+    pusher.BindRasterizer(&rasterizer);
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    SCOPE_EXIT { Tegra::g_nx2_ampere.store(ampere); };
+    Tegra::Nx2AcquiredWords::Get().Clear();
+    SCOPE_EXIT { Tegra::Nx2AcquiredWords::Get().Clear(); };
+    SerialEngine engine;
+    engine.execution_mask.set();
+    pusher.BindSubchannel(&engine, 0, Tegra::Engines::EngineTypes::Maxwell3D);
+
+    constexpr GPUVAddr gate = 0x100000;
+    constexpr GPUVAddr commands = 0x101000;
+    constexpr GPUVAddr semaphore = 0x102000;
+    constexpr u32 acquire_gequal = 4;
+    const auto cpu_write = [&](GPUVAddr address, u32 value) {
+        std::memcpy(backing + (address - gate), &value, sizeof(value));
+    };
+    const auto write_words = [&](GPUVAddr address, std::span<const u32> words) {
+        for (size_t i = 0; i < words.size(); ++i) {
+            cpu_write(address + i * sizeof(u32), words[i]);
+        }
+    };
+    const auto header = [](u32 method, u32 count) {
+        return Tegra::BuildCommandHeader(static_cast<Tegra::BufferMethods>(method), count,
+                                         Tegra::SubmissionMode::Increasing)
+            .argument;
+    };
+    // As nvhost_gpu::SubmitGPFIFOImpl: the entry with a copy of its words.
+    const auto submit = [&](GPUVAddr address, u32 size) {
+        Tegra::CommandList list{1};
+        list.command_lists[0].addr.Assign(address);
+        list.command_lists[0].size.Assign(size);
+        list.snapshot_suspensions = pusher.suspensions.load();
+        pusher.SampleGates(list);
+        list.submitted_offsets.push_back(0);
+        list.submitted_words.resize(size);
+        memory.ReadBlockUnsafe(address, list.submitted_words.data(), size * sizeof(u32));
+        return list;
+    };
+    const auto run = [&] {
+        while (Tegra::DmaPusherTestAccess::Step(pusher)) {
+        }
+    };
+    const auto check_ran_new_words = [&] {
+        REQUIRE(engine.received.size() == 1);
+        CHECK(engine.received[0].first == 0x4c8);
+        CHECK(engine.received[0].second == 7);
+    };
+
+    write_words(gate, std::array{header(0x4, 4), u32{0}, static_cast<u32>(semaphore), u32{1},
+                                 acquire_gequal});
+    write_words(commands, std::array{header(0x4c7, 1), u32{0xdead}});
+
+    SECTION("released while the channel waits") {
+        pusher.Push(submit(gate, 5));
+        pusher.Push(submit(commands, 2));
+        run();
+        REQUIRE(pusher.HasPendingAcquire());
+        write_words(commands, std::array{header(0x4c8, 1), u32{7}});
+        cpu_write(semaphore, 1);
+        run();
+        check_ran_new_words();
+    }
+    // The channel knows the semaphore from an earlier acquire.
+    const auto acquire_once = [&] {
+        pusher.Push(submit(gate, 5));
+        cpu_write(semaphore, 1);
+        run();
+        cpu_write(gate + 3 * sizeof(u32), 2);
+    };
+    SECTION("released before the GPU thread reaches the acquire") {
+        acquire_once();
+        auto gate_list = submit(gate, 5);
+        auto command_list = submit(commands, 2);
+        write_words(commands, std::array{header(0x4c8, 1), u32{7}});
+        cpu_write(semaphore, 2);
+        pusher.Push(std::move(gate_list));
+        SECTION("with the list queued behind it") {}
+        SECTION("with the list still on its way") {
+            run();
+        }
+        pusher.Push(std::move(command_list));
+        run();
+        check_ran_new_words();
+    }
+    // The lists below were finished when submitted, and their memory is reused before they run.
+    SECTION("released before they were submitted") {
+        write_words(commands, std::array{header(0x4c8, 1), u32{7}});
+        SECTION("on a semaphore the channel knows") {
+            acquire_once();
+        }
+        SECTION("on a semaphore it acquires for the first time") {}
+        cpu_write(semaphore, 2);
+        auto gate_list = submit(gate, 5);
+        auto command_list = submit(commands, 2);
+        write_words(commands, std::array{header(0x4c7, 1), u32{0xbeef}});
+        pusher.Push(std::move(gate_list));
+        pusher.Push(std::move(command_list));
+        run();
+        check_ran_new_words();
+    }
+    SECTION("released by the GPU after they were submitted") {
+        write_words(commands, std::array{header(0x4c8, 1), u32{7}});
+        acquire_once();
+        auto gate_list = submit(gate, 5);
+        auto command_list = submit(commands, 2);
+        SECTION("with a semaphore release") {
+            memory.Write<u32>(semaphore, 2);
+        }
+        SECTION("with a block of data") {
+            const std::array<u32, 3> block{0, 2, 0};
+            memory.WriteBlockUnsafe(semaphore - sizeof(u32), block.data(), sizeof(block));
+        }
+        write_words(commands, std::array{header(0x4c7, 1), u32{0xbeef}});
+        pusher.Push(std::move(gate_list));
+        pusher.Push(std::move(command_list));
+        run();
+        check_ran_new_words();
+    }
 }
 
 TEST_CASE("Unsplit command parser invalidates reuse before other engine state and execution",

@@ -180,6 +180,11 @@ struct ImageBase {
     /// after it are bytes it holds older copies of, unless it rendered over them itself (which the
     /// cache can't tell from a render elsewhere in it).
     u64 load_tick = 0;
+    /// The cache's modification counter when the buffer cache's buffer last held all the image
+    /// did (PrepareComputeStorageWrite, SyncComputeStorageWrite, NoteBufferReplaced). While the
+    /// image has no newer modification_tick, the buffer's bytes are the same or newer: writes that
+    /// only reach the buffer don't tell the image.
+    u64 buffer_tick = 0;
     /// frame_tick + 1 of the first frame a render pass other than a clear wrote it since the guest
     /// last did, or 0.
     u64 first_written_frame = 0;

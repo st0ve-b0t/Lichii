@@ -54,6 +54,10 @@ struct HostTranslateInfo {
     /// True when typeless image reads must declare a format (no formatless storage image reads)
     bool needs_typeless_read_formats{};
     bool support_storage_image_extended_formats{};
+    /// True when compute programs should index one descriptor array of their storage buffers where
+    /// an access finds its buffer at run time (NVIDIA: a case per buffer at each access builds
+    /// slowly). Needs nonuniform storage buffer array indexing.
+    bool index_storage_buffer_array{};
 
     /// The properties that change which values translation reads from the environment, a bit
     /// each: those deciding a pass that reads values, or a pass that changes the program before

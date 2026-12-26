@@ -958,6 +958,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .needs_lrz_disable = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
         .needs_typeless_read_formats = !formatless_reads,
         .support_storage_image_extended_formats = device.IsStorageImageExtendedFormatsSupported(),
+        .index_storage_buffer_array = profile.select_global_memory_buffer &&
+                                      device.IsStorageBufferArrayNonUniformIndexingSupported(),
     };
     // MoltenVK allows 16 samplers a stage, but more in sets from update-after-bind pools, which
     // it puts in Metal argument buffers. Layouts over the core limits take such a pool
@@ -5184,6 +5186,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
         Shader::Optimization::SharedMemoryBoundsPass(program, max_shared_memory);
         program.shared_memory_size = max_shared_memory;
     }
+    KeepKnownRouting(program, key.unique_hash);
     std::unique_ptr<ComputePipeline> pipeline;
     const u64 ir_bytes = emit_pools ? IrBytes(std::span(&program, 1)) : 0;
     if (auto ir_reservation = emit_pools ? queued_ir.TryReserve(ir_bytes) : nullptr) {

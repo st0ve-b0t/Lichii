@@ -707,6 +707,26 @@ TEST_CASE("An automatic report is sent once a day and can be deleted",
     REQUIRE(BugReports::SentReports(options.directory).empty());
 }
 
+TEST_CASE("An earlier yes sends no memory or graphics numbers before the player was told",
+          "[frontend_common][report_upload][privacy]") {
+    const Setup setup;
+    const json numbers{{"pc_left_mib", 430}, {"refused_graphics_kib", 65536}};
+    const json start{{"error", "VK_ERROR_INITIALIZATION_FAILED"}, {"cards", 0}};
+    for (const bool told : {false, true}) {
+        FakeServer server;
+        Updates updates;
+        auto options = setup.Options(server.Url());
+        options.directory /= told ? "told" : "not told";
+        BugReports::Queue queue{options, updates.Listener()};
+        auto report = Crash();
+        report.body["memory"] = numbers;
+        report.body["graphics_start"] = start;
+        queue.AddAutomatic(BugReports::Sendable(report, told));
+        REQUIRE(updates.Wait(State::Sent));
+        CHECK(server.last_summary == (told ? report : Crash()).body);
+    }
+}
+
 TEST_CASE("An automatic report waits from its first failure", "[frontend_common][report_upload]") {
     const Setup setup;
     FakeServer server;

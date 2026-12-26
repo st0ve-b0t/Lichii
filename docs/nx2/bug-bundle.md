@@ -64,7 +64,7 @@ Browse a bundle with `python3 -I tools/nx2/bundle_index.py <zip> [--out DIR]`. I
 `LICHII_BUG_REPORT_URL` sets the report server when Lichii is built. It is empty by default: then
 nothing is sent, and **Save** writes the zip. With a server, the panel has **Send**, and a link that
 saves a smaller zip to share by hand. `release-binaries` sets it for every run started on
-Lichii's `nx2`, published or not; other branches, forks and the scheduled cache runs keep it empty. An unpublished
+Lichii's `nx2`, published or not; other branches and forks keep it empty. An unpublished
 build (`Test build 771`) sends its reports as channel `dev`, so the server doesn't take it for a release, and it
 sends no [automatic reports](automatic-reports.md). `src/frontend_common/bug_report_upload.h` holds the client. The
 server and the upload API are in `tools/bug-reports-server/`.
@@ -119,6 +119,7 @@ Parts are added in this order while they fit; those before the screenshot are sm
 | `events.txt` | What happened since Lichii started: boots, failed loads, pauses, changed settings and sleep, with times in UTC. |
 | `threads-host.txt` | Every named thread (Windows) or every thread (Linux, macOS) of Lichii, looked at three times 0.5 s apart: CPU use and each different call stack. Frames are `module+0xoffset`; resolve them with `tools/nx2/symbolize.py` and the build, platform and build ID in `bundle.json` (see [symbols.md](symbols.md)). A list of the modules with their build IDs follows the stacks. On Linux, frames are return addresses found on the stack, so a few can be left over from earlier calls. |
 | `threads-guest.txt` | Every guest thread: priority, core, state, what it waits for (condition variable or arbiter key, lock and its holder, kernel objects) and its call stack. See [What a guest thread waits for](#what-a-guest-thread-waits-for). |
+| `stalls.txt` | Nightlies and test builds only: what every thread did during the last stalls. See [Stalls](#stalls). |
 | `crashes/<time>.txt` | Earlier sessions that ended in a crash or a lost GPU, at most five: build, game, crash lines and the last 48 KiB of the log. Lichii makes them at its next start and keeps them in `<log dir>/crash-records/`. |
 | `screenshot.png` | The presented frame, at most 1080 lines. |
 | `frame/manifest.jsonl` | The frame dump manifest (`EDEN_NX2_FRAME_DUMP` with `_SAMPLED`, see [debugging-tools.md](debugging-tools.md)). Previews are JPEGs (`"png": null, "preview": "<name>.jpg"`) of at most 512 pixels a side; stats come from the full-precision data. `.raw.zst` files are not written (`"raw": null`). Sampled textures keep every level of their view, BCn and ASTC decoded for the preview (`"decoded"`). They take at most half the 1 GiB capture budget and none more than 64 MiB, so the passes after them still fit: a mip chain that does not fit loses its finest levels first (`"levels_skipped_for_size"`), and one whose coarsest level does not fit is listed with `"skipped": "size"`. `gpu_written` says whether the graphics card wrote a sampled image: false means that no draw, dispatch, clear or copy did, or that the game replaced it from the CPU since. A write through a buffer over the same memory does not count, and a dispatch that was set up but then skipped does. |
@@ -148,6 +149,25 @@ t88 prio 44 core 0: Waiting (Synchronization) "MainThread"
 - `Waiting (IPC)` waits for a service's reply or, in a thread that serves a light session, for the next request. The report doesn't say which service or session; the call stack often does.
 
 The objects are read when the report is made. Nothing is recorded while the game runs. Like the rest of the thread list, this needs the scheduler lock, so a game that is stuck with that lock held has no `threads-guest.txt`, and `bundle.json` lists it under `incomplete`.
+
+## Stalls
+
+A stall of a few seconds is over by the time the player presses Ctrl+F12, so `threads-host.txt` and `threads-guest.txt` show the game after it. When a running game shows no frame for a second, `Core::Nx2Debug::StallWatch` reads the same two lists right then. It looks at most once in a stall and once in 30 s, and keeps the last three of the session in memory. They leave the PC only in a report the player sends.
+
+Each stall starts with times counted from its last frame:
+
+```
+=== Last frame 41.2 s before the report ===
+After that frame: threads of Lichii read from 1.102 s to 1.655 s, threads of the game at 1.656 s, next frame at 2.514 s
+Memory at the first look: commit left 5120 MiB, RAM available 8192 MiB
+While Lichii's threads were read: 5120 entries into the game's code, 0 KiB read, 0 pipelines built, 0 GPU ticks, 0 GPU commands
+```
+
+- Commit is the memory Windows can still give out: RAM and page file. Other systems don't report it.
+- Lichii's threads are read three times 0.25 s apart, before the game's. Reading the game's threads takes the scheduler lock, and letting it go can wake a core. A next frame right after that hints at a core that slept with a thread to run.
+- Windows has to pause each thread for a moment to read it. When every CPU is taken by urgent threads that never wait, that could make the stall worse, so Lichii stops once one pass takes over 0.1 s. `Stopped early` says so, and the threads after that have fewer stacks or none.
+- A stall longer than the look has a list from its middle. When the next frame came before the threads were read, the lists show the game after it.
+- Long loads without a frame are in it too.
 
 ## bundle.json
 

@@ -11,6 +11,7 @@
 #include <exception>
 #include <memory>
 #include <new>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -203,7 +204,7 @@ public:
                 } catch (...) {
                     lent_error = std::current_exception();
                     // The thread that gets the error handles it from here on.
-                    lent_out_of_memory = Common::CrashRecord::SetOutOfMemory(false);
+                    lent_out_of_memory = Common::CrashRecord::SetOutOfMemory(std::nullopt);
                 }
             }
             read_at += header.bytes;
@@ -511,7 +512,7 @@ private:
     u64 lent{};
     u64 out_of_order{};
     std::exception_ptr lent_error;
-    bool lent_out_of_memory{};
+    std::optional<Common::MemoryNumbers::Refused> lent_out_of_memory;
     std::atomic<u64> freed{};
     std::atomic<u64> played{};
 

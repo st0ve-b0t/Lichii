@@ -206,6 +206,7 @@ public:
 
     bool CanDownloadMsaa(const VideoCommon::ImageInfo& info) const;
 
+    /// Null when the device has no memory for it.
     [[nodiscard]] VkImage AcquireMsaaScratchImage(const VkImageCreateInfo& image_ci);
 
     void ReleaseMsaaScratchImage(VkImage image);
@@ -242,7 +243,9 @@ public:
 
     void ReinterpretImage(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
 
-    [[nodiscard]] ByteAddressedShadow CreateByteAddressedShadow(const ImageView& view);
+    /// Nothing when the device has no memory for the R32 image.
+    [[nodiscard]] std::optional<ByteAddressedShadow> CreateByteAddressedShadow(
+        const ImageView& view);
 
     void RetireByteAddressedShadow(const ByteAddressedShadow& shadow);
 
@@ -273,6 +276,9 @@ public:
     void AccelerateImageUploadLayers(Image&, const StagingBufferRef&,
                                      std::span<const VideoCommon::SwizzleParameters>,
                                      std::span<const u32> layers);
+
+    /// Whether the two copies below take `image`: ask before scaling it down for them.
+    [[nodiscard]] bool CanCopyComputeStorage(const Image& image) const;
 
     /// Copies an existing GPU-modified texture image into a compute storage buffer before a
     /// dispatch so untouched pixels are preserved when the dispatch performs partial or sparse

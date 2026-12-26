@@ -541,11 +541,9 @@ TEST_CASE("AbCycle: a run finds what saves time and what doesn't", "[video_core]
     CHECK(game.Row("work").find("FASTER") != std::string::npos);
     CHECK(game.Row("draws").find("SLOWER") != std::string::npos);
     // A "probably" comes up by chance now and then, a plain verdict hardly ever.
-    CHECK(game.Row("mesh").find("FASTER") == std::string::npos);
-    CHECK(game.Row("mesh").find("SLOWER") == std::string::npos);
     CHECK(game.Row("off").find("compared with") != std::string::npos);
     // Every setting got its turn, for about as long.
-    CHECK(game.frames_by_setting.size() == 5);
+    CHECK(game.frames_by_setting.size() == 4);
 }
 
 TEST_CASE("AbCycle: it waits for the spot and starts over in another", "[video_core]") {

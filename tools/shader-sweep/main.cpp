@@ -676,6 +676,7 @@ Shader::HostTranslateInfo OfflineHost() {
         field("single_lane_geometry_subgroups", &H::single_lane_geometry_subgroups);
         field("support_byte_addressed_r16", &H::support_byte_addressed_r16);
         field("support_handle_table_arrays", &H::support_handle_table_arrays);
+        field("index_storage_buffer_array", &H::index_storage_buffer_array);
     });
     host.ApplyDescriptorLimitPolicy();
     return host;
@@ -892,6 +893,7 @@ std::vector<PipelineStage> CompileLegacyPipeline(std::span<OfflineEnvironment> e
         Shader::Maxwell::Flow::CFG cfg{env, flow_pool, Shader::Maxwell::Location{env.EntryPoint()}};
         auto program = Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host);
         diagnostic["phase"] = "spirv";
+        Vulkan::KeepKnownRouting(program, shader_hash);
         stages.push_back({0, Stage::Compute, Vulkan::EmitComputeShader(profile, program, shader_hash)});
         diagnostic.erase("failed_slot");
         return stages;

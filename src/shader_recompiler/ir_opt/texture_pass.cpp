@@ -18,7 +18,6 @@
 
 #include "common/logging.h"
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "shader_recompiler/byte_addressed_image.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"

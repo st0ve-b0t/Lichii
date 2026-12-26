@@ -139,6 +139,13 @@
               </layout>
              </widget>
             </item>
+            <item>
+             <widget class="QCheckBox" name="gdb_allow_network">
+              <property name="text">
+               <string>Allow connections from the network</string>
+              </property>
+             </widget>
+            </item>
            </layout>
           </widget>
          </item>

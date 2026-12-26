@@ -144,7 +144,7 @@ struct DownsamplePushConstants {
 
 /// EDEN_NX2_FRAME_GEN_CHECK=1: rejects motion the coarsest search doesn't find backward too, and
 /// shows the nearer real frame where the motion is not to be trusted (optical_flow_rules.h).
-bool ChecksMotion() {
+static bool ChecksMotion() {
     static const bool checks = [] {
         const char* const value = std::getenv("EDEN_NX2_FRAME_GEN_CHECK");
         return value != nullptr && value[0] == '1';

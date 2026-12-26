@@ -14,6 +14,7 @@
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/image_view_info.h"
+#include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/util.h"
 
 namespace VideoCommon {
@@ -177,7 +178,6 @@ bool HoldsStorageWrites(const ImageBase& image, const SubresourceRange& range) n
 }
 
 bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_id) {
-    static constexpr auto OPTIONS = RelaxedOptions::Size | RelaxedOptions::Format;
     ASSERT(lhs.info.type == rhs.info.type);
     std::optional<SubresourceBase> base;
     if (lhs.info.type == ImageType::Linear) {
@@ -186,7 +186,8 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
         // We are passing relaxed formats as an option, having broken views/bgr or not won't matter
         static constexpr bool broken_views = false;
         static constexpr bool native_bgr = true;
-        base = FindSubresource(rhs.info, lhs, rhs.gpu_addr, OPTIONS, broken_views, native_bgr);
+        base = FindSubresource(rhs.info, lhs, rhs.gpu_addr, AliasOptions(lhs.info, rhs.info),
+                               broken_views, native_bgr);
     }
     if (!base) {
         LOG_ERROR(HW_GPU, "Image alias should have been flipped");
@@ -229,7 +230,20 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
             .height = (std::min)(lhs_size.height, rhs_size.height),
             .depth = (std::min)(lhs_size.depth, rhs_size.depth),
         };
-        if (copy_size.width == 0 || copy_size.height == 0) {
+        // Copies between sample counts are draws: their extent counts the destination's pixels.
+        const auto pixels = [&](const ImageInfo& dst) {
+            const bool converts = lhs.info.num_samples != rhs.info.num_samples;
+            const auto [samples_x, samples_y] = SamplesLog2(converts ? dst.num_samples : 1);
+            return Extent3D{
+                .width = copy_size.width >> samples_x,
+                .height = copy_size.height >> samples_y,
+                .depth = copy_size.depth,
+            };
+        };
+        const Extent3D to_lhs_size = pixels(lhs.info);
+        const Extent3D to_rhs_size = pixels(rhs.info);
+        if (to_lhs_size.width == 0 || to_lhs_size.height == 0 || to_rhs_size.width == 0 ||
+            to_rhs_size.height == 0) {
             LOG_WARNING(HW_GPU, "Copy size is smaller than block size. Mip cannot be aliased.");
             continue;
         }
@@ -255,14 +269,14 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
             .dst_subresource = rhs_subresource,
             .src_offset = lhs_offset,
             .dst_offset = rhs_offset,
-            .extent = copy_size,
+            .extent = to_lhs_size,
         });
         [[maybe_unused]] const ImageCopy& to_rhs_copy = rhs_alias.copies.emplace_back(ImageCopy{
             .src_subresource = rhs_subresource,
             .dst_subresource = lhs_subresource,
             .src_offset = rhs_offset,
             .dst_offset = lhs_offset,
-            .extent = copy_size,
+            .extent = to_rhs_size,
         });
         ASSERT_MSG(ValidateCopy(to_lhs_copy, lhs.info, rhs.info), "Invalid RHS to LHS copy");
         ASSERT_MSG(ValidateCopy(to_rhs_copy, rhs.info, lhs.info), "Invalid LHS to RHS copy");

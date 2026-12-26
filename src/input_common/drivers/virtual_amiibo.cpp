@@ -12,7 +12,6 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
-#include "common/settings.h"
 #include "input_common/drivers/virtual_amiibo.h"
 
 namespace InputCommon {

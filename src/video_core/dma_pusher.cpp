@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -50,6 +52,7 @@
 #include "video_core/nx2_list_macro_trace.h"
 #include "video_core/query_dma.h"
 #include "video_core/rasterizer_interface.h"
+#include "video_core/video_core.h"
 
 namespace Tegra {
 
@@ -261,6 +264,10 @@ private:
 
     static void Copy(const Job& job) {
         CommandList& list = *job.list;
+        if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
+            list.copied_at = std::chrono::steady_clock::now();
+            list.copied_from = 0;
+        }
         for (size_t i = 0; i < list.command_lists.size() && i < list.submitted_offsets.size();
              ++i) {
             const CommandListHeader& entry = list.command_lists[i];
@@ -302,6 +309,7 @@ void DmaPusher::WaitForSnapshotCopies() {
 }
 
 bool DmaPusher::QueueSnapshotCopy(CommandList& list, u64 now) {
+    SampleGates(list);
     const u64 number = SnapshotCopier::Get().Queue({&memory_manager, &list});
     if (number == 0) {
         return false;
@@ -317,6 +325,9 @@ namespace {
 
 static_assert(DmaPusher::DmaRegisterCount == Engines::MaxwellDMA::RegisterCount);
 static_assert(DmaPusher::InlineToMemoryRegisterCount == Engines::KeplerMemory::Regs::NUM_REGS);
+
+/// The first method KeplerCompute has no register for (native_registers).
+constexpr u32 ComputeMethodEnd = 0x1000;
 
 bool IsUnsupportedFermi2DMethod(Engines::EngineTypes type, u32 method) {
     return type == Engines::EngineTypes::Fermi2D && method >= Engines::Fermi2D::Regs::NUM_REGS;
@@ -951,7 +962,12 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
     auto& split = VideoCommon::GpuSplit::Get();
     const bool split_active = split.Active();
     const bool split_front_macros = split_active && split.FrontMacros();
-    for (size_t index = 0; index < commands.size();) {
+    size_t index = 0;
+    std::optional<ParseScope> parse_scope;
+    if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
+        parse_scope.emplace(*this, commands, word_offset, index, source);
+    }
+    while (index < commands.size()) {
         // Data word of methods command
         if (dma_state.method_count && dma_state.non_incrementing) {
             auto const& command_header = commands[index]; //must ref (MUltiMethod re)
@@ -1300,6 +1316,10 @@ void DmaPusher::CallMethod(u32 argument) {
         if (IsUnsupportedFermi2DMethod(engine_type, dma_state.method)) {
             return;
         }
+        if (engine_type == Engines::EngineTypes::KeplerCompute &&
+            dma_state.method >= ComputeMethodEnd) {
+            ReportBadCommands("compute method out of range");
+        }
         if (engine_type == Engines::EngineTypes::Maxwell3D && split.Active() &&
             split.FrontMacros()) {
             auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
@@ -1370,6 +1390,10 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
         const auto engine_type = subchannel_type[dma_state.subchannel];
         if (IsUnsupportedFermi2DMethod(engine_type, dma_state.method)) {
             return;
+        }
+        if (engine_type == Engines::EngineTypes::KeplerCompute &&
+            dma_state.method >= ComputeMethodEnd) {
+            ReportBadCommands("compute method out of range");
         }
         if (engine_type == Engines::EngineTypes::Maxwell3D && split.Active() &&
             split.FrontMacros()) {
@@ -1522,7 +1546,12 @@ void DmaPusher::NoteEngineWrites(Engines::EngineTypes type, u32 method) {
 void DmaPusher::RefreshSnapshot(CommandList& list, u64 now, size_t first_entry) {
     // An older job of the copier (queued at an earlier resume) still writes these words.
     WaitForCopyJob(list);
+    SampleGates(list);
     list.snapshot_suspensions = now;
+    if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
+        list.copied_at = std::chrono::steady_clock::now();
+        list.copied_from = first_entry;
+    }
     for (size_t i = first_entry; i < list.command_lists.size() && i < list.submitted_offsets.size();
          ++i) {
         const CommandListHeader& entry = list.command_lists[i];
@@ -1534,6 +1563,98 @@ void DmaPusher::RefreshSnapshot(CommandList& list, u64 now, size_t first_entry) 
                                        entry.size * sizeof(u32));
     }
     list.deferred_entries.clear();
+}
+
+void DmaPusher::LearnGate(GPUVAddr address) {
+    const auto device = memory_manager.GpuToCpuAddress(address);
+    if (!device || !Nx2AcquiredWords::Get().Add(*device) ||
+        std::ranges::any_of(gate_words, [&](const GateWord& known) {
+            return known.address.load(std::memory_order_relaxed) == address;
+        })) {
+        return;
+    }
+    GateWord& word = gate_words[next_gate_word++ % gate_words.size()];
+    word.passed.reset();
+    word.address.store(address, std::memory_order_release);
+}
+
+void DmaPusher::SampleGates(CommandList& list) const {
+    list.gate_values.clear();
+    list.gate_passes = gate_passes.load(std::memory_order_acquire);
+    for (const GateWord& word : gate_words) {
+        const GPUVAddr address = word.address.load(std::memory_order_acquire);
+        if (address == 0) {
+            continue;
+        }
+        if (const u8* const pointer = std::as_const(memory_manager).GetPointer(address)) {
+            u32 value;
+            std::memcpy(&value, pointer, sizeof(value));
+            list.gate_values.push_back({.address = address, .value = value});
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+}
+
+bool DmaPusher::CopiedBefore(const CommandList& list,
+                             const Engines::Puller::PendingAcquire& acquire) {
+    return !list.submitted_offsets.empty() &&
+           std::ranges::any_of(list.gate_values, [&](const CommandList::GateValue& gate) {
+               return gate.address == acquire.address && !acquire.Matches(gate.value);
+           });
+}
+
+bool DmaPusher::CopiedBeforePassedGate(const CommandList& list) const {
+    return std::ranges::any_of(gate_words, [&](const GateWord& word) {
+        return word.passed && list.gate_passes < word.pass && CopiedBefore(list, *word.passed);
+    });
+}
+
+void DmaPusher::OnGatePassed(const Engines::Puller::PendingAcquire& acquire) {
+    if (!ResnapshotEnabled()) {
+        return;
+    }
+    const auto word = std::ranges::find_if(gate_words, [&](const GateWord& known) {
+        return known.address.load(std::memory_order_relaxed) == acquire.address;
+    });
+    if (word == gate_words.end()) {
+        return;
+    }
+    word->passed = acquire;
+    word->pass = gate_passes.load(std::memory_order_relaxed) + 1;
+    gate_passes.store(word->pass, std::memory_order_release);
+    const u64 now = suspensions.load(std::memory_order_acquire);
+    // The words of the current entry before the acquire ran already; those after it are read from
+    // the copy, in place.
+    size_t first_entry = dma_pushbuffer_subindex;
+    for (CommandList& list : dma_pushbuffer) {
+        if (CopiedBefore(list, acquire)) {
+            RefreshBehindGate(list, now, first_entry);
+        }
+        first_entry = 0;
+    }
+}
+
+void DmaPusher::RefreshBehindGate(CommandList& list, u64 now, size_t first_entry) {
+    static const bool check = std::getenv("EDEN_NX2_LIVE_READ_CHECK") != nullptr;
+    if (!check) {
+        RefreshSnapshot(list, now, first_entry);
+        return;
+    }
+    WaitForCopyJob(list);
+    const auto old_words = list.submitted_words;
+    RefreshSnapshot(list, now, first_entry);
+    static std::atomic<u64> copied{};
+    static std::atomic<u64> differing{};
+    const u64 total = copied.fetch_add(1) + 1;
+    const bool differs = !std::ranges::equal(old_words, list.submitted_words, {},
+                                             &CommandHeader::argument, &CommandHeader::argument);
+    const u64 changed = differs ? differing.fetch_add(1) + 1 : differing.load();
+    if ((differs && changed <= 8) || total % 10000 == 0) {
+        LOG_INFO(HW_GPU,
+                 "Channel {}: {} lists copied again behind an acquire met without a wait, {} had "
+                 "changed since they were submitted",
+                 channel_state.bind_id, total, changed);
+    }
 }
 
 void DmaPusher::RefreshDeferredEntries(CommandList& list) {
@@ -1548,6 +1669,10 @@ void DmaPusher::RefreshDeferredEntries(CommandList& list) {
         }
         memory_manager.ReadBlockUnsafe(entry.addr, list.submitted_words.data() + offset,
                                        entry.size * sizeof(u32));
+    }
+    if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
+        list.mapped_copied_at = std::chrono::steady_clock::now();
+        list.mapped_entries = std::move(list.deferred_entries);
     }
     list.deferred_entries.clear();
 }
@@ -1892,6 +2017,7 @@ bool DmaPusher::FlushGpuWrittenCommands(GPUVAddr address, size_t size) {
 }
 
 void DmaPusher::ReportUnboundSubchannel() {
+    ReportBadCommands("unbound subchannel");
     // Methods sent to a subchannel with no engine (no SetObject yet) are dropped.
     static std::atomic<u32> reported{};
     if (reported.fetch_add(1) < 8) {

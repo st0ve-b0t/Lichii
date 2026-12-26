@@ -769,6 +769,17 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
             }
         }
         shadow = texture_runtime.CreateByteAddressedShadow(target_view);
+        if (!shadow) {
+            static std::atomic<u32> refused{};
+            if (refused.fetch_add(1, std::memory_order_relaxed) < 32) {
+                LOG_ERROR(Render_Vulkan,
+                          "No device memory for the R32 copy of R16 image {:#x} ({}x{}); dispatch "
+                          "{:016x} skipped",
+                          target->gpu_addr, target->info.size.width, target->info.size.height,
+                          ShaderHash());
+            }
+            return ConfigureResult::Skipped;
+        }
     }
 
     buffer_cache.UnbindComputeTextureBuffers();

@@ -1,4 +1,10 @@
 {
-  "summary": "",
-  "changes": []
+  "summary": "Automatic reports, if you turned them on, now say how much memory was used and why graphics didn't start.",
+  "changes": [
+    {
+      "icon": "cpu",
+      "title": "Automatic reports now have memory numbers",
+      "body": "If you turned them on, automatic reports now also say how much memory your PC and graphics card have and how much was in use, the size of a request for more memory that was refused, and which error stopped graphics from starting. They still have no names, files or accounts. If you turned them on before this version, Lichii tells you once before it sends the new numbers. You can turn them off in Settings under Diagnostics."
+    }
+  ]
 }

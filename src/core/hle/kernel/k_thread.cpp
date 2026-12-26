@@ -21,7 +21,6 @@
 #include "common/fiber.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "common/random.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"

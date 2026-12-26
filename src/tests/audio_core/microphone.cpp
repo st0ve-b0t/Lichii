@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "audio_core/sink/input_processing.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "tests/audio_core/sysmix_test_context.h"
 
 TEST_CASE("Microphone PCM conversion, gain and level meter", "[audio_core]") {

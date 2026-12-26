@@ -38,6 +38,9 @@ constexpr size_t MaxDepth = 40;
 // report at the same time.
 std::mutex g_dbghelp_mutex;
 
+// Held while threads are paused: two samplers that pause each other would never run again.
+std::mutex g_suspend_mutex;
+
 struct Sample {
     unsigned thread;
     unsigned depth;
@@ -50,9 +53,15 @@ struct Target {
     DWORD id;
     std::string name;
     const NT_TIB* tib; ///< the thread's stack bounds, null if unknown
+    LONG base_priority;
 };
 
-const NT_TIB* ThreadTib(HANDLE handle) {
+struct ThreadBasics {
+    const NT_TIB* tib;
+    LONG base_priority;
+};
+
+ThreadBasics ReadThreadBasics(HANDLE handle) {
     struct BasicInformation {
         LONG exit_status;
         PVOID teb;
@@ -66,10 +75,10 @@ const NT_TIB* ThreadTib(HANDLE handle) {
         GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread"));
     BasicInformation info{};
     if (query == nullptr || query(handle, 0, &info, sizeof(info), nullptr) < 0) {
-        return nullptr;
+        return {nullptr, THREAD_BASE_PRIORITY_LOWRT};
     }
     // The TEB starts with the NT_TIB.
-    return static_cast<const NT_TIB*>(info.teb);
+    return {static_cast<const NT_TIB*>(info.teb), info.base_priority};
 }
 
 double EnvSeconds(const char* name, double fallback) {
@@ -127,7 +136,8 @@ std::vector<Target> FindThreads(const std::vector<std::string>& patterns) {
             continue;
         }
         const HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
-                                             THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                                             THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION |
+                                             THREAD_SET_LIMITED_INFORMATION,
                                          FALSE, entry.th32ThreadID);
         if (handle == nullptr) {
             continue;
@@ -142,7 +152,8 @@ std::vector<Target> FindThreads(const std::vector<std::string>& patterns) {
             LocalFree(wide);
         }
         if (Matches(name, patterns)) {
-            targets.push_back({handle, entry.th32ThreadID, name, ThreadTib(handle)});
+            const auto [tib, base_priority] = ReadThreadBasics(handle);
+            targets.push_back({handle, entry.th32ThreadID, name, tib, base_priority});
         } else {
             CloseHandle(handle);
         }
@@ -451,6 +462,7 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
     while (std::chrono::steady_clock::now() < deadline &&
            samples.size() + targets.size() <= samples.capacity()) {
+        std::unique_lock suspend_lock{g_suspend_mutex};
         for (unsigned i = 0; i < targets.size(); ++i) {
             const HANDLE handle = targets[i].handle;
             if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
@@ -466,6 +478,7 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
             }
             ResumeThread(handle);
         }
+        suspend_lock.unlock();
         Sleep(1);
     }
     std::unique_lock report_lock{g_dbghelp_mutex};
@@ -505,7 +518,9 @@ double ThreadCpuMs(HANDLE handle) {
 }
 
 std::string SnapshotThreads(unsigned samples, unsigned interval_ms,
-                            const std::function<void(const std::string&)>& unnamed) {
+                            const std::function<void(const std::string&)>& unnamed,
+                            unsigned pause_limit_ms) {
+    const HANDLE self = GetCurrentThread();
     const std::vector<Target> targets = FindThreads({"*"});
     const Modules modules = LoadedModules();
     std::vector<Sample> taken;
@@ -514,18 +529,43 @@ std::string SnapshotThreads(unsigned samples, unsigned interval_ms,
     for (const Target& target : targets) {
         cpu_ms.push_back(ThreadCpuMs(target.handle));
     }
-    for (unsigned round = 0; round < samples; ++round) {
+    const ULONGLONG window_begin = GetTickCount64();
+    bool stopped = false;
+    for (unsigned round = 0; round < samples && !stopped; ++round) {
         if (round != 0) {
             Sleep(interval_ms);
         }
+        std::scoped_lock suspend_lock{g_suspend_mutex};
+        // A thread only stops once it gets a CPU. With every CPU busy that took over a second, and
+        // this thread could lose its own while the other was paused. So both go first until the
+        // registers are read. Threads above the normal range, as for sound, get one at once.
+        // Read under the lock: another sampler may have raised this thread for a moment.
+        const int own_priority = GetThreadPriority(self);
+        if (own_priority != THREAD_PRIORITY_ERROR_RETURN) {
+            SetThreadPriority(self, THREAD_PRIORITY_TIME_CRITICAL);
+        }
+        const ULONGLONG round_begin = GetTickCount64();
         for (unsigned i = 0; i < targets.size(); ++i) {
-            const HANDLE handle = targets[i].handle;
-            if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
-                continue;
+            // Threads that never wait and outrank or equal this one can hold every CPU.
+            if (pause_limit_ms != 0 && GetTickCount64() - round_begin > pause_limit_ms) {
+                stopped = true;
+                break;
             }
+            const HANDLE handle = targets[i].handle;
+            const int priority = GetThreadPriority(handle);
+            const bool raise = targets[i].base_priority < THREAD_BASE_PRIORITY_LOWRT &&
+                               priority != THREAD_PRIORITY_ERROR_RETURN &&
+                               SetThreadPriority(handle, THREAD_PRIORITY_TIME_CRITICAL);
+            const bool paused = SuspendThread(handle) != static_cast<DWORD>(-1);
             CONTEXT context{};
             context.ContextFlags = CONTEXT_FULL;
-            const bool read = GetThreadContext(handle, &context) != 0;
+            const bool read = paused && GetThreadContext(handle, &context) != 0;
+            if (raise) {
+                SetThreadPriority(handle, priority);
+            }
+            if (!paused) {
+                continue;
+            }
             Sample& sample = taken.emplace_back();
             sample.thread = i;
 #ifdef _MSC_VER
@@ -541,14 +581,21 @@ std::string SnapshotThreads(unsigned samples, unsigned interval_ms,
             ResumeThread(handle);
 #endif
         }
+        if (own_priority != THREAD_PRIORITY_ERROR_RETURN) {
+            SetThreadPriority(self, own_priority);
+        }
     }
-    const double window_ms = static_cast<double>((samples - 1) * interval_ms);
+    const double window_ms = static_cast<double>(GetTickCount64() - window_begin);
     for (size_t i = 0; i < targets.size(); ++i) {
         cpu_ms[i] = ThreadCpuMs(targets[i].handle) - cpu_ms[i];
         CloseHandle(targets[i].handle);
     }
     const auto print = [&](Symbolizer* symbolizer) {
         std::string text = "Host threads. The stack of a thread that was running can be wrong.\n";
+        if (stopped) {
+            text += fmt::format("Stopped early: with every CPU busy, one look took over {} ms.\n",
+                                pause_limit_ms);
+        }
         ModuleTable table;
         for (unsigned thread = 0; thread < targets.size(); ++thread) {
             std::map<std::vector<DWORD64>, unsigned> stacks;
@@ -586,8 +633,9 @@ std::string Sample(const char* names, double seconds, const std::string& out) {
 }
 
 std::string StackSnapshot(unsigned samples, unsigned interval_ms,
-                          const std::function<void(const std::string&)>& unnamed) {
-    return SnapshotThreads(samples, interval_ms, unnamed);
+                          const std::function<void(const std::string&)>& unnamed,
+                          unsigned pause_limit_ms) {
+    return SnapshotThreads(samples, interval_ms, unnamed, pause_limit_ms);
 }
 
 void StartFromEnvironment() {

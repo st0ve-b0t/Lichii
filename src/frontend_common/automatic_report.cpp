@@ -113,7 +113,7 @@ constexpr auto ThreadNames = std::to_array<std::string_view>({
     "EmuControlThread", "FreezeWatch", "GPU", "GPUBack", "GPUFencingThread", "GPURender", "GPUSnapshot",
     "HostTiming", "JoyconInput", "JoyconScanThread", "LogFlush", "NullSinkStream",
     "PlayTimeReport", "ShaderCacheWriter", "ShaderJobsCpu", "ShaderJobsDriver", "ShaderWarmBuild",
-    "TextureDecoder", "TimeWorker", "VSyncThread", "VkFragmentBuilder", "VkPipelineSerialization",
+    "StallWatch", "TextureDecoder", "TimeWorker", "VSyncThread", "VkFragmentBuilder", "VkPipelineSerialization",
     "VulkanPresent", "VulkanPresentWait", "VulkanPresentWatch", "VulkanWorker", "ZeroTrim",
     "am:EventObserver", "nx2:ColdHint", "nx2:vdec",
 });
@@ -269,6 +269,55 @@ json ChangedSettings() {
     return out;
 }
 
+struct MemoryField {
+    const char* name;
+    std::optional<u64> Common::MemoryNumbers::Numbers::*number;
+    u64 unit;
+    /// Units that are sent as one. The limit and what the graphics driver allows can stay the same
+    /// on a PC, so an exact one would tell it from others.
+    u64 step = 1;
+};
+
+constexpr u64 KiB = 1024;
+constexpr u64 MiB = KiB * KiB;
+/// The most the server takes
+constexpr u64 MaxMemory = MiB * MiB * 16;
+constexpr u32 MaxGraphicsCards = 64;
+
+constexpr auto MemoryFields = std::to_array<MemoryField>({
+    {"pc_limit_mib", &Common::MemoryNumbers::Numbers::pc_limit, MiB, 1024},
+    {"pc_left_mib", &Common::MemoryNumbers::Numbers::pc_left, MiB},
+    {"pc_lichii_mib", &Common::MemoryNumbers::Numbers::pc_lichii, MiB},
+    {"graphics_used_mib", &Common::MemoryNumbers::Numbers::graphics_used, MiB},
+    {"graphics_available_mib", &Common::MemoryNumbers::Numbers::graphics_available, MiB, 128},
+    {"refused_pc_kib", &Common::MemoryNumbers::Numbers::refused_pc, KiB},
+    {"refused_graphics_kib", &Common::MemoryNumbers::Numbers::refused_graphics, KiB},
+});
+
+void AddMemory(json& report, const Common::MemoryNumbers::Numbers& numbers) {
+    json memory = json::object();
+    for (const auto& [name, number, unit, step] : MemoryFields) {
+        const auto& bytes = numbers.*number;
+        if (bytes && *bytes <= MaxMemory) {
+            const u64 part = unit * step;
+            memory[name] = (*bytes + part / 2) / part * step;
+        }
+    }
+    if (!memory.empty()) {
+        report["memory"] = std::move(memory);
+    }
+}
+
+/// A VkResult's name, or nothing for one that Vulkan's headers didn't know.
+std::string_view VulkanError(std::string_view name) {
+    const bool known = name.starts_with("VK_ERROR_") || name == "VK_INCOMPLETE" ||
+                       name == "VK_NOT_READY" || name == "VK_TIMEOUT";
+    const bool valid = known && name.size() <= 80 && std::ranges::all_of(name, [](char c) {
+        return IsDigit(c) || (c >= 'A' && c <= 'Z') || c == '_';
+    });
+    return valid ? name : std::string_view{};
+}
+
 /// Today in UTC. A time would put the reports of one player in order.
 std::string Today() {
     const std::chrono::year_month_day day{
@@ -402,6 +451,7 @@ std::optional<AutomaticReport> ReadCrashRecord(std::string_view record) {
     AutomaticReport report;
     json failure = EmptyFailure();
     std::string kind;
+    Common::MemoryNumbers::Numbers memory;
     bool presented = false;
     while (!record.empty()) {
         const std::string_view line = next_line();
@@ -427,6 +477,19 @@ std::optional<AutomaticReport> ReadCrashRecord(std::string_view record) {
             failure["thread"] = Thread(value);
         } else if (key == "presented") {
             presented = true;
+        } else if (key == "memory") {
+            const std::string_view name = value.substr(0, value.find(' '));
+            const std::string_view size = value.substr(std::min(value.size(), name.size() + 1));
+            const auto known = std::ranges::find(Common::MemoryNumbers::Names, name,
+                                                 [](const auto& item) { return item.first; });
+            if (known != Common::MemoryNumbers::Names.end() && size.starts_with("0x")) {
+                u64 bytes{};
+                const char* const end = size.data() + size.size();
+                const auto [stopped, error] = std::from_chars(size.data() + 2, end, bytes, 16);
+                if (error == std::errc{} && stopped == end) {
+                    memory.*known->second = bytes;
+                }
+            }
         } else if (key == "frame" && failure["frames"].size() < MaxFrames) {
             failure["frames"].push_back(Frame(value));
         }
@@ -441,16 +504,43 @@ std::optional<AutomaticReport> ReadCrashRecord(std::string_view record) {
     }
     report.body["kind"] = kind;
     report.body["failure"] = std::move(failure);
+    AddMemory(report.body, memory);
     if (presented && report.body["state"] == "loading") {
         report.body["state"] = "running";
     }
     return report;
 }
 
-AutomaticReport LaunchFailure(const SessionFacts& facts, std::string_view reason) {
+AutomaticReport Sendable(AutomaticReport report, bool knows_numbers) {
+    if (!knows_numbers) {
+        report.body.erase("memory");
+        report.body.erase("graphics_start");
+    }
+    return report;
+}
+
+AutomaticReport LaunchFailure(const SessionFacts& facts, std::string_view reason,
+                              const LaunchNumbers& numbers) {
     AutomaticReport report{.title = facts.game_title, .body = Report(facts)};
     report.body["kind"] = "launch_failed";
     report.body["failure"]["code"] = std::string{reason};
+    const bool graphics = reason == "video_core";
+    if (numbers.memory &&
+        (reason == "memory" ||
+         (graphics && numbers.vulkan_error.starts_with("VK_ERROR_OUT_OF_") &&
+          numbers.vulkan_error.ends_with("_MEMORY")))) {
+        AddMemory(report.body, *numbers.memory);
+    }
+    json start = json::object();
+    if (const auto error = VulkanError(numbers.vulkan_error); !error.empty()) {
+        start["error"] = std::string{error};
+    }
+    if (numbers.graphics_cards && *numbers.graphics_cards <= MaxGraphicsCards) {
+        start["cards"] = *numbers.graphics_cards;
+    }
+    if (graphics && !start.empty()) {
+        report.body["graphics_start"] = std::move(start);
+    }
     return report;
 }
 

@@ -117,6 +117,10 @@ public:
     /// Shuts down now if the last Shutdown returned false. Returns false if it still can't.
     bool FinishShutdown();
 
+    /// Waits until the services on the guest cores have started. One that still starts uses the
+    /// servers that CloseServices frees. Only for guest cores that run, as WaitForGuestServices.
+    void WaitForStartingServices();
+
     /// Close all active services in use by the kernel instance.
     void CloseServices();
 
@@ -124,6 +128,10 @@ public:
     /// ShutdownCores cuts short never frees its locks or takes back its callbacks, which the next
     /// game then meets. Only for guest cores that run: otherwise none of them ever returns.
     void WaitForGuestServices();
+
+    /// After CloseServices, waits until the services on host threads have returned. One that still
+    /// starts uses the service manager, Host1x and the kernel.
+    void WaitForHostServices();
 
     /// Retrieves a shared pointer to the system resource limit instance.
     const KResourceLimit* GetSystemResourceLimit() const;

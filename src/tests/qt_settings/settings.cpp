@@ -42,6 +42,7 @@
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/main.h"
+#include "lichii/automatic_reports_dialog.h"
 #include "lichii/bug_report_dialog.h"
 #include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/hotkeys.h"
@@ -804,6 +805,46 @@ private slots:
         QTRY_VERIFY((read = FindButton(page, QStringLiteral("Read"))));
         read->click();
         QVERIFY(shown(page));
+    }
+
+    // A player who said yes earlier is told what reports have now, on the card or in Big Picture.
+    void AutomaticReportsNotice() {
+        QWidget window;
+        window.resize(1280, 720);
+        window.show();
+        BugReportCard card(&window, &window);
+        QSignalSpy read(&card, &BugReportCard::NoticeRead);
+        QSignalSpy settings(&card, &BugReportCard::SettingsRequested);
+        for (const auto& [label, opened] : {std::pair{"OK", 0}, std::pair{"Change in Settings", 1},
+                                            std::pair{"Close", 1}}) {
+            read.clear();
+            card.ShowNotice();
+            QVERIFY(card.isVisible() && card.IsNotice());
+            QVERIFY(!FindButton(card, QStringLiteral("See report")));
+            auto* const button = FindButton(card, QString::fromLatin1(label));
+            QVERIFY2(button, label);
+            button->click();
+            QVERIFY(!card.isVisible());
+            QCOMPARE(read.count(), 1);
+            QCOMPARE(settings.count(), opened);
+        }
+
+        for (const char* const label : {"OK", "Change in Settings", ""}) {
+            QPointer<::AutomaticReportsNotice> dialog = new ::AutomaticReportsNotice(&window);
+            QSignalSpy told(dialog, &::AutomaticReportsNotice::Read);
+            QSignalSpy change(dialog, &::AutomaticReportsNotice::SettingsRequested);
+            dialog->show();
+            if (*label) {
+                auto* const button = FindButton(*dialog, QString::fromLatin1(label));
+                QVERIFY2(button, label);
+                button->click();
+            } else {
+                dialog->reject();
+            }
+            QCOMPARE(told.count(), 1);
+            QCOMPARE(change.count(), QLatin1String(label) == QLatin1String("Change in Settings"));
+            QTRY_VERIFY(!dialog);
+        }
     }
 
     // The first search builds the pages, and a list that it builds has to hear the search too.

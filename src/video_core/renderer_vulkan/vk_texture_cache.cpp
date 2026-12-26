@@ -2195,7 +2195,8 @@ VkImageView TextureCacheRuntime::ResolveDepthFeedback(const ImageView& sampled,
     return view_handle;
 }
 
-ByteAddressedShadow TextureCacheRuntime::CreateByteAddressedShadow(const ImageView& view) {
+std::optional<ByteAddressedShadow> TextureCacheRuntime::CreateByteAddressedShadow(
+    const ImageView& view) {
     const auto* image{view.BackingImage()};
     const auto extent{PackedByteAddressedExtent(view.size.width, view.size.height)};
     if (!image || !extent || view.format != PixelFormat::R16_FLOAT ||
@@ -2223,22 +2224,28 @@ ByteAddressedShadow TextureCacheRuntime::CreateByteAddressedShadow(const ImageVi
                                   FormatType::Optimal)) {
         throw Shader::RuntimeError("Unsupported packed R16 byte-addressed image binding");
     }
+    // Not CreateImage: without memory that gives an image with none behind it, and what it holds is
+    // copied over the game's image.
+    vk::Image packed = memory_allocator.TryCreateImage(VkImageCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R32_UINT,
+        .extent = {extent->width, extent->height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    });
+    if (!packed) {
+        return std::nullopt;
+    }
     PendingByteAddressedShadow pending{
         .tick = (std::numeric_limits<u64>::max)(),
-        .image = memory_allocator.CreateImage(VkImageCreateInfo{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            .imageType = VK_IMAGE_TYPE_2D,
-            .format = VK_FORMAT_R32_UINT,
-            .extent = {extent->width, extent->height, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = VK_SAMPLE_COUNT_1_BIT,
-            .tiling = VK_IMAGE_TILING_OPTIMAL,
-            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        }),
+        .image = std::move(packed),
         .view = {},
         .bridge = memory_allocator.CreateBuffer(VkBufferCreateInfo{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -3651,6 +3658,9 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
     if (copies.empty())
         return;
 
+    if (ENABLE_MSAA_RESOLVE_CONSUME) {
+        InvalidateResolveShadow(dst.Handle());
+    }
     const bool msaa_to_non_msaa = src.info.num_samples > 1 && dst.info.num_samples == 1;
     const u32 num_samples = msaa_to_non_msaa ? src.info.num_samples : dst.info.num_samples;
     if (ENABLE_MSAA_RESOLVE_CONSUME && msaa_to_non_msaa && copies.size() == 1 &&
@@ -3908,9 +3918,15 @@ VkImage TextureCacheRuntime::AcquireMsaaScratchImage(const VkImageCreateInfo& im
         scratch.unused_frames = 0;
         return *scratch.image;
     }
+    // Not CreateImage: without memory that gives an image with none behind it, whose contents
+    // nothing keeps.
+    vk::Image image = memory_allocator.TryCreateImage(image_ci);
+    if (!image) {
+        return VK_NULL_HANDLE;
+    }
     MsaaScratchImage scratch{
         .key = key,
-        .image = memory_allocator.CreateImage(image_ci),
+        .image = std::move(image),
         .tick = (std::numeric_limits<u64>::max)(),
         .unused_frames = 0,
     };
@@ -4548,18 +4564,32 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
             return;
     }
 
+    const bool msaa_upload_is_depth = (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const bool wants_msaa_upload = info.num_samples > 1
+        && ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0 || msaa_upload_is_depth);
+    VkImage msaa_scratch{};
+    if (wants_msaa_upload) {
+        // Before anything is recorded or scaled: the texture cache keeps the image for a later try.
+        msaa_scratch = runtime->AcquireMsaaScratchImage(MakeMsaaScratchImageCreateInfo(
+            runtime->device, info, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        if (msaa_scratch == VK_NULL_HANDLE) {
+            throw std::bad_alloc{};
+        }
+    }
+    SCOPE_EXIT {
+        if (msaa_scratch != VK_NULL_HANDLE) {
+            runtime->ReleaseMsaaScratchImage(msaa_scratch);
+        }
+    };
     // TODO: Move this to another API
     if (ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
         runtime->InvalidateResolveShadow(Handle());
     }
+
     const bool is_rescaled = True(flags & ImageFlagBits::Rescaled);
     if (is_rescaled) {
         ScaleDown(true);
     }
-
-    const bool msaa_upload_is_depth = (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-    const bool wants_msaa_upload = info.num_samples > 1
-        && ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0 || msaa_upload_is_depth);
 
     if (wants_msaa_upload) {
         const bool msaa_upload_copies_stencil =
@@ -4572,9 +4602,7 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
                 upload_aspect_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
             }
         }
-        const VkImageCreateInfo image_ci = MakeMsaaScratchImageCreateInfo(
-            runtime->device, info, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        const VkImage temp_vk_image = runtime->AcquireMsaaScratchImage(image_ci);
+        const VkImage temp_vk_image = msaa_scratch;
 
         scheduler->RequestOutsideRenderPassOperationContext();
         auto vk_copies = TransformBufferImageCopies(copies, offset, upload_aspect_mask);
@@ -4613,7 +4641,6 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
                                                 {image_copies.data(), image_copies.size()}, false);
         }
         initialized = true;
-        runtime->ReleaseMsaaScratchImage(temp_vk_image);
 
         if (is_rescaled) {
             ScaleUp();
@@ -4852,27 +4879,36 @@ bool Image::TryDownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t
             runtime->staging_buffer_pool.FreeDeferred(scratch);
         }
     };
+    VkImage msaa_scratch{};
+    if (info.num_samples > 1 && runtime->CanDownloadMsaa(info)) {
+        // As early as the buffer above, for the same reason.
+        const VkImageUsageFlags attachment = (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0
+                                                 ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        msaa_scratch = runtime->AcquireMsaaScratchImage(MakeMsaaScratchImageCreateInfo(
+            runtime->device, info, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | attachment));
+        if (msaa_scratch == VK_NULL_HANDLE) {
+            return false;
+        }
+    }
+    SCOPE_EXIT {
+        if (msaa_scratch != VK_NULL_HANDLE) {
+            runtime->ReleaseMsaaScratchImage(msaa_scratch);
+        }
+    };
     const bool is_rescaled = True(flags & ImageFlagBits::Rescaled);
     if (is_rescaled) {
         ScaleDown();
     }
 
     if (info.num_samples > 1) {
-        if (runtime->CanDownloadMsaa(info)) {
+        if (msaa_scratch != VK_NULL_HANDLE) {
             const bool msaa_download_is_depth =
                 (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
             const bool msaa_download_copies_stencil =
                 msaa_download_is_depth && (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
                 runtime->device.IsExtShaderStencilExportSupported();
-            VkImageUsageFlags scratch_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-            if (msaa_download_is_depth) {
-                scratch_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-            } else {
-                scratch_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-            }
-            const VkImageCreateInfo image_ci =
-                MakeMsaaScratchImageCreateInfo(runtime->device, info, scratch_usage);
-            const VkImage temp_vk_image = runtime->AcquireMsaaScratchImage(image_ci);
+            const VkImage temp_vk_image = msaa_scratch;
 
             const VkImageAspectFlags temp_aspect_mask = aspect_mask;
             const VkAccessFlags attachment_access =
@@ -5000,7 +5036,6 @@ bool Image::TryDownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t
                 cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
                                        0, memory_write_barrier, nullptr, image_write_barrier);
             });
-            runtime->ReleaseMsaaScratchImage(temp_vk_image);
         }
         if (is_rescaled) {
             ScaleUp(true);
@@ -7207,25 +7242,35 @@ namespace {
 
 } // namespace
 
-bool TextureCacheRuntime::CopyImageToBufferForCompute(Image& image, VkBuffer dst_buffer,
-                                                      VkDeviceSize dst_offset,
-                                                      VkDeviceSize dst_size) {
-    if (dst_buffer == VK_NULL_HANDLE || image.Handle() == VK_NULL_HANDLE ||
-        !image.IsInitialized() || image.host_level_offset != 0 || image.info.num_samples > 1 ||
+bool TextureCacheRuntime::CanCopyComputeStorage(const Image& image) const {
+    if (image.host_level_offset != 0 || image.info.num_samples > 1 ||
         VideoCore::Surface::GetFormatType(image.info.format) !=
             VideoCore::Surface::SurfaceType::ColorTexture) {
         return false;
     }
-    const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image.info.format);
-    const u32 block_height = VideoCore::Surface::DefaultBlockHeight(image.info.format);
     const u32 bpp = VideoCore::Surface::BytesPerBlock(image.info.format);
-    if (block_width != 1 || block_height != 1 || bpp == 0) {
+    if (VideoCore::Surface::DefaultBlockWidth(image.info.format) != 1 ||
+        VideoCore::Surface::DefaultBlockHeight(image.info.format) != 1 || bpp == 0) {
         return false;
     }
     if (image.info.type == ImageType::Linear) {
-        if (image.info.pitch % bpp != 0) {
-            return false;
-        }
+        return image.info.pitch % bpp == 0;
+    }
+    return image.info.type == ImageType::e2D && image.info.size.depth == 1 && bl2d_unswizzle_pass &&
+           bl2d_swizzle_pass &&
+           ComputeRawStorageFormat(device, view_formats[static_cast<size_t>(image.info.format)],
+                                   bpp) != VK_FORMAT_UNDEFINED;
+}
+
+bool TextureCacheRuntime::CopyImageToBufferForCompute(Image& image, VkBuffer dst_buffer,
+                                                      VkDeviceSize dst_offset,
+                                                      VkDeviceSize dst_size) {
+    if (dst_buffer == VK_NULL_HANDLE || image.Handle() == VK_NULL_HANDLE ||
+        !image.IsInitialized() || !CanCopyComputeStorage(image)) {
+        return false;
+    }
+    const u32 bpp = VideoCore::Surface::BytesPerBlock(image.info.format);
+    if (image.info.type == ImageType::Linear) {
         const VkBufferImageCopy region{
             .bufferOffset = dst_offset,
             .bufferRowLength = image.info.pitch / bpp,
@@ -7321,15 +7366,8 @@ bool TextureCacheRuntime::CopyImageToBufferForCompute(Image& image, VkBuffer dst
         });
         return true;
     }
-    if (image.info.type != ImageType::e2D || image.info.size.depth != 1 || !bl2d_unswizzle_pass ||
-        !bl2d_swizzle_pass) {
-        return false;
-    }
     const VkFormat raw_storage_format = ComputeRawStorageFormat(
         device, view_formats[static_cast<size_t>(image.info.format)], bpp);
-    if (raw_storage_format == VK_FORMAT_UNDEFINED) {
-        return false;
-    }
     bl2d_swizzle_pass->SwizzleToBuffer(image, dst_buffer, dst_offset, dst_size, raw_storage_format);
     return true;
 }
@@ -7338,21 +7376,11 @@ bool TextureCacheRuntime::CopyBufferToImageFromCompute(Image& image, VkBuffer sr
                                                        VkDeviceSize src_offset,
                                                        VkDeviceSize src_size) {
     if (src_buffer == VK_NULL_HANDLE || image.Handle() == VK_NULL_HANDLE ||
-        image.host_level_offset != 0 || image.info.num_samples > 1 ||
-        VideoCore::Surface::GetFormatType(image.info.format) !=
-            VideoCore::Surface::SurfaceType::ColorTexture) {
+        !CanCopyComputeStorage(image)) {
         return false;
     }
-    const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image.info.format);
-    const u32 block_height = VideoCore::Surface::DefaultBlockHeight(image.info.format);
     const u32 bpp = VideoCore::Surface::BytesPerBlock(image.info.format);
-    if (block_width != 1 || block_height != 1 || bpp == 0) {
-        return false;
-    }
     if (image.info.type == ImageType::Linear) {
-        if (image.info.pitch % bpp != 0) {
-            return false;
-        }
         const VkBufferImageCopy region{
             .bufferOffset = src_offset,
             .bufferRowLength = image.info.pitch / bpp,
@@ -7443,15 +7471,8 @@ bool TextureCacheRuntime::CopyBufferToImageFromCompute(Image& image, VkBuffer sr
         });
         return true;
     }
-    if (image.info.type != ImageType::e2D || image.info.size.depth != 1 || !bl2d_unswizzle_pass ||
-        !bl2d_swizzle_pass) {
-        return false;
-    }
     const VkFormat raw_storage_format = ComputeRawStorageFormat(
         device, view_formats[static_cast<size_t>(image.info.format)], bpp);
-    if (raw_storage_format == VK_FORMAT_UNDEFINED) {
-        return false;
-    }
     bl2d_unswizzle_pass->UnswizzleFromBuffer(image, src_buffer, src_offset, src_size,
                                              raw_storage_format);
     return true;

@@ -9,6 +9,7 @@
 #include <jni.h>
 #include "common/android/android_common.h"
 #include "common/android/id_cache.h"
+#include "common/settings_input.h"
 #include "input_common/drivers/android.h"
 
 namespace InputCommon {

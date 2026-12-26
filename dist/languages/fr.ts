@@ -1103,6 +1103,16 @@ Ce logiciel ne doit pas être utilisé pour jouer à des jeux que vous n&apos;av
         <translation>Votre processeur, la quantité de mémoire, la carte graphique, le pilote et le type de système</translation>
     </message>
     <message>
+        <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="161"/>
+        <source>How much PC and graphics memory was used and left, and how much more was refused</source>
+        <translation>La mémoire du PC et de la carte graphique utilisée et restante, et la quantité supplémentaire refusée</translation>
+    </message>
+    <message>
+        <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="163"/>
+        <source>If graphics can’t start: the error’s name and the number of graphics cards</source>
+        <translation>Si l&apos;affichage ne peut pas démarrer : le nom de l&apos;erreur et le nombre de cartes graphiques</translation>
+    </message>
+    <message>
         <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="177"/>
         <source>Never included</source>
         <translation>Jamais inclus</translation>
@@ -1116,6 +1126,29 @@ Ce logiciel ne doit pas être utilisé pour jouer à des jeux que vous n&apos;av
         <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="181"/>
         <source>We don’t store your IP address.</source>
         <translation>Nous ne conservons pas votre adresse IP.</translation>
+    </message>
+</context>
+<context>
+    <name>AutomaticReportsNotice</name>
+    <message>
+        <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="292"/>
+        <source>OK</source>
+        <translation>OK</translation>
+    </message>
+    <message>
+        <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="302"/>
+        <source>Automatic reports now say more</source>
+        <translation>Les rapports automatiques sont plus détaillés</translation>
+    </message>
+    <message>
+        <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="306"/>
+        <source>When something goes wrong, they now also say how much memory was used and left, and the size of a request for more that was refused. If graphics can’t start, they also say the name of the error and the number of graphics cards. They are still anonymous.</source>
+        <translation>En cas de problème, ils indiquent maintenant aussi la mémoire utilisée et restante, et la taille d&apos;une demande de mémoire refusée. Si l&apos;affichage ne peut pas démarrer, ils indiquent aussi le nom de l&apos;erreur et le nombre de cartes graphiques. Ils restent anonymes.</translation>
+    </message>
+    <message>
+        <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="313"/>
+        <source>Change in Settings</source>
+        <translation>Modifier dans les paramètres</translation>
     </message>
 </context>
 <context>

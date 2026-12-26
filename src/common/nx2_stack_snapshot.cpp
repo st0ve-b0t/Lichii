@@ -492,7 +492,8 @@ constexpr std::string_view Note =
 } // Anonymous namespace
 
 std::string StackSnapshot(unsigned samples, unsigned interval_ms,
-                          const std::function<void(const std::string&)>& unnamed) {
+                          const std::function<void(const std::string&)>& unnamed,
+                          unsigned) {
     const auto threads = Collect(samples, interval_ms);
     const double window_ms = static_cast<double>((samples - 1) * interval_ms);
     if (unnamed) {
@@ -506,7 +507,8 @@ std::string StackSnapshot(unsigned samples, unsigned interval_ms,
 #else
 
 namespace Nx2Sampler {
-std::string StackSnapshot(unsigned, unsigned, const std::function<void(const std::string&)>&) {
+std::string StackSnapshot(unsigned, unsigned, const std::function<void(const std::string&)>&,
+                          unsigned) {
     return "Host thread stacks are not supported on this system.\n";
 }
 } // namespace Nx2Sampler

@@ -524,6 +524,23 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
     type_def.array = struct_pointer;
     type_def.element = ctx.TypePointer(spv::StorageClass::StorageBuffer, type);
 
+    if (info.storage_buffer_array) {
+        const u32 count{NumDescriptors(info.storage_buffers_descriptors)};
+        const Id buffers_type{ctx.TypeArray(struct_type, ctx.Const(count))};
+        const Id id{ctx.AddGlobalVariable(
+            ctx.TypePointer(spv::StorageClass::StorageBuffer, buffers_type),
+            spv::StorageClass::StorageBuffer)};
+        ctx.Decorate(id, spv::Decoration::Binding, binding);
+        ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        ctx.Name(id, "ssbos");
+        if (ctx.profile.supported_spirv >= 0x00010400) {
+            ctx.interfaces.push_back(id);
+        }
+        for (u32 i = 0; i < count; ++i) {
+            ctx.ssbos[i].*member_type = id;
+        }
+        return;
+    }
     const bool declare_read_only{Switches().readonly_storage && !info.requires_coherent_global_memory &&
                                  std::ranges::any_of(info.storage_buffers_descriptors,
                                                      &StorageBufferDescriptor::is_written)};
@@ -1316,6 +1333,12 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     write_storage_cas_loop_func = func;
 }
 
+Id EmitContext::StorageBuffer(u32 index, const StorageTypeDefinition& type_def,
+                              Id StorageDefinitions::*member) {
+    const Id ssbo{ssbos[index].*member};
+    return storage_buffer_array ? OpAccessChain(type_def.array, ssbo, Const(index)) : ssbo;
+}
+
 const EmitContext::GlobalMemoryFunctions& EmitContext::GlobalMemoryFunctionsOf(
     const IR::Inst& inst) const {
     const auto route{global_memory_route.find(&inst)};
@@ -1412,7 +1435,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                               Const(static_cast<u32>(profile.min_ssbo_alignment - 1))),
                                  Const(ssbo.indirect_offset))};
             const Id word_index{OpShiftRightLogical(U32[1], byte, Const(2U))};
-            const Id storage{ssbos[holder_index].U32};
+            const Id storage{StorageBuffer(static_cast<u32>(holder_index), storage_types.U32,
+                                           &StorageDefinitions::U32)};
             const auto load_word{[&](Id word) {
                 return OpLoad(U32[1], OpAccessChain(storage_types.U32.element, storage, zero, word));
             }};
@@ -1504,6 +1528,26 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             const Id offset{OpUConvert(U32[1], OpISub(U64, addr, route_base))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], offset, Const(shift))};
             const Id merge_label{OpLabel()};
+            if (storage_buffer_array) {
+                // NVIDIA inlines the helpers, and the switch below builds a case per buffer at
+                // every access: 13.4 s for one of Ocarina's programs (39 buffers, 44 accesses),
+                // 1.5 s with the array indexed.
+                const u32 count{static_cast<u32>(info.storage_buffers_descriptors.size())};
+                const Id found{OpULessThan(U1, route, Const(count))};
+                const Id found_label{OpLabel()};
+                OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+                OpBranchConditional(found, found_label, merge_label);
+                AddLabel(found_label);
+                const Id ssbo_id{OpAccessChain(type_def.array, ssbos[0].*ssbo_member, route)};
+                Decorate(ssbo_id, spv::Decoration::NonUniform);
+                non_uniform_ids.insert(ssbo_id.value);
+                const Id result{
+                    callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
+                OpBranch(merge_label);
+                AddLabel(merge_label);
+                return has_value ? OpPhi(result_type, fallback, header_label, result, found_label)
+                                 : Id{};
+            }
             std::vector<Sirit::Literal> literals;
             std::vector<Id> labels;
             literals.reserve(candidates.size());
@@ -1522,7 +1566,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             }
             for (size_t i = 0; i < candidates.size(); ++i) {
                 AddLabel(labels[i]);
-                const Id ssbo_id{ssbos[candidates[i]].*ssbo_member};
+                const Id ssbo_id{StorageBuffer(candidates[i], type_def, ssbo_member)};
                 const Id result{
                     callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
                 OpBranch(merge_label);
@@ -1543,7 +1587,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
             OpBranchConditional(routed, then_label, merge_label);
             AddLabel(then_label);
-            const Id ssbo_id{ssbos[candidates[i]].*ssbo_member};
+            const Id ssbo_id{StorageBuffer(candidates[i], type_def, ssbo_member)};
             const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, route_base))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
             const Id result{
@@ -2078,6 +2122,7 @@ void EmitContext::DefineConstantBufferIndirectFunctions(const Info& info) {
 }
 
 void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
+    storage_buffer_array = info.storage_buffer_array;
     if (info.storage_buffers_descriptors.empty()) {
         return;
     }
@@ -2123,11 +2168,7 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     for (const StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
         binding += desc.count;
     }
-    const bool needs_function{
-        info.uses_global_increment || info.uses_global_decrement || info.uses_atomic_f32_add ||
-        info.uses_atomic_f16x2_add || info.uses_atomic_f16x2_min || info.uses_atomic_f16x2_max ||
-        info.uses_atomic_f32x2_add || info.uses_atomic_f32x2_min || info.uses_atomic_f32x2_max};
-    if (needs_function) {
+    if (UsesStorageCasLoops(info)) {
         AddCapability(spv::Capability::VariablePointersStorageBuffer);
     }
     if (info.uses_global_increment) {

@@ -35,7 +35,7 @@ Id StoragePointer(EmitContext& ctx, const IR::Value& binding, const IR::Value& o
     if (!binding.IsImmediate()) {
         throw NotImplementedException("Dynamic storage buffer indexing");
     }
-    const Id ssbo{ctx.ssbos[binding.U32()].*member_ptr};
+    const Id ssbo{ctx.StorageBuffer(binding.U32(), type_def, member_ptr)};
     const Id index{StorageIndex(ctx, offset, element_size, index_offset)};
     return ctx.OpAccessChain(type_def.element, ssbo, ctx.u32_zero_value, index);
 }
@@ -254,7 +254,8 @@ static Id LoadStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_in
     if (!binding.IsImmediate()) {
         throw NotImplementedException("Dynamic storage buffer indexing");
     }
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
+    const Id ssbo{
+        ctx.StorageBuffer(binding.U32(), ctx.storage_types.U32, &StorageDefinitions::U32)};
     const Id pointer{ctx.OpAccessChain(ctx.storage_types.U32.element, ssbo, ctx.u32_zero_value,
                                        word_index)};
     return ctx.OpLoad(ctx.U32[1], pointer);
@@ -264,7 +265,8 @@ static void WriteStorage32At(EmitContext& ctx, const IR::Value& binding, Id word
     if (!binding.IsImmediate()) {
         throw NotImplementedException("Dynamic storage buffer indexing");
     }
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
+    const Id ssbo{
+        ctx.StorageBuffer(binding.U32(), ctx.storage_types.U32, &StorageDefinitions::U32)};
     const Id pointer{ctx.OpAccessChain(ctx.storage_types.U32.element, ssbo, ctx.u32_zero_value,
                                        word_index)};
     ctx.OpStore(pointer, value);

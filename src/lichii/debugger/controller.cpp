@@ -7,7 +7,6 @@
 #include <QAction>
 #include <QLayout>
 #include <QString>
-#include "common/settings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/tas_input.h"

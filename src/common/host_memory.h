@@ -106,6 +106,10 @@ public:
     /// Times this process refused guest memory because Windows was out of commit.
     [[nodiscard]] static u64 RefusedCommits() noexcept;
 
+    /// Guest memory in this process that the system doesn't count as private: what is committed on
+    /// Windows and in use on Linux. 0 elsewhere. Safe in a crash handler.
+    [[nodiscard]] static u64 SharedGuestBytes() noexcept;
+
     /// Bytes of this guest memory committed so far (Windows, reserved section only).
     [[nodiscard]] u64 CommittedBytes() const noexcept;
 

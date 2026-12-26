@@ -25,6 +25,7 @@
 #include "core/debugger/nx2_bug_bundle.h"
 #include "core/debugger/nx2_report_parts.h"
 #include "core/debugger/nx2_session_use.h"
+#include "core/debugger/nx2_stall_watch.h"
 #include "core/debugger/nx2_timed_part.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/vfs/vfs_real.h"
@@ -522,6 +523,80 @@ TEST_CASE("A guest thread that waits for a reply is reported as such", "[core][n
         Core::Nx2Debug::GuestThreadsReport(context.system, [](std::string) {});
     session.load()->GetServerSession().Close(kernel);
     CHECK(client.Lines(report).find("Waiting (IPC)") != std::string::npos);
+}
+
+TEST_CASE("Threads are looked at once in a stall and at most every 30 s", "[core][nx2_report]") {
+    Core::Nx2Debug::StallDetector detector;
+    s64 now = 100 * Second;
+    s64 present = now;
+    /// Reads four times a second, and counts how often the threads are looked at.
+    const auto run = [&](double seconds, bool frames, bool shows = true) {
+        int looks = 0;
+        for (int i = 0; i < static_cast<int>(seconds * 4); ++i) {
+            now += Second / 4;
+            present = frames ? now : present;
+            looks += detector.Update({now, present, shows}) ? 1 : 0;
+        }
+        return looks;
+    };
+    CHECK(run(5, true) == 0);
+    CHECK(run(0.75, false) == 0);
+    CHECK(run(0.25, false) == 1);
+    CHECK(run(600, false) == 0);
+    CHECK(run(1, true) == 0);
+    CHECK(run(2.5, false) == 1);
+    CHECK(run(1, true) == 0);
+    CHECK(run(2.5, false) == 0);
+    CHECK(run(30, true) == 0);
+
+    CHECK(run(60, false, false) == 0);
+    CHECK(run(0.75, false) == 0);
+    CHECK(run(0.25, false) == 1);
+    CHECK(run(40, true) == 0);
+    now += 3600 * Second;
+    CHECK(run(1, false) == 0);
+    CHECK(run(0.25, false) == 1);
+}
+
+TEST_CASE("A stall that is over is in the report with every thread", "[core][nx2_report]") {
+    SysmixTests::Context context;
+    Kernel::KernelCore& kernel = context.system.Kernel();
+    Service::KernelHelpers::ServiceContext service{context.system, "report-test"};
+    Kernel::KEvent* const event = service.CreateEvent("report-test:Frame");
+    const ReportedThread guest{kernel, [&] {
+        Kernel::KSynchronizationObject* object = &event->GetReadableEvent();
+        s32 index = -1;
+        Kernel::KSynchronizationObject::Wait(kernel, &index, &object, 1, -1);
+    }};
+    guest.AwaitWait();
+    const StuckThread host{"StuckGPU"};
+    Activity::BeginSession("A test starts");
+    Activity::SetPhase(Activity::Phase::Running);
+    SCOPE_EXIT {
+        Activity::SetPhase(Activity::Phase::None);
+    };
+    std::this_thread::sleep_for(1ms);
+    std::string report;
+    {
+        const Core::Nx2Debug::StallWatch watch{context.system};
+        Activity::NoteGuestPresent(Activity::NowNs());
+        const auto until = std::chrono::steady_clock::now() + 15s;
+        while (report.empty() && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(50ms);
+            report = Core::Nx2Debug::StallsReport(Activity::NowNs());
+        }
+        INFO(report);
+        CHECK(report.find("next frame at never") != std::string::npos);
+        Activity::NoteGuestPresent(Activity::NowNs());
+        std::this_thread::sleep_for(500ms);
+        report = Core::Nx2Debug::StallsReport(Activity::NowNs());
+    }
+    event->Signal(kernel);
+    INFO(report);
+    CHECK(report.find("next frame at never") == std::string::npos);
+    CHECK(report.find("thread \"StuckGPU\"") != std::string::npos);
+    CHECK(guest.Lines(report).find("\"report-test:Frame\"") != std::string::npos);
+    service.CloseEvent(event);
 }
 
 TEST_CASE("A bug report works with no game running", "[core][nx2_report]") {

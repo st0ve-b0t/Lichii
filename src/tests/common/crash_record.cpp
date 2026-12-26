@@ -6,6 +6,8 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
+#include <tuple>
 
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
@@ -68,6 +70,28 @@ TEST_CASE("A crash leaves a whole record", "[common][crash_record]") {
         CHECK(record.find("Name in an exception") == std::string::npos);
         // Only a file's name, never its folder
         CHECK(record.find_first_of("/\\") == std::string::npos);
+    }
+}
+
+TEST_CASE("A crash record has the memory numbers", "[common][crash_record]") {
+    for (const auto& [how, refused] :
+         {std::tuple{"abort", ""}, std::tuple{"recovered", ""},
+          std::tuple{"memory", "memory refused_graphics 0x4000000\n"},
+          std::tuple{"guest_memory", "memory refused_pc 0x30000\n"},
+#ifdef __linux__
+          std::tuple{"nothing_left", ""},
+#endif
+         }) {
+        const std::string record = RecordOf(how);
+        INFO(how << ":\n" << record);
+        CHECK(Has(record, "memory pc_limit 0x"));
+        CHECK(Has(record, "memory pc_left 0x"));
+        CHECK(Has(record, "memory pc_lichii 0x"));
+        CHECK(Has(record, refused));
+        CHECK(Has(record, "memory refused_") == !std::string_view{refused}.empty());
+        // No graphics device is open.
+        CHECK_FALSE(Has(record, "memory graphics_"));
+        CHECK(record.ends_with("\nend\n"));
     }
 }
 

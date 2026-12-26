@@ -24,6 +24,7 @@
 #include "core/core.h"
 #include "video_core/gpu_split.h"
 #include "video_core/dlss_contract.h"
+#include "video_core/dma_pusher.h"
 #include "video_core/fire_emblem_upscale.h"
 #include "video_core/legends_za_upscale.h"
 #include "video_core/scarlet_upscale.h"
@@ -3383,6 +3384,7 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
         macro.native_execution_failed = true;
         LOG_ERROR(HW_GPU, "Native MME (split front) failed: compute start={:#x}, consumed={}, error={}",
                   start, result.consumed, result.error);
+        DmaPusher::ReportBadCommands("compute macro failed");
         if (VideoCommon::MmeCapture::active) {
             VideoCommon::MmeCapture::Fail(
                 memory_manager.GetID(), this,

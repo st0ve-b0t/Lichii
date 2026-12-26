@@ -449,7 +449,7 @@ private slots:
     void MaybeShowStartupGetStarted();
     void MaybeShowStartupWhatsNew();
     /// The news about fixes comes after the start and What's New, and not in a game.
-    bool MayShowFixedReports() const;
+    bool MayShowReportNews() const;
     void OnWhatsNew();
     void OnAbout();
     void OnEdenDependencies();

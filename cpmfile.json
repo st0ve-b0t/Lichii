@@ -52,6 +52,9 @@
             "BUILD_TOOLS OFF",
             "BUNDLE_SPEEX ON"
         ],
+        "patches": [
+            "0001-alsa-default-thread-stack.patch"
+        ],
         "repo": "mozilla/cubeb",
         "version": "dcd7cddafa"
     },

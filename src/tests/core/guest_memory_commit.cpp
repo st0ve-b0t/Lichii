@@ -16,6 +16,7 @@
 #include "common/alignment.h"
 #include "common/host_memory.h"
 #include "common/memory_detect.h"
+#include "common/memory_numbers.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -205,6 +206,10 @@ TEST_CASE("The fault handler commits a section's pages while other sections come
             churned.fetch_add(1, std::memory_order_relaxed);
         }
     }};
+    // On a busy machine the rounds below could otherwise end before the thread starts.
+    while (churned.load(std::memory_order_relaxed) == 0) {
+        std::this_thread::yield();
+    }
     for (size_t round = 0; round < 64; ++round) {
         Common::HostMemory section{Backing, Virtual};
         u8* const base = section.BackingBasePointer();
@@ -258,9 +263,14 @@ bool QueryQuiet(const void* address, MEMORY_BASIC_INFORMATION& info) {
 // return and the retried instruction (an access to a section while it is destroyed, which the
 // hold does not cover). Kept apart from C++ objects with destructors, which __try does not allow
 // beside it. SEH needs MSVC or clang-cl: MinGW builds leave the test out.
+// clang only catches an access violation raised in a function called from the __try: with the store
+// in the __try itself it drops the __except, and the fault ends the tests binary.
+__declspec(noinline) void StoreByte(volatile u8* address, u8 value) {
+    *address = value;
+}
 bool WriteByte(volatile u8* address, u8 value) {
     __try {
-        *address = value;
+        StoreByte(address, value);
         return true;
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
                                                                  : EXCEPTION_CONTINUE_SEARCH) {
@@ -268,6 +278,16 @@ bool WriteByte(volatile u8* address, u8 value) {
     }
 }
 } // namespace
+
+TEST_CASE("A write that still faults after the vectored handler is caught",
+          "[host_memory_commit]") {
+    void* const page = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS);
+    REQUIRE(page != nullptr);
+    SCOPE_EXIT {
+        VirtualFree(page, 0, MEM_RELEASE);
+    };
+    CHECK_FALSE(WriteByte(static_cast<u8*>(page), 0x5a));
+}
 
 TEST_CASE("A section's teardown waits for a fault handler that accepted it",
           "[host_memory_commit]") {
@@ -472,6 +492,31 @@ TEST_CASE("An allocation that doesn't fit in the host's commit takes none of it"
     kernel.Shutdown();
     kernel.SetCurrentEmuThread(nullptr);
     kernel.UnregisterKernelObject(&bootstrap);
+}
+
+TEST_CASE("What Lichii uses has the game's memory once", "[host_memory_commit]") {
+    constexpr size_t Size = size_t{256} << 20;
+    const auto used = [] { return Common::MemoryNumbers::Now().pc_lichii.value_or(0); };
+    const u64 before = used();
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    REQUIRE(before != 0);
+    {
+        Common::HostMemory memory{Size, Size * 2};
+        REQUIRE(memory.BackingBasePointer() != nullptr);
+        REQUIRE(memory.CommitBacking(0, Size));
+        std::memset(memory.BackingBasePointer(), 1, Size);
+        if (memory.VirtualBasePointer() != nullptr) {
+            memory.Map(0, 0, Size, Common::MemoryPermission::ReadWrite, false);
+            for (size_t at = 0; at < Size; at += 0x1000) {
+                REQUIRE(memory.VirtualBasePointer()[at] == 1);
+            }
+        }
+        const u64 added = used() - before;
+        CHECK(added >= Size * 7 / 8);
+        CHECK(added <= Size * 5 / 4);
+    }
+    CHECK(used() <= before + Size / 4);
+#endif
 }
 
 TEST_CASE("Guest memory counts as still to be committed until it is committed or released",

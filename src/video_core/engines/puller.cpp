@@ -408,6 +408,15 @@ void FenceReports(DmaPusher& dma_pusher) {
     OnBack([rasterizer = dma_pusher.rasterizer] { rasterizer->KickPendingFences(); }, FenceWrites);
 }
 
+// An acquire is met by the word in memory and its channel goes on without a suspension.
+void PassedInMemory(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire) {
+    const auto device = dma_pusher.memory_manager.GpuToCpuAddress(acquire.address);
+    if (device && !Nx2AcquiredWords::Get().GpuWritten(*device) &&
+        !Nx2MayBeGpuWritten(*device, sizeof(u32))) {
+        dma_pusher.OnGatePassed(acquire);
+    }
+}
+
 // EDEN_NX2_ACQUIRE_VERIFY=1: drains anyway and counts where the word after the drain disagrees
 // with what CheckWithoutDrain decided.
 void VerifyWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
@@ -588,6 +597,7 @@ bool Puller::ResumeAcquire(DmaPusher& dma_pusher) {
         VideoCommon::Nx2FastDraw::NoteSync();
         pending_acquire.reset();
         dma_pusher.suspensions.fetch_add(1, std::memory_order_release);
+        dma_pusher.NoteAcquireResumed();
         Nx2SemaphoreWaiters::Get().Remove(this);
     }
     return true;
@@ -761,6 +771,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             LOG_ERROR(HW_GPU, "Invalid semaphore operation {}", static_cast<u32>(op));
             return;
         }
+        dma_pusher.NoteAcquire(acquire);
+        dma_pusher.LearnGate(acquire.address);
         VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireChecks, 1);
         auto& stats = VideoCommon::g_acquire_stats;
         u64 release = 0;
@@ -776,6 +788,9 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             }
             VideoCommon::Count(stats.passed);
             VerifyWithoutDrain(dma_pusher, acquire, without_drain);
+            if (without_drain == AcquireCheck::Met) {
+                PassedInMemory(dma_pusher, acquire);
+            }
             // Found met: the CPU may have rewritten what the next draws read before it released.
             VideoCommon::Nx2FastDraw::NoteSync();
             return;
@@ -791,6 +806,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             DrainBack();
             if (!AwaitsLanding(dma_pusher, acquire) &&
                 acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
+                PassedInMemory(dma_pusher, acquire);
                 VideoCommon::Nx2FastDraw::NoteSync();
                 return;
             }
@@ -818,6 +834,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireWaits, 1);
         } else {
             waiters.Remove(this);
+            PassedInMemory(dma_pusher, acquire);
         }
     } else {
         DrainBack();
@@ -1009,6 +1026,7 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
     }
     default:
         LOG_ERROR(HW_GPU, "Special puller engine method {:X} not implemented", method);
+        DmaPusher::ReportBadCommands("unknown host method");
         if (static bool dumped = false; g_nx2_ampere && !dumped) {
             dumped = true;
             dma_pusher.DumpCurrentEntry("unknown host method");

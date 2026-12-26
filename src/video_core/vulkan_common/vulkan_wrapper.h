@@ -18,6 +18,7 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "common/memory_numbers.h"
 #include "video_core/vulkan_common/vulkan.h"
 
 #ifdef _MSC_VER
@@ -118,7 +119,8 @@ class Exception final : public std::exception {
 public:
     /// Construct the exception with a result.
     /// @pre result != VK_SUCCESS
-    explicit Exception(VkResult result_);
+    /// @param refused The request that an error about memory is about, if it is known.
+    explicit Exception(VkResult result_, Common::MemoryNumbers::Refused refused = {});
     ~Exception() override;
 
     const char* what() const noexcept override;
@@ -129,6 +131,11 @@ public:
 private:
     VkResult result;
 };
+
+/// Whether an error is about memory, of the PC or the graphics card.
+[[nodiscard]] constexpr bool IsMemoryError(VkResult result) {
+    return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
 
 /// Throws a Vulkan exception if result is not success.
 inline void Check(VkResult result) {

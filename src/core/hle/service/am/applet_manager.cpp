@@ -303,6 +303,10 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
     m_docked = Settings::IsDockedMode();
 
     m_cv.wait(lk, [&] { return m_pending_process != nullptr; });
+    if (m_system.IsShuttingDown() && !m_system.IsPoweredOn()) {
+        // The stop waits for AM to start, but the game must not. DropPendingProcess releases it.
+        return;
+    }
 
     const auto& params = m_pending_parameters;
     const auto* process = m_pending_process->GetHandle();

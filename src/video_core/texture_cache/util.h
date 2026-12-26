@@ -264,6 +264,9 @@ struct RenderTargetClip {
                                  GPUVAddr candidate_addr, RelaxedOptions options, bool broken_views,
                                  bool native_bgr);
 
+/// How loosely two images over the same memory have to match to be aliases.
+[[nodiscard]] RelaxedOptions AliasOptions(const ImageInfo& lhs, const ImageInfo& rhs) noexcept;
+
 [[nodiscard]] bool IsSubCopy(const ImageInfo& candidate, const ImageBase& image,
                              GPUVAddr candidate_addr);
 

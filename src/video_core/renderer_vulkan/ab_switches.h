@@ -79,10 +79,6 @@ inline constexpr std::array ab_switches{
     // leaves early had nothing to record, and its flags stay raised for the walk.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_DYNAMIC_SKIP", &UnlentDynamicSkipSwitch,
                                  [] { return g_unlent_draw_costs.dynamic_unchanged; }},
-    // Back. Decides per draw how it is sent. Both ways leave the same state behind, on the back
-    // too. Does nothing unless Mesh shaders is Compute Fallback, which a launch sets.
-    VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_MESH_EMULATION", &UnlentMeshEmulationSwitch,
-                                 [] { return g_unlent_draw_costs.mesh_emulations; }},
     // GPURender (or the back, while GPURender runs nothing). Asked for each emulated mesh draw, whose
     // dispatch and draw are recorded together. Slots left from before are never used.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_HOIST", &MeshHoistSwitch,
@@ -149,12 +145,11 @@ inline constexpr std::array ab_launch_only{
 /// EDEN_NX2_AB_CYCLE=1. Grouped by what they save, so that each gets enough slices in one run: in
 /// 9 minutes about +/-1.2% each for four settings, +/-1.5% for six. KEEP_GPU_PINS, PIN_BACK_ONLY
 /// and the READBACK switches are for a plan that names them: measured in Ocarina of Time on a Steam
-/// Machine, they made it slower or changed nothing. "mesh" does nothing unless Mesh shaders is
-/// Compute Fallback.
+/// Machine, they made it slower or changed nothing.
 inline constexpr const char* default_ab_plan =
-    "mesh: UNLENT_MESH_EMULATION, work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
+    "work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
     "draws: UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
-    "all: UNLENT_MESH_EMULATION + ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
+    "all: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
     "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
 
 /// EDEN_NX2_AB_CYCLE=render: what takes work off GPURender (measured there, a ms added to it costs

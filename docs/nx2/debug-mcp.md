@@ -122,9 +122,11 @@ server is on but idle, its thread sleeps in `epoll`/IOCP.
   or the file system: an address resolves only through a page the guest has mapped. The adapter's `capture_image` reads only PNGs inside
   capture directories that it created in this session, and checks for path escapes.
 - **Logs.** `log_tail` returns lines that already go to `eden_log.txt`.
-- **No authentication.** Any local process may connect, the same as with the GDB stub. That is
-  acceptable on the owner's single-user PC with the switch off by default. If it ever runs on a
-  shared machine, add a token file in the dump directory that the adapter reads.
+- **No authentication.** Any local process may connect, the same as with the GDB stub. The stub
+  also has a setting that lets the whole network in (`gdbstub_allow_network`, off by default);
+  this server has none. That is acceptable on the owner's single-user PC with the switch off by
+  default. If it ever runs on a shared machine, add a token file in the dump directory that the
+  adapter reads.
 
 ## Tool surface, by how much each cuts the loop
 

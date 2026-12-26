@@ -576,8 +576,8 @@ QRect GameList::ArtworkRect(const QModelIndex& game) const {
 }
 
 void GameList::SetBigPictureViewOverride(bool enabled) {
-    const auto next =
-        enabled ? std::optional{Settings::GameListMode::CarouselView} : std::nullopt;
+    const auto next = enabled ? std::optional{UISettings::values.big_picture_list_mode.GetValue()}
+                              : std::nullopt;
     if (big_picture_mode_override == next) {
         return;
     }
@@ -590,6 +590,7 @@ void GameList::SetBigPictureViewMode(Settings::GameListMode mode) {
         return;
     }
     big_picture_mode_override = mode;
+    UISettings::values.big_picture_list_mode = mode;
     ResetViewMode();
 }
 

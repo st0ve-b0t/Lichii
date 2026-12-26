@@ -12,6 +12,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "common/memory_numbers.h"
 #include "common/settings.h"
 #include "frontend_common/automatic_report.h"
 
@@ -93,6 +94,65 @@ TEST_CASE("A report tells a lost device from query results that never came",
     }
 }
 
+TEST_CASE("A crash report has the memory numbers of its record",
+          "[frontend_common][automatic_report]") {
+    const auto memory = [](const std::string& lines) {
+        const auto report = BugReports::ReadCrashRecord(
+            Record(Facts(), "kind out_of_memory\ncode SIGABRT\n" + lines + "frame lichii 0x10\nend\n"));
+        REQUIRE(report);
+        return report->body.value("memory", json{});
+    };
+    // 31.4 GiB, 430.5 MiB, 12 GiB, 7.5 GiB, 7.9 GiB, 64 MiB
+    CHECK(memory("memory pc_limit 0x7d999999a\nmemory pc_left 0x1ae80000\n"
+                 "memory pc_lichii 0x300000000\nmemory graphics_used 0x1e0000000\n"
+                 "memory graphics_available 0x1f999999a\nmemory refused_graphics 0x4000000\n") ==
+          json{{"pc_limit_mib", 31 * 1024},
+               {"pc_left_mib", 431},
+               {"pc_lichii_mib", 12 * 1024},
+               {"graphics_used_mib", 7680},
+               {"graphics_available_mib", 8064},
+               {"refused_graphics_kib", 65536}});
+    CHECK(memory("memory refused_pc 0x10000\n") == json{{"refused_pc_kib", 64}});
+    CHECK(memory("memory pc_left 0x0\n") == json{{"pc_left_mib", 0}});
+    CHECK(memory("") == json{});
+    // The server would refuse these.
+    CHECK(memory("memory\nmemory pc_left\nmemory pc_left 12\nmemory pc_left 0x\n"
+                 "memory pc_left 0x1g\nmemory pc_left -0x1\nmemory pc_left 0x1 \n"
+                 "memory other 0x100000\nmemory pc_left 0xffffffffffffffff\n"
+                 "memory pc_left 0x1ffffffffffffffff\nmemory pc_limit 0x100000000001\n") == json{});
+    CHECK(memory("memory pc_limit 0x100000000000\n") == json{{"pc_limit_mib", 16 << 20}});
+}
+
+TEST_CASE("The report of a failed start says what memory or the graphics driver refused",
+          "[frontend_common][automatic_report]") {
+    const Common::MemoryNumbers::Numbers numbers{.pc_left = u64{100} << 20,
+                                                 .refused_pc = u64{256} << 20};
+    const json memory{{"pc_left_mib", 100}, {"refused_pc_kib", 256 << 10}};
+    const auto failure = [&](std::string_view reason, const BugReports::LaunchNumbers& known) {
+        json body = BugReports::LaunchFailure(Facts(), reason, known).body;
+        return std::pair{body.value("memory", json{}), body.value("graphics_start", json{})};
+    };
+
+    CHECK(failure("memory", {.memory = numbers}) == std::pair{memory, json{}});
+    CHECK(failure("video_core", {.vulkan_error = "VK_ERROR_INITIALIZATION_FAILED",
+                                 .graphics_cards = 0}) ==
+          std::pair{json{}, json{{"error", "VK_ERROR_INITIALIZATION_FAILED"}, {"cards", 0}}});
+    CHECK(failure("video_core", {.memory = numbers,
+                                 .vulkan_error = "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+                                 .graphics_cards = 2}) ==
+          std::pair{memory, json{{"error", "VK_ERROR_OUT_OF_DEVICE_MEMORY"}, {"cards", 2}}});
+    // Memory that was refused earlier in the same start didn't end it.
+    CHECK(failure("video_core", {.memory = numbers, .vulkan_error = "VK_ERROR_DEVICE_LOST"}) ==
+          std::pair{json{}, json{{"error", "VK_ERROR_DEVICE_LOST"}}});
+    CHECK(failure("video_core", {.vulkan_error = "Unhandled VkResult", .graphics_cards = 65}) ==
+          std::pair{json{}, json{}});
+    CHECK(failure("video_core", {}) == std::pair{json{}, json{}});
+    // Left from an earlier start
+    CHECK(failure("system_files", {.memory = numbers,
+                                   .vulkan_error = "VK_ERROR_DEVICE_LOST",
+                                   .graphics_cards = 1}) == std::pair{json{}, json{}});
+}
+
 TEST_CASE("A record that is cut short or broken is safe to read",
           "[frontend_common][automatic_report]") {
     const std::string whole =
@@ -135,15 +195,24 @@ TEST_CASE("A report holds no text of the player, a folder or another program",
     const auto crash = BugReports::ReadCrashRecord(Record(
         facts, fmt::format("kind crash\ncode {0}\nwhere {0}\nthread {0}\nframe {0} 0x10\nend\n"
                            "code SIGSEGV\nframe {0}.dll 0x10\nframe lib{0}.so 0x10\n"
-                           "frame lichii {0}\nwhere {0}.cpp.txt\nunknown {0}\n",
+                           "frame lichii {0}\nwhere {0}.cpp.txt\nunknown {0}\n"
+                           "memory {0} 0x100000\nmemory pc_left {0}\nmemory pc_limit 0x{0}\n"
+                           "memory pc_lichii 0x100000 {0}\nmemory refused_pc 0x100000\n",
                            Secret)));
     REQUIRE(crash);
-    const auto launch = BugReports::LaunchFailure(facts, "video_core");
+    const auto launch = BugReports::LaunchFailure(
+        facts, "video_core", {.vulkan_error = "VK_ERROR_DEVICE_LOST", .graphics_cards = 1});
+    const auto unnamed =
+        BugReports::LaunchFailure(facts, "video_core", {.vulkan_error = path, .graphics_cards = 1});
+    CHECK(crash->body["memory"] == json{{"refused_pc_kib", 1024}});
+    CHECK(unnamed.body["graphics_start"] == json{{"cards", 1}});
     for (const auto& [setting, value] : before) {
         setting->LoadString(value);
     }
     const auto listed = BugReports::ReportedSettings();
-    for (const json& body : {crash->body, launch.body}) {
+    for (const auto& [body, numbers] : {std::pair{crash->body, "memory"},
+                                        std::pair{launch.body, "graphics_start"},
+                                        std::pair{unnamed.body, "graphics_start"}}) {
         INFO(body.dump(2));
         std::vector<std::string> texts;
         Collect(body, texts);
@@ -162,8 +231,11 @@ TEST_CASE("A report holds no text of the player, a folder or another program",
         for (const auto& [key, value] : body.items()) {
             keys.push_back(key);
         }
-        CHECK(keys == std::vector<std::string>{"build", "day", "failure", "game", "hardware", "kind",
-                                               "platform", "schema", "settings", "state"});
+        std::vector<std::string> expected{"build",    "day",  "failure",  "game",   "hardware",
+                                          "kind",     "platform", "schema", "settings", "state",
+                                          numbers};
+        std::ranges::sort(expected);
+        CHECK(keys == expected);
     }
 }
 

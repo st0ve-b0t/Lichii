@@ -3477,6 +3477,80 @@ TEST_CASE("A second reader queues its own copy over a speculative download",
     REQUIRE(f.bytes[0x11080] == (cpu_write ? 0x93 : 0));
 }
 
+TEST_CASE("A guest write after a speculative copy landed outlives the copies still on their way",
+          "[buffer_ports][read_runs]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    GuestCpuWrites writes{*f.cache};
+    // As Core::Memory::WriteToRasterizer: only a write into GPU-written memory is collected.
+    const auto guest_writes = [&](DAddr address) {
+        if (f.cache->OnCPUWrite(address, NewGuestValue.size())) {
+            writes.Write(f.bytes + (address - 0x10000), address, NewGuestValue);
+        } else {
+            std::ranges::copy(NewGuestValue, f.bytes + (address - 0x10000));
+        }
+    };
+    for (u32 page = 0; page < 3; ++page) {
+        WriteByDispatch(f, id, 0x20000 + page * 0x1000, 0x800, 1);
+    }
+    SECTION("a copy for a read of the page itself") {
+        f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+        REQUIRE(Access::HasSpeculativeRead(*f.cache, 0x21100));
+        f.cache->DownloadMemoryForRead(0x21000, 0x1000);
+        f.cache->FinishReadDownloads(0x20000, 0x1000);
+        REQUIRE(f.bytes[0x11100] == 1);
+        guest_writes(0x21100);
+        writes.Apply();
+        f.cache->FinishReadDownloads(0x21000, 0x1000);
+    }
+    SECTION("another speculative copy, on a page the GPU wrote elsewhere since") {
+        f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+        f.cache->DownloadMemoryForRead(0x22000, 0x1000);
+        REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+        f.runtime.Complete(f.runtime.submitted_tick);
+        f.cache->FinishReadDownloads(0x20000, 0x1000);
+        REQUIRE(f.bytes[0x11100] == 1);
+        REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+        guest_writes(0x21100);
+        writes.Apply();
+        Access::Upload(*f.cache, id, 0x21000, 0x1000);
+        WriteByDispatch(f, id, 0x21c00, 0x100, 2);
+        f.cache->FinishReadDownloads(0x22000, 0x1000);
+    }
+    CHECK(GuestHolds(f, 0x21100, NewGuestValue));
+    CHECK(f.bytes[0x110ff] == 1);
+    CHECK(f.bytes[0x11110] == 1);
+}
+
+TEST_CASE("Posted read downloads leave a guest write after a speculative copy landed",
+          "[buffer_ports][read_runs]") {
+    BasicFixture<UnlentRuntime, UnlentCache> f;
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, 0x12);
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x2000);
+    const auto first = f.cache->PrepareUnlentReadDownload<Buffer*>(0x20000, 0x1000);
+    REQUIRE(first.copies.size() == 2);
+    const auto second = f.cache->PrepareUnlentReadDownload<Buffer*>(0x21000, 0x1000);
+    REQUIRE(second.copies.size() == 1);
+    f.cache->PlayUnlentReadDownload(first);
+    f.cache->PlayUnlentReadDownload(second);
+    f.cache->FinishReadDownloads(0x20000, 0x1000);
+    REQUIRE(f.bytes[0x11100] == 0x12);
+
+    const std::array<std::pair<DAddr, u64>, 1> write{{{0x21100, 0x100}}};
+    if (f.cache->OnCPUWrite(write[0].first, write[0].second)) {
+        f.cache->ClaimCpuWrites(write);
+    }
+    std::memset(f.bytes + 0x11100, 0xee, 0x100);
+    f.cache->FinishReadDownloads(0x21000, 0x1000);
+    CHECK(std::all_of(f.bytes + 0x11100, f.bytes + 0x11200, [](u8 b) { return b == 0xee; }));
+    CHECK(f.bytes[0x110ff] == 0x12);
+    CHECK(f.bytes[0x11200] == 0x12);
+}
+
 TEST_CASE("A new GPU write supersedes an adjacent staged copy",
           "[buffer_ports][read_runs]") {
     Fixture f;

@@ -1,0 +1,15 @@
+A thread's stack also holds its copy of the program's thread_local data. Lichii has more of that
+than the 256 KiB asked for here, so pthread_create refused to start the thread.
+
+--- a/src/cubeb_alsa.c
++++ b/src/cubeb_alsa.c
+@@ -936,9 +936,6 @@
+   r = pthread_attr_init(&attr);
+   assert(r == 0);
+ 
+-  r = pthread_attr_setstacksize(&attr, 256 * 1024);
+-  assert(r == 0);
+-
+   r = pthread_create(&ctx->thread, &attr, alsa_run_thread, ctx);
+   assert(r == 0);
+ 

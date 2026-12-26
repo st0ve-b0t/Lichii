@@ -2592,8 +2592,7 @@ void GpuSplit::RenderLoop() {
                  query_sync.missing.load(std::memory_order_relaxed));
     }
     if (unlend_mesh) {
-        LOG_INFO(HW_GPU, "GPU render unlent mesh draws: {} on the compute fallback (must be 0 without "
-                 "EDEN_NX2_UNLENT_MESH_EMULATION)",
+        LOG_INFO(HW_GPU, "GPU render unlent mesh draws: {} on the compute fallback",
                  unlent_emulated_mesh.load(std::memory_order_relaxed));
     }
     if (unlend_clear) {

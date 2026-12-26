@@ -77,6 +77,8 @@ public:
         config.callbacks = &env;
         config.global_monitor = &monitor;
         config.enable_cycle_counting = false;
+        // Run() invalidates code every time, which clears this table: 16 MiB by default.
+        config.fast_dispatch_table_bits = 8;
         jit.emplace(config);
         env.jit = &*jit;
     }

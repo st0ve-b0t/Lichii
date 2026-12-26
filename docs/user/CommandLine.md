@@ -3,7 +3,7 @@
 There are two main applications, an SDL-based app (`eden-cli`) and the Qt frontend (`lichii`); both accept the same command line arguments.
 
 - `./lichii <path>`: Running with a single argument loads the given game file directly, matching `eden-cli` and allowing drag-and-drop launching.
-- `--debug/-d <port>`: Run the GDB stub on the given port (1 to 65535) for this launch, without changing the saved settings.
+- `--debug/-d <port>`: Run the GDB stub on the given port (1 to 65535) for this launch, without changing the saved settings. Only this PC can connect, unless **Allow connections from the network** is on in the settings.
 - `--config/-c`: Specify alternate configuration file.
 - `--fullscreen/-f`: Use fullscreen.
 - `--help/-h`: Display help.

@@ -243,10 +243,26 @@ void CheckLibraryNotifications(const QString& root) {
         QTimer::singleShot(600, &wait, &QEventLoop::quit);
         wait.exec();
     };
+    const QString scan_cache = games + QStringLiteral("/scan.v1");
+    QElapsedTimer saving_for;
+    saving_for.start();
+    while (!QFile::exists(scan_cache) && saving_for.elapsed() < 30000) {
+        idle();
+    }
+    Check(QFile::exists(scan_cache));
     notify();
     idle();
-    Check(QFile::exists(games + QStringLiteral("/scan.v1")));
-    Check(scans <= 2);
+    Check(scans == 1);
+    // A save of the scan cache on a slow disk, seen before its rename
+    const QString saving = scan_cache + QStringLiteral(".AbCdEf");
+    WriteBytes(saving, {1});
+    notify();
+    idle();
+    Check(scans == 1);
+    Check(QFile::remove(saving));
+    notify();
+    idle();
+    Check(scans == 1);
     const auto settled = scans;
     const auto settled_resets = resets;
     for (int i = 0; i < 8; ++i) {

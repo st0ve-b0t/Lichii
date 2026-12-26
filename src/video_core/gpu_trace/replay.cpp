@@ -897,9 +897,11 @@ bool Replayer::Submit(const Record& record, std::string& error) {
     const auto offsets = Array<u32>(record, offset, header.offset_count);
     const auto words = Array<u32>(record, offset, header.word_count);
     const auto deferred = Array<u32>(record, offset, header.deferred_count);
+    const auto gates = Array<GateValueRecord>(record, offset, header.gate_count);
     if (entries.size() != header.entry_count || prefetch.size() != header.prefetch_count ||
         offsets.size() != header.offset_count || words.size() != header.word_count ||
-        deferred.size() != header.deferred_count) {
+        deferred.size() != header.deferred_count || gates.size() != header.gate_count ||
+        gates.size() > Tegra::MaxGateWords) {
         error = "short submit record";
         return false;
     }
@@ -916,6 +918,10 @@ bool Replayer::Submit(const Record& record, std::string& error) {
         list.submitted_words.push_back(Tegra::CommandHeader{word});
     }
     list.deferred_entries.assign(deferred.begin(), deferred.end());
+    for (const GateValueRecord& gate : gates) {
+        list.gate_values.push_back(
+            {.address = u64{gate.address_high} << 32 | gate.address_low, .value = gate.value});
+    }
     const Timer timer{*this, WritesAndSubmits};
     system.GPU().PushGPUEntries(it->second->bind_id, std::move(list));
     // Another thread may have queued a command behind it: then this is a little late.

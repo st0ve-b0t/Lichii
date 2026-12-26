@@ -176,6 +176,10 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
          */
         MemoryCommit Commit(const VkMemoryRequirements &requirements, MemoryUsage usage);
 
+        /// What an error about a refused request says of it. Reads the graphics memory again first.
+        [[nodiscard]] Common::MemoryNumbers::Refused RefusedRequest(VkResult result, u64 bytes,
+                                                                    MemoryUsage usage) const;
+
         /// Commits memory required by the buffer and binds it (for buffers created outside VMA).
         MemoryCommit Commit(const vk::Buffer &buffer, MemoryUsage usage);
 
@@ -190,6 +194,9 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
                     return false;
             }
         }
+
+        /// vk::Check for the result of a request for memory.
+        void CheckRefused(VkResult result, u64 bytes, MemoryUsage usage) const;
 
         /// CreateImage's fallbacks; the image is left null when the result is an error.
         /// may_fail: the caller handles out-of-memory errors and only accepts backed images.

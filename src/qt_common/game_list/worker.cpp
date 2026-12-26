@@ -482,6 +482,25 @@ bool VerifyStorage(const QStringList& changed_paths) {
     });
 }
 
+fs::path ScanCachePath() {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "game_list/scan.v1";
+}
+
+// Leaves out the scan cache and the temporary file QSaveFile writes it to. A library can hold them,
+// and each scan saves the cache, so listing them would make every scan look like a change.
+template <typename Stopped>
+GameListDiscovery::DirectoryEntries ReadLibraryDirectory(const fs::path& path, Stopped stopped) {
+    auto result = GameListDiscovery::ReadDirectory(path, stopped);
+    const auto cache = ScanCachePath();
+    const auto name = Scan::ToString(cache.filename());
+    std::erase_if(result.files, [&](const fs::path& file) {
+        std::error_code ec;
+        return Scan::ToString(file.filename()).startsWith(name) &&
+               fs::equivalent(path, cache.parent_path(), ec);
+    });
+    return result;
+}
+
 GameListDiscovery::DirectoryEntries UnpackDirectory(const Scan::Directory& cached) {
     GameListDiscovery::DirectoryEntries result{.present = cached.present};
     for (const auto& child : cached.directories) {
@@ -1091,8 +1110,8 @@ QFuture<bool> GameListWorker::CheckWatchChanges(const QStringList& paths) const 
                 }
                 continue;
             }
-            const auto listing = GameListDiscovery::ReadDirectory(fs::path{path.toStdU16String()},
-                                                                  [] { return false; });
+            const auto listing =
+                ReadLibraryDirectory(fs::path{path.toStdU16String()}, [] { return false; });
             if (listing.error || !listing.present || !unchanged(path) ||
                 !same_entries(listing.directories, dir->directories) ||
                 !same_entries(listing.files, dir->files)) {
@@ -1113,8 +1132,7 @@ void GameListWorker::run() {
             .count();
     };
     const auto stopped = [this] { return stop_requested.load(); };
-    const auto cache_path = Scan::ToString(
-        Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "game_list/scan.v1");
+    const auto cache_path = Scan::ToString(ScanCachePath());
     const bool cache_enabled = UISettings::values.cache_game_list.GetValue();
     Scan::Cache current;
     current.context = ScanContext();
@@ -1204,7 +1222,7 @@ void GameListWorker::run() {
                 return UnpackDirectory(*cached);
             }
 
-            auto result = GameListDiscovery::ReadDirectory(path, stopped);
+            auto result = ReadLibraryDirectory(path, stopped);
             if (result.present) {
                 ++listed;
             }
