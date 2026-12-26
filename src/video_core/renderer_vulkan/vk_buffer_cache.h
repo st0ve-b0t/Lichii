@@ -39,6 +39,15 @@ struct HostVertexBinding;
 
 class BufferCacheRuntime;
 
+/// A buffer texel views are made of.
+struct TexelSource {
+    VkBuffer handle{};
+    VkDeviceAddress address{};
+    VkDeviceSize size{};
+    bool is_null{};
+    VideoCommon::TexelViewCache<vk::BufferView>* views{};
+};
+
 class Buffer : public VideoCommon::BufferBase {
 public:
     explicit Buffer(BufferCacheRuntime&, VideoCommon::NullBufferParams null_params);
@@ -54,7 +63,9 @@ public:
     /// recorded, since a tick can complete in between.
     using TexelView = VideoCommon::TexelViewCache<vk::BufferView>::BoundView;
 
-    [[nodiscard]] TexelView View(VkDeviceSize offset, VkDeviceSize size, VkFormat format);
+    [[nodiscard]] TexelSource Texels() noexcept {
+        return {*buffer, device_address, SizeBytes(), IsNull(), &views};
+    }
 
     [[nodiscard]] VkBuffer Handle() const noexcept {
         return *buffer;
@@ -285,7 +296,14 @@ public:
 
     bool IsFree(u64 tick);
 
-    void Wait(u64 tick);
+    /// Stamps a buffer write recorded now, for WaitForWrite.
+    [[nodiscard]] u64 WriteStamp() const noexcept {
+        return arena.Now();
+    }
+
+    void WaitForWrite(u64 stamp) {
+        arena.WaitForWrite(stamp);
+    }
 
     /// Waits for a submitted tick without flushing: safe on threads other than the GPU thread.
     void WaitSubmittedTick(u64 tick);
@@ -626,7 +644,18 @@ public:
         multi_range_total += size;
     }
 
+    /// Adds `size` bytes of zeros as the next sources.
+    void PushMultiRangeHole(u32 size);
+
+    [[nodiscard]] VkDeviceSize MultiRangeBlockSize() const noexcept {
+        return multi_range_buffers.use_sparse ? multi_range_buffers.block_size : 1;
+    }
+
     bool BindMultiRangeStorageBuffer(u64 key, bool is_written);
+
+    /// Binds `size` bytes from `offset` in the joined sources as a texel buffer.
+    bool BindMultiRangeTextureBuffer(u64 key, u32 offset, u32 size,
+                                     VideoCore::Surface::PixelFormat format, bool is_image);
 
     void InvalidateMultiRange(u64 key) {
         multi_range_buffers.Invalidate(key);
@@ -650,12 +679,12 @@ public:
 
     void BindTextureBuffer(Buffer& buffer, u32 offset, u32 size,
                            VideoCore::Surface::PixelFormat format) {
-        BindTexelBuffer(buffer, offset, size, format, false);
+        BindTexelBuffer(buffer.Texels(), offset, size, format, false);
     }
 
     void BindImageBuffer(Buffer& buffer, u32 offset, u32 size,
                          VideoCore::Surface::PixelFormat format) {
-        BindTexelBuffer(buffer, offset, size, format, true);
+        BindTexelBuffer(buffer.Texels(), offset, size, format, true);
     }
 
     bool ShouldLimitDynamicStorageBuffers() const {
@@ -667,8 +696,14 @@ public:
     }
 
 private:
-    void BindTexelBuffer(Buffer& buffer, u32 offset, u32 size,
+    void BindTexelBuffer(const TexelSource& buffer, u32 offset, u32 size,
                          VideoCore::Surface::PixelFormat format, bool is_image);
+
+    [[nodiscard]] Buffer::TexelView MakeTexelView(const TexelSource& buffer, VkDeviceSize offset,
+                                                  VkDeviceSize size, VkFormat format);
+
+    /// Joins the pushed sources, copying them if they can't be aliased.
+    [[nodiscard]] MultiRangeRef JoinMultiRange(u64 key);
 
     void BindBuffer(const Buffer& buffer, u32 offset, u32 size) {
         const VkBuffer handle = buffer.Handle();
@@ -770,6 +805,7 @@ private:
         retired_texel_views;
 
     MultiRangeBufferCache multi_range_buffers;
+    vk::Buffer zero_pages; ///< What the holes of a joined range read
     boost::container::small_vector<MultiRangeSource, 16> multi_range_sources;
     VkDeviceSize multi_range_total{};
 

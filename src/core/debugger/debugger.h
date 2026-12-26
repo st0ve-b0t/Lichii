@@ -19,7 +19,8 @@ class DebuggerImpl;
 class Debugger {
 public:
     /**
-     * Blocks and waits for a connection on localhost, port `server_port`.
+     * Waits for a connection on port `server_port`, from this PC only unless
+     * gdbstub_allow_network is on.
      * Does not create the debugger if the port is already in use.
      */
     explicit Debugger(Core::System& system, u16 server_port);

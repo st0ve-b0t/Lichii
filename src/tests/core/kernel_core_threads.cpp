@@ -56,3 +56,14 @@ TEST_CASE("Kernel shutdown releases the cores' main and idle thread fibers", "[c
     kernel.UnregisterKernelObject(&*thread);
     thread.reset();
 }
+
+// The timing thread registers itself with the kernel when it starts. Destroying the System at that
+// moment hung on the kernel's lock or crashed.
+TEST_CASE("A System can be destroyed while its timing thread starts", "[core][kernel]") {
+    ScopedSystemTestContext environment;
+    Settings::values.use_multi_core.SetValue(true);
+    for (int i = 0; i < 32; ++i) {
+        Core::System system;
+        REQUIRE(system.Initialize());
+    }
+}

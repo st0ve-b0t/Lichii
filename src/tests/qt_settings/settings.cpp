@@ -14,6 +14,7 @@
 #include <QHelpEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
 #include <QRawFont>
@@ -24,6 +25,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextDocument>
+#include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
 #include <SDL3/SDL.h>
@@ -34,25 +36,36 @@
 #include <QTextLayout>
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/internal_network/network_interface.h"
 #include "frontend_common/profile_import.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/main.h"
+#include "lichii/automatic_reports_dialog.h"
 #include "lichii/bug_report_dialog.h"
 #include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/hotkeys.h"
+#include "lichii/multiplayer/host_room.h"
+#include "lichii/multiplayer/state.h"
 #include "lichii/util/controller_navigation.h"
+#include "lichii/configuration/configure_audio.h"
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/quick_settings.h"
 #include "lichii/spotlight/settings_page.h"
+#include "network/network.h"
 #include "qt_common/config/qt_config.h"
 #include "qt_common/config/uisettings.h"
+#include "qt_common/game_list/game_list_p.h"
 #include "tests/qt_text_contrast.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/updater/update_dialog.h"
+
+bool MultiplayerState::OnCloseRoom() {
+    return true;
+}
 
 namespace {
 
@@ -315,6 +328,59 @@ private slots:
         Settings::SetConfiguringGlobal(true);
     }
 
+    void RestoreGlobalAudioEngine() {
+        auto& values = Settings::values;
+        const auto original = values.sink_id.GetValue(true);
+        const auto original_device = values.audio_output_device_id.GetValue(true);
+        SCOPE_EXIT {
+            values.sink_id.SetGlobal(true);
+            values.audio_output_device_id.SetGlobal(true);
+            values.audio_input_device_id.SetGlobal(true);
+            values.sink_id.SetValue(original);
+            values.audio_output_device_id.SetValue(original_device);
+            Settings::SetConfiguringGlobal(true);
+        };
+        // Cubeb and auto open the PC's sound system, which a build machine doesn't have.
+        const auto global = QStringLiteral("sdl3");
+        const std::string unplugged = "Unplugged headset";
+        values.sink_id.SetValue(Settings::AudioEngine::Sdl3);
+        values.audio_output_device_id.SetValue(unplugged);
+        Settings::SetConfiguringGlobal(false);
+
+        Core::System system;
+        QWidget parent;
+        ConfigurationShared::Builder builder(&parent, true);
+        auto group = std::make_shared<std::vector<ConfigurationShared::Tab*>>();
+        ConfigureAudio audio(system, group, builder, &parent);
+        QComboBox* engines = nullptr;
+        for (auto* combo : audio.findChildren<QComboBox*>()) {
+            if (combo->findText(global) >= 0) {
+                engines = combo;
+            }
+        }
+        QVERIFY(engines);
+        QCOMPARE(engines->currentText(), global);
+        engines->setCurrentText(QStringLiteral("null"));
+        QVERIFY(!values.sink_id.UsingGlobal());
+
+        auto* restore = engines->parentWidget()->findChild<QPushButton*>();
+        QVERIFY(restore);
+        restore->click();
+        QCOMPARE(engines->currentText(), global);
+        QVERIFY(values.sink_id.UsingGlobal());
+        QVERIFY(values.audio_output_device_id.UsingGlobal());
+        QVERIFY(values.audio_input_device_id.UsingGlobal());
+
+        audio.ApplyConfiguration();
+        QCOMPARE(values.sink_id.GetValue(true), Settings::AudioEngine::Sdl3);
+        QCOMPARE(values.audio_output_device_id.GetValue(true), unplugged);
+
+        engines->setCurrentText(QStringLiteral("null"));
+        audio.ApplyConfiguration();
+        QCOMPARE(values.sink_id.GetValue(), Settings::AudioEngine::Null);
+        QCOMPARE(values.sink_id.GetValue(true), Settings::AudioEngine::Sdl3);
+    }
+
     void UnlimitedSpeedInheritance() {
         auto& values = Settings::values;
         const auto limited = values.use_speed_limit.GetValue(true);
@@ -334,6 +400,70 @@ private slots:
         QCOMPARE(status->text(), QStringLiteral("Changed · Global: Unlimited"));
         Settings::SetConfiguringGlobal(true);
         values.use_speed_limit.SetValue(limited);
+    }
+
+    void HostRoomUsesShownPort_data() {
+        QTest::addColumn<int>("saved");
+        QTest::addColumn<QString>("typed");
+        QTest::addColumn<int>("hosted");
+        QTest::newRow("restored custom") << 26001 << QString{} << 26001;
+        QTest::newRow("restored default") << 24872 << QString{} << 24872;
+        QTest::newRow("restored zero") << 0 << QString{} << 24872;
+        QTest::newRow("typed custom") << 24872 << QStringLiteral("26002") << 26002;
+        QTest::newRow("typed zero") << 26001 << QStringLiteral("0") << 24872;
+    }
+
+    void HostRoomUsesShownPort() {
+        QFETCH(int, saved);
+        QFETCH(QString, typed);
+        QFETCH(int, hosted);
+        if (!Network::GetSelectedNetworkInterface()) {
+            QSKIP("Hosting needs a network interface");
+        }
+
+        QVERIFY(Network::Init());
+        SCOPE_EXIT {
+            Network::Shutdown();
+        };
+        auto& values = UISettings::values;
+        values.multiplayer_room_port = static_cast<u16>(saved);
+        values.multiplayer_room_nickname = std::string{"Player"};
+        values.multiplayer_room_name = std::string{"Port test"};
+        values.multiplayer_host_type = u8{1};
+
+        QStandardItemModel library;
+        auto* game = new QStandardItem;
+        game->setData(QVariant::fromValue(GameListItemType::Game), GameListItem::TypeRole);
+        game->setData(QStringLiteral("Game"), GameListItemPath::TitleRole);
+        game->setData(QVariant::fromValue(qulonglong{1}), GameListItemPath::ProgramIdRole);
+        library.appendRow(game);
+
+        Core::System system;
+        QWidget parent;
+        HostRoomWindow window(&parent, &library, nullptr, system);
+        auto* port = window.findChild<QLineEdit*>(QStringLiteral("port"));
+        auto* host = window.findChild<QPushButton*>(QStringLiteral("host"));
+        QVERIFY(port && host);
+        QCOMPARE(port->text(), QString::number(saved));
+        if (!typed.isEmpty()) {
+            port->clear();
+            QTest::keyClicks(port, typed);
+        }
+        QString error;
+        QTimer::singleShot(0, &window, [&error] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                error = box->text();
+                box->close();
+            }
+        });
+        host->click();
+        QCOMPARE(error, QString{});
+
+        const auto member = Network::GetRoomMember().lock();
+        QVERIFY(member);
+        QTRY_VERIFY(member->IsConnected());
+        QCOMPARE(int{Network::GetRoom().lock()->GetRoomInformation().port}, hosted);
+        QCOMPARE(int{values.multiplayer_room_port.GetValue()}, hosted);
     }
 
     void AliasDestinations() {
@@ -675,6 +805,46 @@ private slots:
         QTRY_VERIFY((read = FindButton(page, QStringLiteral("Read"))));
         read->click();
         QVERIFY(shown(page));
+    }
+
+    // A player who said yes earlier is told what reports have now, on the card or in Big Picture.
+    void AutomaticReportsNotice() {
+        QWidget window;
+        window.resize(1280, 720);
+        window.show();
+        BugReportCard card(&window, &window);
+        QSignalSpy read(&card, &BugReportCard::NoticeRead);
+        QSignalSpy settings(&card, &BugReportCard::SettingsRequested);
+        for (const auto& [label, opened] : {std::pair{"OK", 0}, std::pair{"Change in Settings", 1},
+                                            std::pair{"Close", 1}}) {
+            read.clear();
+            card.ShowNotice();
+            QVERIFY(card.isVisible() && card.IsNotice());
+            QVERIFY(!FindButton(card, QStringLiteral("See report")));
+            auto* const button = FindButton(card, QString::fromLatin1(label));
+            QVERIFY2(button, label);
+            button->click();
+            QVERIFY(!card.isVisible());
+            QCOMPARE(read.count(), 1);
+            QCOMPARE(settings.count(), opened);
+        }
+
+        for (const char* const label : {"OK", "Change in Settings", ""}) {
+            QPointer<::AutomaticReportsNotice> dialog = new ::AutomaticReportsNotice(&window);
+            QSignalSpy told(dialog, &::AutomaticReportsNotice::Read);
+            QSignalSpy change(dialog, &::AutomaticReportsNotice::SettingsRequested);
+            dialog->show();
+            if (*label) {
+                auto* const button = FindButton(*dialog, QString::fromLatin1(label));
+                QVERIFY2(button, label);
+                button->click();
+            } else {
+                dialog->reject();
+            }
+            QCOMPARE(told.count(), 1);
+            QCOMPARE(change.count(), QLatin1String(label) == QLatin1String("Change in Settings"));
+            QTRY_VERIFY(!dialog);
+        }
     }
 
     // The first search builds the pages, and a list that it builds has to hear the search too.

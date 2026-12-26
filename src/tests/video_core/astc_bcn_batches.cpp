@@ -74,31 +74,88 @@ struct Transcoder {
           encoder{device, scheduler, descriptor_pool, queue} {}
 
     // The blocks TextureCacheRuntime::TranscodeAstcToBcn uploads, decoded `batch` layers at a
-    // time. Bytes the encoder does not write keep `fill`.
-    std::vector<u8> Run(const VideoCommon::ImageInfo& info, std::span<const u8> guest, u32 batch,
-                        bool bc3, u8 fill) {
-        const u32 width = info.size.width;
-        const u32 height = info.size.height;
+    // time: one group of layers per call, and a staging buffer for each, where the texture cache
+    // uses the same one for every group. `decode` holds `views` (one per level) and may still
+    // be read by an earlier transcode's encode when `decode_used`. Bytes the encoder does not
+    // write keep `fill`. Read gives the blocks, after a Finish.
+    struct Group {
+        u32 base;
+        u32 count;
+        Vulkan::BcBlockPlan plan;
+        Vulkan::StagingBufferRef output;
+    };
+    struct Recorded {
+        Vulkan::BcBlockPlan whole;
+        std::vector<Group> groups;
+        u8 fill;
+    };
+    Recorded RecordIn(const VideoCommon::ImageInfo& info, std::span<const u8> guest, VkImage decode,
+                      std::span<const Vulkan::vk::ImageView> views, u32 batch, bool bc3, u8 fill,
+                      bool decode_used) {
         const u32 levels = static_cast<u32>(info.resources.levels);
         const u32 layers = static_cast<u32>(info.resources.layers);
-        boost::container::small_vector<u64, 16> level_offsets;
-        boost::container::small_vector<u64, 16> layer_bytes;
-        u64 total = 0;
-        for (u32 level = 0; level < levels; ++level) {
-            const u32 blocks_x = Common::DivCeil((std::max)(width >> level, 1U), 4U);
-            const u32 blocks_y = Common::DivCeil((std::max)(height >> level, 1U), 4U);
-            layer_bytes.push_back(u64{blocks_x} * blocks_y * (bc3 ? 16 : 8));
-            level_offsets.push_back(total);
-            total += layer_bytes.back() * layers;
-        }
-
+        const u64 block_bytes = bc3 ? 16 : 8;
         Vulkan::StagingBufferRef map =
             staging.Request(guest.size(), Vulkan::MemoryUsage::Upload, true);
         std::memcpy(map.mapped_span.data(), guest.data(), guest.size());
-        Vulkan::StagingBufferRef output =
-            staging.Request(total, Vulkan::MemoryUsage::Download, true);
-        std::memset(output.mapped_span.data(), fill, total);
 
+        const auto swizzles = VideoCommon::FullUploadSwizzles(info);
+        std::vector<Group> groups;
+        for (u32 base = 0; base < layers; base += batch) {
+            const u32 count = (std::min)(batch, layers - base);
+            Group group{.base = base,
+                        .count = count,
+                        .plan = Vulkan::MakeBcBlockPlan(info, levels, block_bytes, base, count),
+                        .output = {}};
+            group.output =
+                staging.Request(group.plan.total, Vulkan::MemoryUsage::Download, true);
+            std::memset(group.output.mapped_span.data(), fill, group.plan.total);
+            Vulkan::TranscodeAstcLayers(decoder, encoder, info, guest.size(), map, swizzles,
+                                        decode, views, group.base, group.count, bc3,
+                                        group.output.buffer, group.output.offset, group.plan.total,
+                                        group.plan.level_offsets, group.plan.layer_bytes,
+                                        decode_used, base + group.count >= layers);
+            groups.push_back(std::move(group));
+        }
+        scheduler.Record([](Vulkan::vk::CommandBuffer cmdbuf) {
+            const VkMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_HOST_BIT, 0, barrier);
+        });
+        staging.FreeDeferred(map);
+        return {.whole = Vulkan::MakeBcBlockPlan(info, levels, block_bytes, 0, layers),
+                .groups = std::move(groups),
+                .fill = fill};
+    }
+
+    std::vector<u8> Read(Recorded& recorded) {
+        // Each group's blocks land where the whole array's layout holds its layers.
+        const Vulkan::BcBlockPlan& whole = recorded.whole;
+        std::vector<u8> result(whole.total, recorded.fill);
+        for (const Group& group : recorded.groups) {
+            for (size_t level = 0; level < whole.level_offsets.size(); ++level) {
+                std::memcpy(result.data() + whole.level_offsets[level] +
+                                whole.layer_bytes[level] * group.base,
+                            group.output.mapped_span.data() + group.plan.level_offsets[level],
+                            group.plan.layer_bytes[level] * group.count);
+            }
+        }
+        for (Group& group : recorded.groups) {
+            staging.FreeDeferred(group.output);
+        }
+        return result;
+    }
+
+    std::vector<u8> Run(const VideoCommon::ImageInfo& info, std::span<const u8> guest, u32 batch,
+                        bool bc3, u8 fill) {
+        const u32 levels = static_cast<u32>(info.resources.levels);
+        const u32 width = info.size.width;
+        const u32 height = info.size.height;
         const Vulkan::vk::Image decode = allocator.CreateImage(VkImageCreateInfo{
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext = nullptr,
@@ -135,26 +192,9 @@ struct Transcoder {
                 },
             }));
         }
-
-        const auto swizzles = VideoCommon::FullUploadSwizzles(info);
-        Vulkan::TranscodeAstcBatches(decoder, encoder, info, guest.size(), map, swizzles, *decode,
-                                     views, batch, bc3, output.buffer, output.offset, total,
-                                     level_offsets, layer_bytes);
-        scheduler.Record([](Vulkan::vk::CommandBuffer cmdbuf) {
-            const VkMemoryBarrier barrier{
-                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-            };
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                   VK_PIPELINE_STAGE_HOST_BIT, 0, barrier);
-        });
+        Recorded recorded = RecordIn(info, guest, *decode, views, batch, bc3, fill, false);
         scheduler.Finish();
-        std::vector<u8> result(output.mapped_span.begin(), output.mapped_span.begin() + total);
-        staging.FreeDeferred(map);
-        staging.FreeDeferred(output);
-        return result;
+        return Read(recorded);
     }
 
     const Vulkan::Device& device;
@@ -283,79 +323,80 @@ TEST_CASE("ASTC to BCn: reused oversized persistent scratch matches exact-size d
         }));
     }
 
-    auto prepare_output = [&](const VideoCommon::ImageInfo& info, bool bc3,
-                              boost::container::small_vector<u64, 16>& level_offsets,
-                              boost::container::small_vector<u64, 16>& layer_bytes) {
-        u64 total = 0;
-        const u32 levels = static_cast<u32>(info.resources.levels);
-        const u32 layers = static_cast<u32>(info.resources.layers);
-        for (u32 level = 0; level < levels; ++level) {
-            const u32 bx = Common::DivCeil((std::max)(info.size.width >> level, 1U), 4U);
-            const u32 by = Common::DivCeil((std::max)(info.size.height >> level, 1U), 4U);
-            layer_bytes.push_back(u64{bx} * by * (bc3 ? 16 : 8));
-            level_offsets.push_back(total);
-            total += layer_bytes.back() * layers;
-        }
-        return total;
-    };
-
     bool scratch_initialized = false;
     for (const bool bc3 : {false, true}) {
         INFO("bc3 " << bc3);
         const std::vector<u8> expected_a = transcoder.Run(info_a, guest_a, 5, bc3, 0xCD);
         const std::vector<u8> expected_b = transcoder.Run(info_b, guest_b, 1, bc3, 0xCD);
 
-        boost::container::small_vector<u64, 16> offsets_a, layer_bytes_a;
-        boost::container::small_vector<u64, 16> offsets_b, layer_bytes_b;
-        const u64 total_a = prepare_output(info_a, bc3, offsets_a, layer_bytes_a);
-        const u64 total_b = prepare_output(info_b, bc3, offsets_b, layer_bytes_b);
-
-        Vulkan::StagingBufferRef map_a =
-            transcoder.staging.Request(guest_a.size(), Vulkan::MemoryUsage::Upload, true);
-        std::memcpy(map_a.mapped_span.data(), guest_a.data(), guest_a.size());
-        Vulkan::StagingBufferRef out_a =
-            transcoder.staging.Request(total_a, Vulkan::MemoryUsage::Download, true);
-        std::memset(out_a.mapped_span.data(), 0x5A, total_a);
-
-        Vulkan::StagingBufferRef map_b =
-            transcoder.staging.Request(guest_b.size(), Vulkan::MemoryUsage::Upload, true);
-        std::memcpy(map_b.mapped_span.data(), guest_b.data(), guest_b.size());
-        Vulkan::StagingBufferRef out_b =
-            transcoder.staging.Request(total_b, Vulkan::MemoryUsage::Download, true);
-        std::memset(out_b.mapped_span.data(), 0x5A, total_b);
-
-        // Run both textures back-to-back in one command buffer through the same scratch image.
-        const auto swizzles_a = VideoCommon::FullUploadSwizzles(info_a);
-        const auto swizzles_b = VideoCommon::FullUploadSwizzles(info_b);
-        Vulkan::TranscodeAstcBatches(transcoder.decoder, transcoder.encoder, info_a, guest_a.size(),
-                                     map_a, swizzles_a, *scratch, views, ScratchLayers, bc3,
-                                     out_a.buffer, out_a.offset, total_a, offsets_a, layer_bytes_a,
-                                     scratch_initialized);
+        // Both textures back-to-back through the same scratch image, two layers of it a group for
+        // the five-layer array. The second is recorded before anything waits for the first.
+        auto recorded_a = transcoder.RecordIn(info_a, guest_a, *scratch, views, ScratchLayers, bc3,
+                                              0x5A, scratch_initialized);
         scratch_initialized = true;
-        Vulkan::TranscodeAstcBatches(transcoder.decoder, transcoder.encoder, info_b, guest_b.size(),
-                                     map_b, swizzles_b, *scratch, views, 1, bc3, out_b.buffer,
-                                     out_b.offset, total_b, offsets_b, layer_bytes_b,
-                                     scratch_initialized);
-        transcoder.scheduler.Record([](Vulkan::vk::CommandBuffer cmdbuf) {
-            const VkMemoryBarrier barrier{
-                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-            };
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                                   0, barrier);
-        });
+        auto recorded_b = transcoder.RecordIn(info_b, guest_b, *scratch, views, 1, bc3, 0x5A,
+                                              scratch_initialized);
         transcoder.scheduler.Finish();
-        const std::vector<u8> actual_a(out_a.mapped_span.begin(),
-                                       out_a.mapped_span.begin() + total_a);
-        const std::vector<u8> actual_b(out_b.mapped_span.begin(),
-                                       out_b.mapped_span.begin() + total_b);
-        transcoder.staging.FreeDeferred(map_a);
-        transcoder.staging.FreeDeferred(out_a);
-        transcoder.staging.FreeDeferred(map_b);
-        transcoder.staging.FreeDeferred(out_b);
+        const std::vector<u8> actual_a = transcoder.Read(recorded_a);
+        const std::vector<u8> actual_b = transcoder.Read(recorded_b);
         CHECK(actual_a == expected_a);
         CHECK(actual_b == expected_b);
+    }
+}
+
+// #3369: title 1's 1365x1365x90 terrain arrays asked for 214 MiB of staging at once while
+// decoding ten layers at a time. A group's blocks are a slice of the whole array's blocks.
+TEST_CASE("ASTC to BCn: a decode group's block layout is a slice of the whole array's",
+          "[astc_bcn_batches]") {
+    VideoCommon::ImageInfo info;
+    info.format = VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM;
+    info.type = VideoCommon::ImageType::e2D;
+    info.size = {1365, 1365, 1};
+    info.block = {0, 4, 0};
+    info.resources.levels = 11;
+    info.resources.layers = 90;
+
+    constexpr u32 levels = 11;
+    constexpr u32 layers = 90;
+    for (const u64 block_bytes : {8ULL, 16ULL}) {
+        INFO("block bytes " << block_bytes);
+        const Vulkan::BcBlockPlan whole = Vulkan::MakeBcBlockPlan(info, levels, block_bytes, 0, layers);
+        REQUIRE(whole.copies.size() == levels);
+        REQUIRE(whole.level_offsets.size() == levels);
+        // The whole array's blocks are what #3369's log named as 224792640 bytes.
+        CHECK(whole.total == 224792640ULL * block_bytes / 16);
+
+        for (const u32 batch : {1U, 10U, 37U, 90U}) {
+            INFO("batch " << batch);
+            u64 covered = 0;
+            for (u32 base = 0; base < layers; base += batch) {
+                const u32 count = (std::min)(batch, layers - base);
+                const Vulkan::BcBlockPlan group =
+                    Vulkan::MakeBcBlockPlan(info, levels, block_bytes, base, count);
+                REQUIRE(group.copies.size() == levels);
+                CHECK(group.total == whole.total / layers * count);
+                covered += count;
+                for (u32 level = 0; level < levels; ++level) {
+                    const auto& copy = group.copies[level];
+                    // One layer's blocks and one row of them are the same in both layouts.
+                    CHECK(group.layer_bytes[level] == whole.layer_bytes[level]);
+                    CHECK(copy.buffer_size == whole.layer_bytes[level] * count);
+                    CHECK(copy.buffer_row_length == whole.copies[level].buffer_row_length);
+                    CHECK(copy.buffer_image_height == whole.copies[level].buffer_image_height);
+                    CHECK(copy.buffer_offset == group.level_offsets[level]);
+                    CHECK(copy.image_extent.width == whole.copies[level].image_extent.width);
+                    CHECK(copy.image_extent.height == whole.copies[level].image_extent.height);
+                    // The copy names this group's layers of the image.
+                    CHECK(copy.image_subresource.base_layer == static_cast<s32>(base));
+                    CHECK(copy.image_subresource.num_layers == static_cast<s32>(count));
+                    CHECK(copy.image_subresource.base_level == static_cast<s32>(level));
+                    if (level != 0) {
+                        CHECK(group.level_offsets[level] ==
+                              group.level_offsets[level - 1] + group.layer_bytes[level - 1] * count);
+                    }
+                }
+            }
+            CHECK(covered == layers);
+        }
     }
 }

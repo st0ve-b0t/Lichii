@@ -136,11 +136,80 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
+// CSET is a select of zero or one with the inverse condition. Both MOV and
+// SETcc preserve the live flags. HI and LS need the opposite carry convention.
+static void EmitCSet(BlockOfCode& code, IR::Cond cond, Xbyak::Reg64 result) {
+    code.mov(result.cvt32(), 0);
+    const auto bit = result.cvt8();
+    switch (cond) {
+    case IR::Cond::EQ:
+        code.setnz(bit);
+        break;
+    case IR::Cond::NE:
+        code.setz(bit);
+        break;
+    case IR::Cond::CS:
+        code.setnc(bit);
+        break;
+    case IR::Cond::CC:
+        code.setc(bit);
+        break;
+    case IR::Cond::MI:
+        code.setns(bit);
+        break;
+    case IR::Cond::PL:
+        code.sets(bit);
+        break;
+    case IR::Cond::VS:
+        code.setno(bit);
+        break;
+    case IR::Cond::VC:
+        code.seto(bit);
+        break;
+    case IR::Cond::HI:
+        code.cmc();
+        code.setbe(bit);
+        break;
+    case IR::Cond::LS:
+        code.cmc();
+        code.seta(bit);
+        break;
+    case IR::Cond::GE:
+        code.setl(bit);
+        break;
+    case IR::Cond::LT:
+        code.setge(bit);
+        break;
+    case IR::Cond::GT:
+        code.setle(bit);
+        break;
+    case IR::Cond::LE:
+        code.setg(bit);
+        break;
+    default:
+        UNREACHABLE();
+    }
+}
+
 static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    // Register moves leave the flags alone; loading an immediate may not (xor).
-    const bool flags_live = code.nzcv_live_pos != nullptr && code.nzcv_live_pos == code.getCurr() && !args[1].IsImmediate() && !args[2].IsImmediate();
     const IR::Cond cond = args[0].GetImmediateCond();
+    const bool live = code.nzcv_live_pos != nullptr && code.nzcv_live_pos == code.getCurr();
+    if (live && inst->GetOpcode() != IR::Opcode::ConditionalSelectNZCV &&
+        cond != IR::Cond::AL && cond != IR::Cond::NV &&
+        args[1].IsImmediate() && args[1].GetImmediateU64() == 0 &&
+        args[2].IsImmediate() && args[2].GetImmediateU64() == 1) {
+        const auto result = ctx.reg_alloc.ScratchGpr(code);
+        EmitCSet(code, cond, result);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        if (cond != IR::Cond::HI && cond != IR::Cond::LS) {
+            code.nzcv_live_pos = code.getCurr();
+        }
+        return;
+    }
+
+    // Register moves leave the flags alone; loading an immediate may not (xor).
+    const bool flags_live = live && !args[1].IsImmediate() && !args[2].IsImmediate();
     const Xbyak::Reg32 nzcv = ctx.reg_alloc.ScratchGpr(code, HostLoc::RAX).cvt32();
     const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(code, args[1]).changeBit(bitsize);
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(code, args[2]).changeBit(bitsize);
@@ -963,7 +1032,10 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t 
     const Xbyak::Reg8 carry = DoCarry(code, ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr(code).cvt8() : Xbyak::Reg8{-1};
 
-    if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
+    if (bitsize == 64 && carry_in.IsImmediate() && !carry_in.GetImmediateU1() &&
+        args[1].FitsInImmediateS32()) {
+        code.add(result, static_cast<u32>(args[1].GetImmediateS32()));
+    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
         const u64 op_arg = args[1].GetImmediateU64();
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
@@ -1057,14 +1129,17 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     bool invert_output_carry = true;
 
     if (is_cmp) {
-        if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-            const u32 op_arg = args[1].GetImmediateU32();
-            code.cmp(result, op_arg);
+        // CMP r64, imm32 sign-extends the immediate. A 32-bit compare accepts any u32.
+        if (bitsize == 64 ? args[1].FitsInImmediateS32() : args[1].FitsInImmediateU32()) {
+            code.cmp(result, u32(args[1].GetImmediateU64()));
         } else {
             OpArg op_arg = ctx.reg_alloc.UseOpArg(code, args[1]);
             op_arg.setBit(bitsize);
             code.cmp(result, *op_arg);
         }
+    } else if (bitsize == 64 && carry_in.IsImmediate() && carry_in.GetImmediateU1() &&
+               args[1].FitsInImmediateS32()) {
+        code.sub(result, static_cast<u32>(args[1].GetImmediateS32()));
     } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
         const u32 op_arg = args[1].GetImmediateU32();
         if (carry_in.IsImmediate()) {
@@ -1293,7 +1368,15 @@ void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
 
-    if (args[1].FitsInImmediateS32()) {
+    if (args[1].FitsInImmediateU32()) {
+        // A 32-bit write clears the high half, just like AND with a zero-extended mask.
+        const u32 mask = args[1].GetImmediateU32();
+        if (mask == 0xffffffffU) {
+            code.mov(result.cvt32(), result.cvt32());
+        } else {
+            code.and_(result.cvt32(), mask);
+        }
+    } else if (args[1].FitsInImmediateS32()) {
         const u32 op_arg = u32(args[1].GetImmediateS32());
 
         code.and_(result, op_arg);

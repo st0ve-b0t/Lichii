@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "audio_core/renderer/memory/pool_mapper.h"
 #include "audio_core/renderer/sink/circular_buffer_sink_info.h"
 
@@ -39,11 +41,22 @@ void CircularBufferSinkInfo::Update(BehaviorInfo::ErrorInfo& error_info, OutStat
     in_use = in_params.in_use;
 
     if (in_use) {
+        // The positions are kept from the last time the sink ran, when its buffer may have been
+        // larger. Bring them into this one.
+        if (const u32 size{buffer_params.size}; size != 0) {
+            current_state->current_pos =
+                static_cast<s32>(static_cast<u32>(current_state->current_pos) % size);
+            current_state->last_pos %= size;
+            current_state->last_pos2 %= size;
+        }
         buffer_unmapped =
             !pool_mapper.TryAttachBuffer(error_info, current_state->address_info,
                                          buffer_params.cpu_address, buffer_params.size);
     }
     *current_params = buffer_params;
+    // input_count is guest data and indexes the six entry inputs array when commands are
+    // generated.
+    current_params->input_count = (std::min)(current_params->input_count, MaxChannels);
     out_status.writeOffset = current_state->last_pos2;
 }
 

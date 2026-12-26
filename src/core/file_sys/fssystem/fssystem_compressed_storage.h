@@ -558,8 +558,10 @@ private:
                         }
                     }
 
-                    // Sanity check that we're within bounds on entries.
-                    ASSERT(entry_count < EntriesCountMax);
+                    // Sanity check that we're within bounds on entries. The flush above only runs
+                    // while physical bytes are pending, so entries with a zero physical size could
+                    // otherwise fill the array. ASSERT only logs in this tree.
+                    R_UNLESS(entry_count < EntriesCountMax, ResultUnexpectedInCompressedStorageD);
 
                     // Determine if a buffer allocation is needed.
                     if (entry.compression_type != CompressionType::None ||

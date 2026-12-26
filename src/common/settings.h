@@ -1073,6 +1073,8 @@ struct Values {
     bool record_frame_times;
     Setting<bool> use_gdbstub{linkage, false, "use_gdbstub", Category::Debugging};
     Setting<u16> gdbstub_port{linkage, 6543, "gdbstub_port", Category::Debugging};
+    Setting<bool> gdbstub_allow_network{linkage, false, "gdbstub_allow_network",
+                                        Category::Debugging};
     SwitchableSetting<std::string> program_args{linkage,
                                                 std::string(),
                                                 "program_args",
@@ -1232,8 +1234,8 @@ void SetNceEnabled(bool enabled);
 bool IsNceEnabled();
 
 // A GDB stub port given on the command line: enables the stub for this run without changing
-// the saved use_gdbstub and gdbstub_port.
-void SetGdbStubLaunchPort(u16 port);
+// the saved use_gdbstub and gdbstub_port. No port takes that back.
+void SetGdbStubLaunchPort(std::optional<u16> port);
 bool IsGdbStubEnabled();
 u16 GdbStubPort();
 

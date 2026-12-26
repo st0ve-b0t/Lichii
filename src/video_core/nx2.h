@@ -233,6 +233,80 @@ private:
     std::unordered_set<u64> words;
 };
 
+/// The words GPU channels acquire, by device address, and whether the GPU wrote them since they
+/// were added. One it never wrote is released by the guest CPU (DmaPusher::OnGatePassed).
+class Nx2AcquiredWords {
+public:
+    static Nx2AcquiredWords& Get() {
+        static Nx2AcquiredWords instance;
+        return instance;
+    }
+
+    /// False when MaxWords others are known: the word then counts as written by the GPU.
+    bool Add(u64 device_address) {
+        if (Find(device_address) != nullptr) {
+            return true;
+        }
+        std::scoped_lock lock{mutex};
+        const size_t index = count.load(std::memory_order_relaxed);
+        if (index == MaxWords) {
+            return false;
+        }
+        words[index].gpu_written.store(false, std::memory_order_relaxed);
+        words[index].address.store(device_address, std::memory_order_relaxed);
+        count.store(index + 1, std::memory_order_release);
+        return true;
+    }
+
+    [[nodiscard]] bool Any() const {
+        return count.load(std::memory_order_acquire) != 0;
+    }
+
+    /// Called before the GPU's write is stored, so that whoever reads the released value finds
+    /// the word marked.
+    void OnGpuWrite(u64 device_address, u64 size) {
+        const size_t known = count.load(std::memory_order_acquire);
+        for (size_t i = 0; i < known; ++i) {
+            const u64 address = words[i].address.load(std::memory_order_relaxed);
+            if (address < device_address + size && device_address < address + sizeof(u32)) {
+                words[i].gpu_written.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    [[nodiscard]] bool GpuWritten(u64 device_address) {
+        const Word* const word = Find(device_address);
+        return word == nullptr || word->gpu_written.load(std::memory_order_acquire);
+    }
+
+    void Clear() {
+        std::scoped_lock lock{mutex};
+        count.store(0, std::memory_order_release);
+    }
+
+    static constexpr size_t MaxWords = 64;
+
+private:
+    struct Word {
+        std::atomic<u64> address{};
+        std::atomic<bool> gpu_written{};
+    };
+
+    Word* Find(u64 device_address) {
+        const size_t known = count.load(std::memory_order_acquire);
+        for (size_t i = 0; i < known; ++i) {
+            if (words[i].address.load(std::memory_order_relaxed) == device_address) {
+                return &words[i];
+            }
+        }
+        return nullptr;
+    }
+
+    std::mutex mutex; ///< Held to add and clear
+    std::array<Word, MaxWords> words{};
+    std::atomic<size_t> count{};
+};
+
 /// The region's memory was destroyed: stop mirroring into it.
 inline void Nx2RemoveSemaphoreRegion(u64 start) {
     {
@@ -249,6 +323,7 @@ inline void Nx2ClearSemaphoreRegions() {
         g_nx2_semaphore_regions.clear();
     }
     Nx2DirectReleaseWords::Get().Clear();
+    Nx2AcquiredWords::Get().Clear();
 }
 
 // Switch 2 sparse regions (nx2:gpu 214, word 7 bit 0x200: title 1's terrain texture arrays and

@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/string_util.h"
+#include "core/file_sys/errors.h"
 #include "core/file_sys/fssrv/fssrv_sf_path.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/fsp/fs_i_directory.h"
@@ -41,12 +42,14 @@ IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGe
 
 Result IFileSystem::CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path,
                                s32 option, s64 size) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file={}, option={:#x}, size={:#08x}", path->str, option, size);
 
     R_RETURN(backend->CreateFile(FileSys::Path(path->str), size));
 }
 
 Result IFileSystem::DeleteFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file={}", path->str);
 
     R_RETURN(backend->DeleteFile(FileSys::Path(path->str)));
@@ -54,6 +57,7 @@ Result IFileSystem::DeleteFile(const InLargeData<FileSys::Sf::Path, BufferAttr_H
 
 Result IFileSystem::CreateDirectory(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
     R_RETURN(backend->CreateDirectory(FileSys::Path(path->str)));
@@ -61,6 +65,7 @@ Result IFileSystem::CreateDirectory(
 
 Result IFileSystem::DeleteDirectory(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
     R_RETURN(backend->DeleteDirectory(FileSys::Path(path->str)));
@@ -68,6 +73,7 @@ Result IFileSystem::DeleteDirectory(
 
 Result IFileSystem::DeleteDirectoryRecursively(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
     R_RETURN(backend->DeleteDirectoryRecursively(FileSys::Path(path->str)));
@@ -75,6 +81,7 @@ Result IFileSystem::DeleteDirectoryRecursively(
 
 Result IFileSystem::CleanDirectoryRecursively(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. Directory: {}", path->str);
 
     R_RETURN(backend->CleanDirectoryRecursively(FileSys::Path(path->str)));
@@ -83,6 +90,8 @@ Result IFileSystem::CleanDirectoryRecursively(
 Result IFileSystem::RenameFile(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> old_path,
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> new_path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*old_path), FileSys::ResultTooLongPath);
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*new_path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file '{}' to file '{}'", old_path->str, new_path->str);
 
     R_RETURN(backend->RenameFile(FileSys::Path(old_path->str), FileSys::Path(new_path->str)));
@@ -91,6 +100,8 @@ Result IFileSystem::RenameFile(
 Result IFileSystem::RenameDirectory(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> old_path,
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> new_path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*old_path), FileSys::ResultTooLongPath);
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*new_path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory '{}' to directory '{}'", old_path->str, new_path->str);
 
     R_RETURN(backend->RenameDirectory(FileSys::Path(old_path->str), FileSys::Path(new_path->str)));
@@ -99,6 +110,7 @@ Result IFileSystem::RenameDirectory(
 Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
                              const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path,
                              u32 mode) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file={}, mode={}", path->str, mode);
 
     FileSys::VirtualFile vfs_file{};
@@ -112,6 +124,7 @@ Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
 Result IFileSystem::OpenDirectory(OutInterface<IDirectory> out_interface,
                                   const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path,
                                   u32 mode) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory={}, mode={}", path->str, mode);
 
     FileSys::VirtualDir vfs_dir{};
@@ -125,6 +138,7 @@ Result IFileSystem::OpenDirectory(OutInterface<IDirectory> out_interface,
 
 Result IFileSystem::GetEntryType(
     Out<u32> out_type, const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file={}", path->str);
 
     FileSys::DirectoryEntryType vfs_entry_type{};
@@ -158,6 +172,7 @@ Result IFileSystem::GetTotalSpaceSize(
 Result IFileSystem::GetFileTimeStampRaw(
     Out<FileSys::FileTimeStampRaw> out_timestamp,
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
+    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "(Partial Implementation) called. file={}", path->str);
 
     FileSys::FileTimeStampRaw vfs_timestamp{};

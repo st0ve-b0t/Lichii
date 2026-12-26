@@ -206,8 +206,15 @@ void FlyHighPanel::Download() {
     Refresh();
 }
 
-void OfferFlyHighModel(QWidget* parent) {
+void OfferFlyHighModel(QWidget* parent, bool can_ask) {
     if (FrameGen::FlyHighModelInstalled() || !FrameGen::FlyHighLibraryPresent()) {
+        return;
+    }
+    if (!can_ask) {
+        LOG_INFO(Frontend,
+                 "FlyHigh model not installed in {}; not offering the download before this boot, "
+                 "Optical Flow runs instead",
+                 Common::FS::PathToUTF8String(FrameGen::FlyHighModelDir()));
         return;
     }
     DownloadFlyHighModel(parent);
@@ -230,6 +237,8 @@ bool DownloadFlyHighModel(QWidget* parent) {
         return false;
     };
 
+    LOG_INFO(Frontend, "FlyHigh: asking to download the model into {}",
+             Common::FS::PathToUTF8String(folder));
     if (!GraphicsPanel::ConfirmDownload(
             parent, Tr("Download the FlyHigh Model"),
             Tr("If you accept, Lichii will download the FlyHigh model (graph.json, flyhighfg.json "
@@ -239,6 +248,7 @@ bool DownloadFlyHighModel(QWidget* parent) {
                "The Apache-2.0 engine licence does not cover the weights.")
                 .arg(PathText(folder)),
             Text(WEIGHTS_LICENSE), Tr("Cancel"), Tr("Accept and Download"))) {
+        LOG_INFO(Frontend, "FlyHigh model download declined");
         return false;
     }
 

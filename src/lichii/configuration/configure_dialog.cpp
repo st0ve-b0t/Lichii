@@ -1961,7 +1961,11 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
                             {},
                             {QStringLiteral("toggle_gdbstub|%1|%2")
                                  .arg(tr("GDB stub"), tr("Lets a debugger attach to the game")),
-                             QStringLiteral(">gdbport_spinbox|%1").arg(tr("Port"))},
+                             QStringLiteral(">gdbport_spinbox|%1").arg(tr("Port")),
+                             QStringLiteral(">gdb_allow_network|%1|%2")
+                                 .arg(tr("Allow connections from the network"),
+                                      tr("Anyone on your network can then read and change the "
+                                         "game's memory"))},
                             tr("Logging")},
             AdvancedSection{tr("Homebrew"),
                             {},

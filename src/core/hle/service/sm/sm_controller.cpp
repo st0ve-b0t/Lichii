@@ -8,7 +8,6 @@
 #include "core/core.h"
 #include "core/hle/kernel/k_client_port.h"
 #include "core/hle/kernel/k_port.h"
-#include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_server_session.h"
 #include "core/hle/kernel/k_session.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -31,35 +30,13 @@ void Controller::CloneCurrentObject(HLERequestContext& ctx) {
     LOG_DEBUG(Service, "called");
 
     auto session_manager = ctx.GetManager();
+    Kernel::KClientSession* client{};
+    const Result result =
+        CreateSession(&client, kernel, session_manager->GetServerManager(), session_manager);
 
-    // FIXME: this is duplicated from the SVC, it should just call it instead
-    // once this is a proper process
-
-    // Reserve a new session from the process resource limit.
-    Kernel::KScopedResourceReservation session_reservation(system.Kernel(), Kernel::GetCurrentProcessPointer(kernel), Kernel::LimitableResource::SessionCountMax);
-    ASSERT(session_reservation.Succeeded());
-
-    // Create the session.
-    Kernel::KSession* session = Kernel::KSession::Create(kernel);
-    ASSERT(session != nullptr);
-
-    // Initialize the session.
-    session->Initialize(kernel, nullptr, 0);
-
-    // Commit the session reservation.
-    session_reservation.Commit();
-
-    // Register the session.
-    Kernel::KSession::Register(kernel, session);
-
-    // Register with server manager.
-    session_manager->GetServerManager().RegisterSession(&session->GetServerSession(),
-                                                        session_manager);
-
-    // We succeeded.
     IPC::ResponseBuilder rb{ctx, 2, 0, 1, IPC::ResponseBuilder::Flags::AlwaysMoveHandles};
-    rb.Push(ResultSuccess);
-    rb.PushMoveObjects(ctx, session->GetClientSession());
+    rb.Push(result);
+    rb.PushMoveObjects(ctx, client);
 }
 
 void Controller::CloneCurrentObjectEx(HLERequestContext& ctx) {

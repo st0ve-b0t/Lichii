@@ -15,6 +15,7 @@
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPointer>
+#include <QSpinBox>
 #include <QTextEdit>
 #include <QVBoxLayout>
 
@@ -61,7 +62,9 @@ public:
         if (!icon().isNull()) {
             icon().paint(&painter, rect().adjusted(0, height() / 4, 0, -height() / 4));
         } else {
-            painter.setPen(accent ? Color::OnAccent() : Color::Text());
+            painter.setPen(!isEnabled() ? Color::TextFaint()
+                           : accent     ? Color::OnAccent()
+                                        : Color::Text());
             painter.drawText(rect(), Qt::AlignCenter, text());
         }
     }
@@ -201,7 +204,10 @@ public:
         const int unit =
             std::max(16, std::min({px(64, 42, 40), (grid_width + gap) * 2 / (2 * Columns + 3),
                                    (grid_height + gap) / 5}));
-        column->addLayout(BuildKeys(draft, unit, gap, px(21, 14, 13)));
+        // A whole number's field takes nothing else.
+        const bool digits = target->inputMethodHints().testFlag(Qt::ImhDigitsOnly) ||
+                            qobject_cast<QSpinBox*>(target->parentWidget());
+        column->addLayout(BuildKeys(draft, unit, gap, px(21, 14, 13), digits));
         column->addWidget(cues, 0, Qt::AlignHCenter);
         connect(target, &QObject::destroyed, this, &QDialog::reject);
         auto* previous = QApplication::focusWidget();
@@ -223,7 +229,7 @@ public:
 
 private:
     template <typename Editor>
-    QGridLayout* BuildKeys(Draft<Editor>* draft, int unit, int gap, int font_size) {
+    QGridLayout* BuildKeys(Draft<Editor>* draft, int unit, int gap, int font_size, bool digits) {
         const int key = unit - gap;
         const int font = std::min(font_size, qRound(key * 0.46));
         auto* grid = new QGridLayout;
@@ -238,13 +244,16 @@ private:
         };
         auto* shift = add(3, Columns, tr("Shift"));
         shift->setCheckable(true);
+        shift->setEnabled(!digits);
         for (int i = 0; i < Lower.size(); ++i) {
             auto* button = add(i / Columns, i % Columns, QString(Lower[i]));
             connect(shift, &Key::toggled, button,
                     [button, i](bool on) { button->setText(QString(on ? Upper[i] : Lower[i])); });
             connect(button, &Key::clicked, draft,
                     [draft, button] { draft->Press(Qt::Key_unknown, button->text()); });
-            if (i == Columns) {
+            // The first row is the digits and the minus sign.
+            button->setEnabled(!digits || i < Columns);
+            if (i == (digits ? 0 : Columns)) {
                 button->setFocus(Qt::TabFocusReason);
             }
         }
@@ -258,7 +267,9 @@ private:
         add_icon(0, Columns, u"backspace", tr("Backspace"), Qt::Key_Backspace);
         add_icon(4, 9, u"arrow-left", tr("Move left"), Qt::Key_Left);
         add_icon(4, 10, u"arrow-right", tr("Move right"), Qt::Key_Right);
-        connect(add(4, 3, tr("Space"), 6), &Key::clicked, draft,
+        auto* space = add(4, 3, tr("Space"), 6);
+        space->setEnabled(!digits);
+        connect(space, &Key::clicked, draft,
                 [draft] { draft->Press(Qt::Key_Space, QStringLiteral(" ")); });
         if constexpr (std::is_same_v<Editor, QLineEdit>) {
             connect(add(1, Columns, tr("Clear")), &Key::clicked, draft, &QLineEdit::clear);

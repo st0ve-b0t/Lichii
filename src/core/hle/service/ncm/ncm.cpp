@@ -141,8 +141,7 @@ private:
             system.GetFileSystemController().GetPlaceholderCacheForStorage(storage);
         const bool succeeded =
             placeholder_cache != nullptr && size >= 0 &&
-            (placeholder_cache->Exists(placeholder_id) ||
-             placeholder_cache->Create(placeholder_id, static_cast<u64>(size)));
+            placeholder_cache->Prepare(placeholder_id, static_cast<u64>(size));
 
         if (succeeded) {
             LOG_DEBUG(Service_NCM, "called, storage_id={}, size={}", static_cast<u32>(storage),

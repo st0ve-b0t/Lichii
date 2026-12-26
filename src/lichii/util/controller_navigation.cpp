@@ -9,6 +9,7 @@
 #include <QWidget>
 #include <SDL3/SDL.h>
 
+#include "common/settings.h"
 #include "common/settings_input.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"

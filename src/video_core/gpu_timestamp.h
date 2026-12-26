@@ -30,6 +30,29 @@ namespace Tegra {
     return program_id == Settings::MarioKartWorldProgramId;
 }
 
+/// How a Switch 2 title's report timestamps are made.
+enum class AmpereTimestamps : s8 {
+    Unknown = -1, ///< The application process does not exist yet.
+    Calibrated,   ///< Nanoseconds kept within a frame of CPU time (ReadGpuTimestamp).
+    Ticks,        ///< UsesLegacyAmpereTimestamps.
+    Durations,    ///< Nanoseconds over the clock divisor throughout (ReadGpuDurationTimestamp).
+};
+
+/// Super Mario Party Jamboree sizes its 3D scene from its GPU timestamps, and a present falls just
+/// before the last one of each frame. On Boost the calibrated clock catches up with CPU time at
+/// that present, so the frame reads as 15.5 ms of GPU work where 11.8 ms passed, and the scene
+/// flips between 2560x1440 and 1280x720 about twice a second. Kirby and the Forgotten Land is told
+/// 15.3 ms where 11.4 ms passed, drops to 1280x720 while walking and stutters at each change.
+[[nodiscard]] constexpr AmpereTimestamps AmpereTimestampsFor(u64 program_id) {
+    if (UsesLegacyAmpereTimestamps(program_id)) {
+        return AmpereTimestamps::Ticks;
+    }
+    return program_id == Settings::MarioPartyJamboreeNx2ProgramId ||
+                   program_id == Settings::KirbyForgottenLandNx2ProgramId
+               ? AmpereTimestamps::Durations
+               : AmpereTimestamps::Calibrated;
+}
+
 /// The last present's CoreTiming time and the GPU clock latched with it, packed into one word so
 /// both change together: a GPU Clocks change takes effect at the next present, never mid-frame.
 struct AmpereAnchor {
@@ -71,6 +94,13 @@ template <typename Timing>
     default:
         return ticks;
     }
+}
+
+/// Nanoseconds that run slower by the clock divisor and never catch up with CPU time, so every span
+/// is scaled alike, also across a present. Only for titles that don't compare them with CPU time.
+template <typename Timing>
+[[nodiscard]] u64 ReadGpuDurationTimestamp(const Timing& timing, Settings::GpuClock clock) {
+    return static_cast<u64>(timing.GetGlobalTimeNs().count()) / AmpereClockDivisor(clock);
 }
 
 } // namespace Tegra

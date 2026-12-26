@@ -47,6 +47,18 @@
 
 namespace Service::FileSystem {
 
+namespace {
+
+// The controllers only exist once SetCurrentProcess has found the caller's process. A guest that
+// asks for save data or a RomFS before that, or after it failed, gets an error, not a null deref.
+template <typename Controller>
+Result RequireController(const std::shared_ptr<Controller>& controller) {
+    R_UNLESS(controller != nullptr, FileSys::ResultTargetNotFound);
+    R_SUCCEED();
+}
+
+} // namespace
+
 FSP_SRV::FSP_SRV(Core::System& system_)
     : ServiceFramework{system_, "fsp-srv"}, fsc{system.GetFileSystemController()},
       content_provider{system.GetContentProvider()}, reporter{system.GetReporter()} {
@@ -207,6 +219,7 @@ Result FSP_SRV::OpenFileSystemWithPatch(OutInterface<IFileSystem> out_interface,
 
     // FIXME: many issues with this
     ASSERT(type == FileSystemProxyType::Manual);
+    R_TRY(RequireController(romfs_controller));
     const auto manual_romfs = romfs_controller->OpenPatchedRomFS(
         open_program_id, FileSys::ContentRecordType::HtmlDocument);
 
@@ -214,6 +227,8 @@ Result FSP_SRV::OpenFileSystemWithPatch(OutInterface<IFileSystem> out_interface,
 
     const auto extracted_romfs = FileSys::ExtractRomFS(manual_romfs);
     ASSERT(extracted_romfs != nullptr);
+    // ExtractRomFS returns nullptr for a RomFS with a bad header; the ASSERT above only logs.
+    R_UNLESS(extracted_romfs != nullptr, FileSys::ResultTargetNotFound);
 
     *out_interface = std::make_shared<IFileSystem>(
         system, extracted_romfs, SizeGetter::FromStorageId(fsc, FileSys::StorageId::NandUser));
@@ -235,6 +250,7 @@ Result FSP_SRV::OpenSdCardFileSystem(OutInterface<IFileSystem> out_interface) {
 
 Result FSP_SRV::CreateSaveDataFileSystem(FileSys::SaveDataCreationInfo save_create_struct,
                                          FileSys::SaveDataAttribute save_struct, u128 uid) {
+    R_TRY(RequireController(save_data_controller));
     LOG_DEBUG(Service_FS, "called save_struct = {}, uid = {:016X}{:016X}", save_struct.DebugInfo(),
               uid[1], uid[0]);
 
@@ -245,6 +261,7 @@ Result FSP_SRV::CreateSaveDataFileSystem(FileSys::SaveDataCreationInfo save_crea
 
 Result FSP_SRV::CreateSaveDataFileSystemBySystemSaveDataId(
     FileSys::SaveDataAttribute save_struct, FileSys::SaveDataCreationInfo save_create_struct) {
+    R_TRY(RequireController(save_data_controller));
     LOG_DEBUG(Service_FS, "called save_struct = {}", save_struct.DebugInfo());
 
     FileSys::VirtualDir save_data_dir{};
@@ -254,6 +271,7 @@ Result FSP_SRV::CreateSaveDataFileSystemBySystemSaveDataId(
 
 Result FSP_SRV::CreateSaveDataFileSystemWithCreationInfo2(
     FileSys::SaveDataCreationInfo2 save_data_creation_info) {
+    R_TRY(RequireController(save_data_controller));
     FileSys::VirtualDir save_data_dir{};
     R_RETURN(save_data_controller->CreateSaveData(&save_data_dir, save_data_creation_info.space_id,
                                                   save_data_creation_info.attribute));
@@ -270,6 +288,7 @@ Result FSP_SRV::IsExFatSupported(Out<bool> out_is_supported) {
 Result FSP_SRV::OpenSaveDataFileSystem(OutInterface<IFileSystem> out_interface,
                                        FileSys::SaveDataSpaceId space_id,
                                        FileSys::SaveDataAttribute attribute) {
+    R_TRY(RequireController(save_data_controller));
     LOG_INFO(Service_FS, "called.");
 
     FileSys::VirtualDir dir{};
@@ -310,6 +329,7 @@ Result FSP_SRV::OpenSaveDataFileSystem(OutInterface<IFileSystem> out_interface,
 Result FSP_SRV::OpenSaveDataFileSystemBySystemSaveDataId(OutInterface<IFileSystem> out_interface,
                                                          FileSys::SaveDataSpaceId space_id,
                                                          FileSys::SaveDataAttribute attribute) {
+    R_TRY(RequireController(save_data_controller));
     LOG_INFO(Service_FS, "called, space_id={}, {}",
              space_id, attribute.DebugInfo());
 
@@ -362,6 +382,7 @@ Result FSP_SRV::OpenReadOnlySaveDataFileSystem(OutInterface<IFileSystem> out_int
 
 Result FSP_SRV::OpenSaveDataInfoReaderBySaveDataSpaceId(
     OutInterface<ISaveDataInfoReader> out_interface, FileSys::SaveDataSpaceId space) {
+    R_TRY(RequireController(save_data_controller));
     LOG_INFO(Service_FS, "called, space={}", space);
 
     *out_interface = std::make_shared<ISaveDataInfoReader>(system, save_data_controller, space);
@@ -371,6 +392,7 @@ Result FSP_SRV::OpenSaveDataInfoReaderBySaveDataSpaceId(
 
 Result FSP_SRV::OpenSaveDataInfoReaderOnlyCacheStorage(
     OutInterface<ISaveDataInfoReader> out_interface) {
+    R_TRY(RequireController(save_data_controller));
     LOG_WARNING(Service_FS, "(STUBBED) called");
 
     *out_interface = std::make_shared<ISaveDataInfoReader>(system, save_data_controller,
@@ -465,6 +487,7 @@ Result FSP_SRV::OpenSaveDataTransferProhibiter(
 }
 
 Result FSP_SRV::OpenDataFileSystemByCurrentProcess(OutInterface<IFileSystem> out_interface) {
+    R_TRY(RequireController(romfs_controller));
     LOG_DEBUG(Service_FS, "called");
 
     if (!romfs) {
@@ -490,6 +513,7 @@ Result FSP_SRV::OpenDataFileSystemByCurrentProcess(OutInterface<IFileSystem> out
 }
 
 Result FSP_SRV::OpenDataStorageByCurrentProcess(OutInterface<IStorage> out_interface) {
+    R_TRY(RequireController(romfs_controller));
     LOG_DEBUG(Service_FS, "called");
 
     if (!romfs) {
@@ -510,6 +534,7 @@ Result FSP_SRV::OpenDataStorageByCurrentProcess(OutInterface<IStorage> out_inter
 
 Result FSP_SRV::OpenDataStorageByDataId(OutInterface<IStorage> out_interface,
                                         FileSys::StorageId storage_id, u32 unknown, u64 title_id) {
+    R_TRY(RequireController(romfs_controller));
     LOG_DEBUG(Service_FS, "called with storage_id={:02X}, unknown={:08X}, title_id={:016X}",
               storage_id, unknown, title_id);
 
@@ -574,6 +599,7 @@ Result FSP_SRV::OpenPatchDataStorageByCurrentProcess(OutInterface<IStorage> out_
 
 Result FSP_SRV::OpenDataStorageWithProgramIndex(OutInterface<IStorage> out_interface,
                                                 u8 program_index) {
+    R_TRY(RequireController(romfs_controller));
     LOG_DEBUG(Service_FS, "called, program_index={}", program_index);
 
     auto patched_romfs = romfs_controller->OpenPatchedRomFSWithProgramIndex(
@@ -599,6 +625,7 @@ Result FSP_SRV::IsSdCardAccessible(Out<bool> out_is_accessible) {
 }
 
 Result FSP_SRV::DisableAutoSaveDataCreation() {
+    R_TRY(RequireController(save_data_controller));
     LOG_DEBUG(Service_FS, "called");
 
     save_data_controller->SetAutoCreate(false);

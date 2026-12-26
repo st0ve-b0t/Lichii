@@ -5,6 +5,7 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "common/settings.h"
 #include "core/core_timing.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"

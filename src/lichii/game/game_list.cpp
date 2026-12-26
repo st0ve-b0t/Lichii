@@ -229,8 +229,12 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
             });
         }
     });
-    connect(item_model, &GameListModel::PopulatingCompleted, this,
-            &GameList::PopulatingCompleted);
+    connect(item_model, &GameListModel::PopulatingCompleted, this, [this] {
+        // A scan that finds the rows already shown doesn't report them again, and what a filter
+        // left during it hasn't been shown.
+        emit LibraryChanged(SelectedGame(), result_count);
+        emit PopulatingCompleted();
+    });
 
     connect(item_model, &GameListModel::ShowList, this, &GameList::ShowList);
     connect(item_model, &GameListModel::SaveConfig, this, &GameList::SaveConfig);
@@ -572,8 +576,8 @@ QRect GameList::ArtworkRect(const QModelIndex& game) const {
 }
 
 void GameList::SetBigPictureViewOverride(bool enabled) {
-    const auto next =
-        enabled ? std::optional{Settings::GameListMode::CarouselView} : std::nullopt;
+    const auto next = enabled ? std::optional{UISettings::values.big_picture_list_mode.GetValue()}
+                              : std::nullopt;
     if (big_picture_mode_override == next) {
         return;
     }
@@ -586,6 +590,7 @@ void GameList::SetBigPictureViewMode(Settings::GameListMode mode) {
         return;
     }
     big_picture_mode_override = mode;
+    UISettings::values.big_picture_list_mode = mode;
     ResetViewMode();
 }
 

@@ -234,7 +234,7 @@ struct UserConfig {
         std::uint64_t invalidated_bytes = 0; ///< Code space they keep until a clear (arm64 only)
         std::uint64_t fastmem_recompiles = 0; ///< Fastmem faults that request block invalidation
         std::uint64_t fastmem_faults = 0; ///< Faults matched to a fastmem access (x64 only)
-        std::uint64_t code_bytes = 0; ///< Code cache in use at the last update (arm64 only)
+        std::uint64_t code_bytes = 0; ///< Code cache in use at the last update (arm64 and x64)
     };
     Counters* counters = nullptr;
 

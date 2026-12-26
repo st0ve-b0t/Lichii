@@ -11,8 +11,10 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/device_memory.h"
@@ -489,6 +491,36 @@ TEST_CASE("A graphics program the recompiler rejects on first sight skips draws"
     }
     CHECK(ShaderCacheTestAccess::IsRejected(*fixture.cache, fixture.device_page,
                                             fixture.program_region));
+}
+
+TEST_CASE("A graphics program without an end marker that jumps outside its window skips draws",
+          "[shader_invalidation]") {
+    // The page is mapped again 6 MiB on, and the program starts 0x200 bytes into it. The program
+    // jumps to an EXIT there, before its start or just after it. The EXIT's unused bit 20 is set,
+    // so the search for the program's end does not take it for one, and the cache analyses the
+    // program. The range it would hash and watch is wrong for the first two.
+    constexpr u32 start = 0x200;
+    constexpr u32 distant = 0x600000;
+    constexpr u64 exit = 0xE30000000007000FULL | (1ULL << 20);
+    const auto [target, accepted] = GENERATE(std::pair{distant + 0x308, false},
+                                             std::pair{0x108U, false}, std::pair{0x308U, true});
+    CAPTURE(target);
+    GraphicsProgramFixture fixture;
+    fixture.maxwell3d.regs.pipelines[GraphicsProgramFixture::VertexB].offset = start;
+    fixture.memory.Map(fixture.program_region + 0x100000, fixture.device_page, 0x1000,
+                       Tegra::PTEKind::PITCH, false);
+    fixture.memory.Map(fixture.program_region + distant, fixture.device_page, 0x1000,
+                       Tegra::PTEKind::PITCH, false);
+    const u64 jump = 0xE21000000007000FULL | (u64{target} << 20);
+    std::memset(fixture.page, 0, 0x1000);
+    std::memcpy(fixture.page + start + 8, &jump, sizeof(jump));
+    std::memcpy(fixture.page + target % 0x1000, &exit, sizeof(exit));
+
+    bool valid = false;
+    CHECK_NOTHROW(valid = fixture.Refresh(true));
+    CHECK(valid == accepted);
+    CHECK(ShaderCacheTestAccess::IsRejected(*fixture.cache, fixture.device_page + start,
+                                            fixture.program_region + start) == !accepted);
 }
 
 TEST_CASE("Shader OnCacheInvalidation waits only on overlapping async translation builds",

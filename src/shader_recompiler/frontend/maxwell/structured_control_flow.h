@@ -17,5 +17,13 @@ namespace Maxwell {
                                               ObjectPool<IR::Block>& block_pool, Environment& env,
                                               Flow::CFG& cfg, const HostTranslateInfo& host_info);
 
+/// The blocks the last BuildASL on this thread put into its tree, with every call inlined: as
+/// counted before inlining and as inlined, both 0 if BuildASL refused it (for tests).
+struct StructuredBlocks {
+    u64 checked{};
+    u64 built{};
+};
+[[nodiscard]] StructuredBlocks LastStructuredBlocks();
+
 } // namespace Maxwell
 } // namespace Shader

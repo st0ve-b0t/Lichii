@@ -50,10 +50,8 @@ void VolumeRampCommand::Dump(const AudioRenderer::CommandListProcessor& processo
 }
 
 void VolumeRampCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
-    auto output{processor.mix_buffers.subspan(output_index * processor.sample_count,
-                                              processor.sample_count)};
-    auto input{processor.mix_buffers.subspan(input_index * processor.sample_count,
-                                             processor.sample_count)};
+    auto output{processor.GetMixBuffer(output_index)};
+    auto input{processor.GetMixBuffer(input_index)};
     const auto ramp{(volume - prev_volume) / static_cast<f32>(processor.sample_count)};
 
     // If input and output buffers are the same, and the volume is 1.0f, and there's no ramping,

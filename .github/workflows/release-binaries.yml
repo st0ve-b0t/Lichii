@@ -30,6 +30,19 @@ on:
         description: Build for the nightly channel; with publish_release, update today's nightly pre-release or roll over on a new UTC day (nx2 only)
         type: boolean
         default: false
+      platforms:
+        description: Platforms of a test build; a published build always has all of them
+        type: choice
+        default: all
+        options:
+          - all
+          - windows and linux x86_64
+          - windows-x86_64
+          - windows-x86_64-pgo
+          - linux-x86_64
+          - linux-x86_64-pgo
+          - linux-aarch64
+          - macos-arm64
   push:
     branches:
       - nx2-experimental
@@ -48,9 +61,6 @@ on:
       - "cpmfile.json"
       - "*.profdata"
       - ".github/workflows/release-binaries.yml"
-  # Refreshes nx2's compiler caches, which every branch's build restores (see docs/CI.md).
-  schedule:
-    - cron: "17 3 * * *"
 
 permissions:
   contents: read
@@ -100,20 +110,10 @@ jobs:
       contents: write
       actions: read
     outputs:
-      build: ${{ steps.nightly.outputs.build || 'true' }}
       label: ${{ steps.version.outputs.label }}
       built: ${{ steps.version.outputs.built }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
-      - name: Skip a nightly run for a commit nx2 already built
-        id: nightly
-        if: github.event_name == 'schedule'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          built=$(gh run list -R "$GITHUB_REPOSITORY" -w release-binaries.yml -b nx2 -s success -L 1 \
-            --json headSha --jq '.[0].headSha // ""')
-          echo "build=$([ "$built" = "$GITHUB_SHA" ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
-
       - name: Refuse to publish an Aftermath build
         if: inputs.nsight_aftermath && inputs.publish_release
         run: |
@@ -138,18 +138,26 @@ jobs:
           echo "Only nx2 publishes the nightly pre-release; run other branches with publish_release=false"
           exit 1
 
-      - name: Check out the build label script
-        if: github.event_name == 'workflow_dispatch'
+      - name: Check out the release scripts
         uses: actions/checkout@v5
         with:
           sparse-checkout: tools/ci
           persist-credentials: false
 
+      - name: Choose the platforms
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          PGO_TRAIN: ${{ inputs.pgo_train }}
+          LINUX_TUNED: ${{ inputs.linux_tuned }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: python3 -B tools/ci/release_matrix.py >> "$GITHUB_OUTPUT"
+
       - name: Choose one display label for every package
         id: version
         if: github.event_name == 'workflow_dispatch'
         env:
-          GH_TOKEN: ${{ inputs.publish_release && github.ref == 'refs/heads/nx2' && github.token || '' }}
+          GH_TOKEN: ${{ inputs.publish_release && (github.ref == 'refs/heads/nx2' || startsWith(github.ref, 'refs/heads/release/')) && github.token || '' }}
           NIGHTLY: ${{ inputs.nightly }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: python3 -B tools/ci/build_label.py >> "$GITHUB_OUTPUT"
@@ -175,7 +183,6 @@ jobs:
   build:
     name: ${{ matrix.platform }} binary
     needs: prepare-release
-    if: needs.prepare-release.outputs.build == 'true'
     runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-x86_64-pgo":"ubuntu-24.04","linux-x86_64-pgo-lto":"ubuntu-24.04","linux-x86_64-pgo-zen4":"ubuntu-24.04","windows-x86_64":"windows-2022","windows-x86_64-pgo":"windows-2022","linux-aarch64":"ubuntu-24.04-arm","macos-arm64":"macos-15"}')[matrix.platform] }}
     permissions:
       contents: read
@@ -185,40 +192,17 @@ jobs:
       # Baked into the binaries: the update checker compares release tags against it.
       LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
       LICHII_BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
-      # Report a Bug sends to this server. Runs started on nx2 get it, published or not; forks and
-      # other branches leave it empty, and then a report is only saved on the PC. So do scheduled
-      # runs: they have no "Test build" label, so their reports would say they are stable builds.
-      LICHII_BUG_REPORT_URL: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/nx2' && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
+      # Report a Bug sends to this server. Runs started on nx2 or release/* get it, published or not; forks and
+      # other branches leave it empty, and then a report is only saved on the PC. So do pushes to
+      # nx2-experimental: they have no "Test build" label, so their reports would say they are stable builds.
+      LICHII_BUG_REPORT_URL: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/nx2' || startsWith(github.ref, 'refs/heads/release/')) && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content
     strategy:
       fail-fast: false
-      # A pgo_train run builds only the PGO entries. The runner is looked up from the platform
-      # above, because an include entry for a platform the list leaves out would add it back.
-      matrix:
-        platform: ${{ fromJSON(inputs.linux_tuned && '["linux-x86_64-pgo","linux-x86_64-pgo-lto","linux-x86_64-pgo-zen4"]' || inputs.pgo_train && '["linux-x86_64-pgo","windows-x86_64-pgo"]' || '["linux-x86_64","linux-x86_64-pgo","windows-x86_64","windows-x86_64-pgo","linux-aarch64","macos-arm64"]') }}
-        include:
-          # Linux x86-64 PGO builds the same programs with clang against eglantine.profdata (see
-          # docs/CI.md). Eden's profile (Eden-CI/PGO) comes from Switch 1 games: with it Mario
-          # Kart World ran at about half the speed of the normal build, with eglantine.profdata at
-          # about the same speed. Both Windows builds are clang-cl with ThinLTO; windows-x86_64-pgo
-          # adds lichii-windows.profdata, an MSVC-ABI profile trained on Ocarina of Time (see
-          # docs/CI.md). MSVC still builds for development.
-          - platform: linux-x86_64-pgo
-            pgo: true
-            profile: eglantine.profdata
-          - platform: ${{ inputs.linux_tuned && 'linux-x86_64-pgo' || 'windows-x86_64-pgo' }}
-            pgo: true
-            profile: ${{ inputs.linux_tuned && 'eglantine.profdata' || 'lichii-windows.profdata' }}
-          # linux_tuned's two extra builds. Without it, these entries repeat linux-x86_64-pgo's:
-          # one for a platform the list leaves out would add it back.
-          - platform: ${{ inputs.linux_tuned && 'linux-x86_64-pgo-lto' || 'linux-x86_64-pgo' }}
-            pgo: true
-            profile: eglantine.profdata
-          - platform: ${{ inputs.linux_tuned && 'linux-x86_64-pgo-zen4' || 'linux-x86_64-pgo' }}
-            pgo: true
-            profile: eglantine.profdata
+      # tools/ci/release_matrix.py lists the platforms with their PGO profiles; the runner is looked up above.
+      matrix: ${{ fromJSON(needs.prepare-release.outputs.matrix) }}
 
     steps:
       - name: Check out source
@@ -573,10 +557,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          probe_args=()
-          if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
-            probe_args=(-C "$RUNNER_TEMP/cmake-probes.cmake")
-          fi
           # Line tables for src/ (-g1, -gline-tables-only) don't change the generated code. The
           # package step moves them into the symbols artifact (docs/nx2/symbols.md).
           flags=(
@@ -590,6 +570,7 @@ jobs:
             -DENABLE_QT_TRANSLATION=ON
             "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR"
             -DLICHII_USE_BUNDLED_SDL3=ON
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
             -DVulkanHeaders_FORCE_BUNDLED=ON
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON
             -DENABLE_UPDATE_CHECKER=ON
@@ -662,7 +643,7 @@ jobs:
           else
             c++ -v 2>&1 | grep -E '^gcc version|Selected GCC' || true
           fi
-          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${flags[@]}"
+          tools/configure/configure.sh "$RUNNER_TEMP/cmake-probes.cmake" build/release -G Ninja "${flags[@]}" || [ $? = 3 ]
 
       # A profile older than the source only warns: functions changed since training lose their
       # profile data and are optimized as in the ThinLTO build. clang-cl 22 reads LLVM's indexed
@@ -681,10 +662,6 @@ jobs:
           MSYS2_ARG_CONV_EXCL: "*"
         run: |
           set -euo pipefail
-          probe_args=()
-          if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
-            probe_args=(-C "$(cygpath -m "$RUNNER_TEMP/cmake-probes.cmake")")
-          fi
           base_flags="-DWIN32 -D_WINDOWS -DNOMINMAX"
           # Scope embedded debug info, GHASH, ThinLTO, and PGO to src/ (including dynarmic) so
           # bundled externals compile as cached native objects instead of entering ThinLTO or PDB
@@ -712,7 +689,7 @@ jobs:
           if [ '${{ inputs.nsight_aftermath }}' = true ]; then
             aftermath=(-DENABLE_NSIGHT_AFTERMATH=ON)
           fi
-          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${aftermath[@]}" \
+          tools/configure/configure.sh "$RUNNER_TEMP/cmake-probes.cmake" build/release -G Ninja "${aftermath[@]}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DLICHII_TESTS=OFF \
@@ -741,18 +718,14 @@ jobs:
             "-DCMAKE_EXE_LINKER_FLAGS=/DEBUG:GHASH /DEBUG:FULL /OPT:REF /OPT:ICF $lto_cache" \
             "-DCMAKE_C_FLAGS=$base_flags" \
             "-DCMAKE_CXX_FLAGS=-EHsc $base_flags" \
-            "-DLICHII_SRC_COMPILE_OPTIONS=$src_flags"
+            "-DLICHII_SRC_COMPILE_OPTIONS=$src_flags" || [ $? = 3 ]
 
       - name: Configure macOS
         if: startsWith(matrix.platform, 'macos')
         shell: bash
         run: |
           set -euo pipefail
-          probe_args=()
-          if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
-            probe_args=(-C "$RUNNER_TEMP/cmake-probes.cmake")
-          fi
-          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja \
+          tools/configure/configure.sh "$RUNNER_TEMP/cmake-probes.cmake" build/release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DLICHII_TESTS=OFF \
@@ -775,14 +748,7 @@ jobs:
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=ON \
             -DUSE_CCACHE=ON \
-            -DLICHII_SRC_COMPILE_OPTIONS=-gline-tables-only
-
-      - name: Export CMake feature probes
-        if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          if command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then py=python; else py=python3; fi
-          "$py" tools/ci/cmake_probe_cache.py build/release/CMakeCache.txt "$RUNNER_TEMP/cmake-probes.cmake"
+            -DLICHII_SRC_COMPILE_OPTIONS=-gline-tables-only || [ $? = 3 ]
 
       - name: Save CMake feature probes
         if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
@@ -939,7 +905,10 @@ jobs:
       - name: Build fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
         shell: bash
-        run: bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
+        # fsr4-vk links the Vulkan loader, which no other step installs for linking.
+        run: |
+          sudo apt-get install -y --no-install-recommends libvulkan-dev
+          bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
 
       - name: Save fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
@@ -1296,7 +1265,7 @@ jobs:
   archive-symbols:
     name: Archive stable symbols
     needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && !inputs.nightly && github.ref == 'refs/heads/nx2'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && !inputs.nightly && (github.ref == 'refs/heads/nx2' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write

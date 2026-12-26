@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstring>
 #include <latch>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -32,6 +33,7 @@
 #include "video_core/nx2_perf.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/decode_bc.h"
+#include "video_core/texture_cache/decode_etc.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/host_mip_limits.h"
@@ -66,6 +68,7 @@ using VideoCore::Surface::DefaultBlockHeight;
 using VideoCore::Surface::DefaultBlockWidth;
 using VideoCore::Surface::IsCopyCompatible;
 using VideoCore::Surface::IsPixelFormatASTC;
+using VideoCore::Surface::IsPixelFormatETC2;
 using VideoCore::Surface::IsViewCompatible;
 using VideoCore::Surface::PixelFormatFromDepthFormat;
 using VideoCore::Surface::PixelFormatFromRenderTargetFormat;
@@ -679,6 +682,19 @@ u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
     }
     return NumBlocksPerLayer(info, TILE_SIZE) * info.resources.layers *
            ConvertedBytesPerBlock(info.format);
+}
+
+bool ConvertedSizeFits(const ImageInfo& info) noexcept {
+    if (info.type == ImageType::Buffer || IsPixelFormatASTC(info.format)) {
+        return true;
+    }
+    u64 texels = 0;
+    for (s32 level = 0; level < info.resources.levels; ++level) {
+        const Extent3D size = AdjustMipSize(info.size, level);
+        texels += u64{size.width} * size.height * size.depth;
+    }
+    return texels * info.resources.layers * ConvertedBytesPerBlock(info.format) <=
+           (std::numeric_limits<u32>::max)();
 }
 
 u32 CalculateLayerStride(const ImageInfo& info) noexcept {
@@ -1953,8 +1969,11 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
         ASSERT(copy.image_offset == Offset3D{});
         ASSERT(copy.image_subresource.base_layer == 0);
         ASSERT(copy.image_extent == mip_size);
-        ASSERT(copy.buffer_row_length == Common::AlignUp(mip_size.width, tile_size.width));
-        ASSERT(copy.buffer_image_height == Common::AlignUp(mip_size.height, tile_size.height));
+        const bool etc = IsPixelFormatETC2(info.format);
+        if (!etc || info.type != ImageType::Linear) {
+            ASSERT(copy.buffer_row_length == Common::AlignUp(mip_size.width, tile_size.width));
+            ASSERT(copy.buffer_image_height == Common::AlignUp(mip_size.height, tile_size.height));
+        }
 
         const auto input_offset = input.subspan(copy.buffer_offset);
         copy.buffer_offset = output_offset;
@@ -2001,6 +2020,9 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
             copy.buffer_size =
                 (aligned_plane_dim * copy.image_extent.depth * copy.image_subresource.num_layers) /
                 bpp_div;
+            output_offset += static_cast<u32>(copy.buffer_size);
+        } else if (etc) {
+            DecompressEtc2(input_offset, output.subspan(output_offset), copy, info.format);
             output_offset += static_cast<u32>(copy.buffer_size);
         } else {
             DecompressBCn(input_offset, output.subspan(output_offset), copy, info.format);
@@ -2291,6 +2313,18 @@ bool IsPaddedWidth(const ImageInfo& info, u32 width) noexcept {
     return IsBlockLinearSizeCompatible(info, narrow, 0, 0, false);
 }
 
+bool IsResizedTarget(const ImageInfo& lhs, const ImageInfo& rhs) noexcept {
+    const auto is_plain = [](const ImageInfo& info) {
+        return info.type == ImageType::e2D && info.num_samples == 1 &&
+               info.resources == SubresourceExtent{.levels = 1, .layers = 1};
+    };
+    return is_plain(lhs) && is_plain(rhs) && lhs.format == rhs.format &&
+           lhs.tile_width_spacing == rhs.tile_width_spacing &&
+           lhs.native_tiling == rhs.native_tiling &&
+           lhs.maxwell_gob_layout == rhs.maxwell_gob_layout &&
+           BlockLinearAlignedSize(lhs, 0).width != BlockLinearAlignedSize(rhs, 0).width;
+}
+
 bool IsPaddedSquare(const ImageInfo& info) noexcept {
     return IsPaddedWidth(info, info.size.height);
 }
@@ -2443,6 +2477,19 @@ bool IsSubresource(const ImageInfo& candidate, const ImageBase& image, GPUVAddr 
                    RelaxedOptions options, bool broken_views, bool native_bgr) {
     return FindSubresource(candidate, image, candidate_addr, options, broken_views, native_bgr)
         .has_value();
+}
+
+RelaxedOptions AliasOptions(const ImageInfo& lhs, const ImageInfo& rhs) noexcept {
+    constexpr auto options = RelaxedOptions::Size | RelaxedOptions::Format;
+    // Games resolve a multisampled target themselves through a texture of its samples, which holds
+    // every sample of its pixels.
+    const auto [samples_x, samples_y] = SamplesLog2((std::max)(lhs.num_samples, rhs.num_samples));
+    const Extent3D& texture_size = lhs.num_samples == 1 ? lhs.size : rhs.size;
+    const bool shares_samples =
+        (lhs.num_samples == 1) != (rhs.num_samples == 1) && lhs.type == ImageType::e2D &&
+        lhs.format == rhs.format && GetFormatType(lhs.format) == SurfaceType::ColorTexture &&
+        texture_size.width % (1u << samples_x) == 0 && texture_size.height % (1u << samples_y) == 0;
+    return shares_samples ? options | RelaxedOptions::Samples : options;
 }
 
 bool IsSubCopy(const ImageInfo& candidate, const ImageBase& image, GPUVAddr candidate_addr) {

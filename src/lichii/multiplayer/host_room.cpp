@@ -218,8 +218,8 @@ void HostRoomWindow::Host() {
             .name = ui->game_list->currentData(Qt::DisplayRole).toString().toStdString(),
             .id = ui->game_list->currentData(GameListItemPath::ProgramIdRole).toULongLong(),
         };
-        const auto port =
-            ui->port->isModified() ? ui->port->text().toInt() : Network::DefaultRoomPort;
+        const int shown_port = ui->port->text().toInt();
+        const u16 port = shown_port == 0 ? Network::DefaultRoomPort : static_cast<u16>(shown_port);
         const auto password = ui->password->text().toStdString();
         const bool is_public = host_type->CurrentIndex() == 0;
         Network::Room::BanList ban_list{};
@@ -293,11 +293,7 @@ void HostRoomWindow::Host() {
         UISettings::values.multiplayer_max_player = ui->max_player->value();
 
         UISettings::values.multiplayer_host_type = host_type->CurrentIndex();
-        if (ui->port->isModified() && !ui->port->text().isEmpty()) {
-            UISettings::values.multiplayer_room_port = ui->port->text().toInt();
-        } else {
-            UISettings::values.multiplayer_room_port = Network::DefaultRoomPort;
-        }
+        UISettings::values.multiplayer_room_port = port;
         UISettings::values.multiplayer_room_description =
             ui->room_description->toPlainText().toStdString();
         ui->host->setEnabled(true);

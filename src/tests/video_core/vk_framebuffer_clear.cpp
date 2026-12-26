@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "core/device_memory.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -24,6 +25,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/texture_cache/clear_targets.h"
 #include "video_core/texture_cache/image_view_info.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -38,18 +40,18 @@ struct FramebufferTestAccess {
     static void Bind(Vulkan::TextureCache& cache, Vulkan::Image& color, Vulkan::Image& depth) {
         const auto view = [&](Vulkan::Image& image) {
             const ImageViewInfo info{ImageViewType::e2D, image.info.format, {{0, 0}, {1, 1}}};
-            const auto id = cache.slot_image_views.insert(cache.runtime, info, ImageId{}, image);
-            const auto [x, y] = SamplesLog2(image.info.num_samples);
-            auto& size = cache.slot_image_views[id].size;
-            size.width >>= x;
-            size.height >>= y;
-            return id;
+            return cache.slot_image_views.insert(cache.runtime, info, ImageId{}, image);
         };
         auto& targets = cache.render_targets;
         targets.color_buffer_ids[3] = view(color);
         targets.depth_buffer_id = view(depth);
-        const auto& size = cache.GetImageView(targets.color_buffer_ids[3]).size;
-        targets.size = {size.width, size.height};
+        // The guest's surface clip is in pixels, an image's size in samples.
+        const auto [x, y] = SamplesLog2(color.info.num_samples);
+        targets.size = {color.info.size.width >> x, color.info.size.height >> y};
+    }
+
+    static void SetSize(Vulkan::TextureCache& cache, Extent2D size) {
+        cache.render_targets.size = size;
     }
 };
 
@@ -232,10 +234,12 @@ TEST_CASE("A clipped colour clear preserves the cached draw's resolve through re
         CHECK(clear->RenderArea().height == cache->GetRenderTargets().size.height);
         CHECK(cache->GetFramebuffer()->Handle() == draw_handle);
         CHECK(h.runtime.resolve_shadows.empty());
+        // The cache's null image is cleared in a command that must run before it goes.
+        h.scheduler.Finish();
         return;
     }
 
-    const auto view = *h.runtime.resolve_shadows.at(color.Handle()).view;
+    const auto view = *h.runtime.resolve_shadows.at(color.Handle())->view;
     const auto* clear = cache->GetColorClearFramebuffer(3);
     CHECK(h.runtime.pending_resolve_shadows.empty());
     h.runtime.TransitionImageLayout(color);
@@ -254,6 +258,60 @@ TEST_CASE("A clipped colour clear preserves the cached draw's resolve through re
     const auto* retired = h.runtime.GetValidResolveShadow(color.Handle());
     REQUIRE(retired);
     CHECK(*retired->view == view);
+}
+
+// A clear of the depth buffer alone can cover more of it than a cached draw's framebuffer, whose
+// color target is smaller, and then resolves into a shadow of another size.
+TEST_CASE("A depth clear of another size keeps the cached draw's depth resolve",
+          "[video_core][vulkan][texture_cache]") {
+    using Access = VideoCommon::FramebufferTestAccess;
+    ClearHarness h;
+    Access::SetDriver(*h.test.device, VK_DRIVER_ID_MESA_TURNIP);
+    auto info = TargetInfo();
+    info.num_samples = 4;
+    info.size = {8, 8, 1};
+    Vulkan::Image color(h.runtime, info, 0x100000, 0);
+    info.format = PixelFormat::D32_FLOAT;
+    info.size = {32, 32, 1};
+    Vulkan::Image depth(h.runtime, info, 0x200000, 0);
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager memory{physical};
+    auto cache = std::make_unique<Vulkan::TextureCache>(h.runtime, memory);
+    Access::Bind(*cache, color, depth);
+    Access::SetSize(*cache, {16, 16});
+
+    const auto* const draw = cache->GetFramebuffer();
+    const VkFramebuffer draw_handle = draw->Handle();
+    REQUIRE(draw->RenderArea().width == 4);
+    if (!h.runtime.resolve_shadows.contains(depth.Handle())) {
+        SKIP("The device resolves no depth");
+    }
+    const VkImageView draw_shadow = *h.runtime.resolve_shadows.at(depth.Handle())->view;
+    const auto* const clear = cache->GetFramebuffer(0);
+    REQUIRE(clear->Handle() != draw_handle);
+    REQUIRE(clear->RenderArea().width == 16);
+    CHECK(*h.runtime.resolve_shadows.at(depth.Handle())->view != draw_shadow);
+
+    // The clear's pass ends, and with it the last one that could use the replaced shadow, had the
+    // draw's framebuffer not kept it.
+    h.runtime.TransitionImageLayout(color);
+    h.runtime.TransitionImageLayout(depth);
+    h.scheduler.RequestRenderpass(clear);
+    h.scheduler.Finish();
+    h.runtime.TickFrame();
+    CHECK(h.runtime.pending_resolve_shadows.empty());
+    const auto* resolved = h.runtime.GetValidResolveShadow(depth.Handle());
+    REQUIRE(resolved);
+    CHECK(resolved->extent.width == 16);
+
+    const auto* const cached = cache->GetFramebuffer();
+    REQUIRE(cached->Handle() == draw_handle);
+    h.scheduler.RequestRenderpass(cached);
+    h.scheduler.Finish();
+    resolved = h.runtime.GetValidResolveShadow(depth.Handle());
+    REQUIRE(resolved);
+    CHECK(*resolved->view == draw_shadow);
+    CHECK(resolved->extent.width == 4);
 }
 
 // Slot 0 unbound and slots 1 and 2 bound: the framebuffer packs slot 2's view as its second
@@ -439,4 +497,81 @@ TEST_CASE("A masked colour clear leaves the bound depth buffer alone",
     std::memcpy(&depth_value, download.mapped_span.data(), sizeof(depth_value));
     CHECK(depth_value == 1.0f);
     CHECK(ReadTargets(h, {&color})[0] == Texel{255, 0, 0, 0});
+}
+
+// A clear the game runs under a condition (occlusion queries, say) has to follow it on the GPU.
+TEST_CASE("A whole clear follows host conditional rendering",
+          "[video_core][vulkan][texture_cache]") {
+    ClearHarness h;
+    if (!h.test.device->IsExtConditionalRendering()) {
+        SKIP("The device has no conditional rendering");
+    }
+    const bool condition = GENERATE(false, true);
+    CAPTURE(condition);
+    Target target{h.runtime, 0x100000};
+    std::array<Vulkan::ImageView*, VideoCommon::NUM_RT> colors{&target.view};
+    const Vulkan::Framebuffer framebuffer{h.runtime, colors, nullptr, TargetsKey()};
+    const auto predicate = h.allocator.CreateBuffer(
+        VkBufferCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .size = sizeof(u32),
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+        },
+        Vulkan::MemoryUsage::DeviceLocal);
+    ZeroTargets(h.scheduler, {&target});
+    h.scheduler.Record([buffer = *predicate, condition](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.FillBuffer(buffer, 0, sizeof(u32), condition ? 1 : 0);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, 0,
+                               VkMemoryBarrier{
+                                   .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .pNext = nullptr,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT,
+                               });
+    });
+
+    // As RasterizerVulkan::ClearFramebuffer, for a clear of the whole target.
+    VkClearValue red{};
+    red.color.float32[0] = 1.0f;
+    const bool defer = VideoCommon::CanDeferClear({
+        .covers_render_area = true,
+        .covers_all_layers = true,
+        .writes_all = true,
+        .in_render_pass = h.scheduler.IsRenderPassActive(),
+        .conditional = true,
+    });
+    if (!defer) {
+        h.scheduler.RequestRenderpass(&framebuffer);
+    }
+    h.scheduler.Record([buffer = *predicate](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.BeginConditionalRenderingEXT(VkConditionalRenderingBeginInfoEXT{
+            .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+            .pNext = nullptr,
+            .buffer = buffer,
+            .offset = 0,
+            .flags = 0,
+        });
+    });
+    if (defer) {
+        h.scheduler.DeferColorClear(&framebuffer, 0, red);
+        h.scheduler.RequestRenderpass(&framebuffer);
+    } else {
+        h.scheduler.Record([red](Vulkan::vk::CommandBuffer cmdbuf) {
+            const VkClearAttachment attachment{VK_IMAGE_ASPECT_COLOR_BIT, 0, red};
+            const VkClearRect rect{{{0, 0}, {TARGET_SIZE, TARGET_SIZE}}, 0, 1};
+            cmdbuf.ClearAttachments(attachment, rect);
+        });
+    }
+    h.scheduler.Record(
+        [](Vulkan::vk::CommandBuffer cmdbuf) { cmdbuf.EndConditionalRenderingEXT(); });
+
+    const auto texels = ReadTargets(h, {&target});
+    CHECK(u32{texels[0][0]} == (condition ? 255u : 0u));
 }

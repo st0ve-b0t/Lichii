@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
 
+    <string name="app_disclaimer">Ce logiciel permet de lancer des jeux pour la console Nintendo Switch. Aucun jeu ni aucune clé n\'est inclus.&lt;br /&gt;&lt;br /&gt;Avant de commencer, veuillez localiser votre fichier <![CDATA[<b> prod.keys </b>]]> dans le stockage de votre appareil.&lt;br /&gt;&lt;br /&gt;<![CDATA[<a href=\"https://git.eden-emu.dev/eden-emu/eden/src/branch/master/docs/user/QuickStart.md\">En savoir plus</a>]]></string>
     <string name="notice_notification_channel_name">Avis et erreurs</string>
     <string name="notice_notification_channel_description">Affiche des notifications en cas de problème.</string>
     <string name="notification_permission_not_granted">Permission de notification non accordée !</string>
@@ -65,6 +66,8 @@
     <string name="show_power_info_description">Afficher la consommation actuelle et la capacité restante de la batterie</string>
     <string name="show_shaders_building">Afficher la construction des shaders</string>
     <string name="show_shaders_building_description">Affiche le nombre actuel de shaders en cours de construction</string>
+    <string name="pipeline_worker_cores">Threads de compilation des pipelines</string>
+    <string name="pipeline_worker_cores_description">Gère le nombre de cœurs utilisés pour compiler les pipelines Vulkan. Une valeur plus élevée accélère la compilation des pipelines, mais fait aussi monter les températures.</string>
     <string name="overlay_position">Position overlay</string>
     <string name="overlay_position_description">Position de l`overlay</string>
     <string name="overlay_position_top_left">Haut gauche</string>
@@ -103,6 +106,7 @@
 
     <!-- NVDEC Emulation -->
     <string name="nvdec_emulation">Émulation NVDEC</string>
+    <string name="nvdec_emulation_description">Passez sur CPU en cas de plantage pendant les cinématiques.</string>
     <string name="nvdec_emulation_none">Aucun</string>
 
     <!-- Optimize SPIRV output -->
@@ -284,6 +288,87 @@
     <string name="gpu_driver_fetcher">Récupérateur de pilotes GPU</string>
     <string name="gpu_driver_manager">Gestionnaire de pilotes du GPU</string>
     <string name="install_gpu_driver_description">Installer des pilotes alternatifs pour des performances ou une précision potentiellement meilleures</string>
+    <string name="post_processing">Effets de post-traitement</string>
+    <string name="post_processing_description">Effets ReShade FX appliqués après le rendu</string>
+    <string name="post_processing_per_game_description">Configurer la chaîne d\'effets pour ce jeu</string>
+    <string name="post_processing_add">Ajouter un effet</string>
+    <string name="post_processing_remove">Retirer</string>
+    <string name="post_processing_open_list">Ouvrir la liste</string>
+    <string name="post_processing_close_list">Fermer la liste</string>
+    <string name="post_processing_remove_all">Retirer les effets</string>
+    <string name="post_processing_preset_locked">Préréglage actif. Modifiez-le dans Effets de post-traitement avant de lancer un jeu.</string>
+    <string name="post_processing_preset_modified">Valeurs modifiées par rapport au préréglage d\'origine.</string>
+    <string name="post_processing_presets">Préréglages</string>
+    <string name="post_processing_preset_new">Nouveau préréglage</string>
+    <string name="post_processing_preset_new_description">Enregistre les effets chargés, avec leurs valeurs actuelles, comme un préréglage que vous pourrez choisir plus tard.</string>
+    <string name="post_processing_preset_name_invalid">Donnez au préréglage un nom sans signe égal.</string>
+    <string name="post_processing_preset_none">Aucun préréglage</string>
+    <string name="post_processing_preset_delete">Supprimer le préréglage</string>
+    <string name="post_processing_preset_reset">Réinitialiser les valeurs du préréglage</string>
+    <string name="post_processing_reset">Rétablir la valeur par défaut</string>
+    <string name="post_processing_empty">Aucun effet trouvé. Placez des fichiers .fx dans ce dossier :</string>
+    <string name="frame_gen">Génération d\'images</string>
+    <string name="frame_gen_per_game_description">Configurer la génération d\'images pour ce jeu</string>
+    <string name="frame_gen_description">Insère des images interpolées entre les images rendues grâce à Lossless Scaling. Force la présentation FIFO tant qu\'elle est activée.</string>
+    <string name="frame_gen_multiplier">Multiplicateur d\'images</string>
+    <string name="frame_gen_multiplier_description">Nombre d\'images affichées pour chaque image rendue. Des valeurs plus élevées coûtent proportionnellement plus de temps GPU. Demander plus d\'images que votre écran ne peut en afficher ralentira l\'émulation.</string>
+    <string name="frame_gen_multiplier_2x">2x</string>
+    <string name="frame_gen_multiplier_3x">3x</string>
+    <string name="frame_gen_multiplier_4x">4x</string>
+    <string name="frame_gen_target_rate">Fréquence d\'images cible</string>
+    <string name="frame_gen_target_rate_description">Choisissez la fréquence que votre écran peut réellement afficher. Le multiplicateur monte ou descend alors tout seul pour la maintenir, et annule toute hausse qui ralentit le jeu lui-même.</string>
+    <string name="frame_gen_target_rate_off">Utiliser un multiplicateur fixe</string>
+    <string name="frame_gen_target_rate_60">60 FPS</string>
+    <string name="frame_gen_target_rate_90">90 FPS</string>
+    <string name="frame_gen_target_rate_120">120 FPS</string>
+    <string name="frame_gen_on">Activé</string>
+    <string name="frame_gen_off">Désactivé</string>
+    <string name="frame_gen_fixed">Fixe</string>
+    <string name="frame_gen_flow_auto">Auto</string>
+    <string name="frame_gen_quick_description">Activez ou désactivez la génération d\'images et choisissez le multiplicateur.</string>
+    <string name="frame_gen_target_rate_quick_description">Génère des images jusqu\'à une fréquence cible. Le multiplicateur s\'ajuste tout seul.</string>
+    <string name="frame_gen_flow_scale_quick_description">Résolution utilisée pour estimer le mouvement entre les images. Des valeurs plus basses économisent du temps GPU.</string>
+    <string name="frame_gen_queue_target">File d\'attente d\'images cible</string>
+    <string name="frame_gen_queue_target_description">Nombre d\'images terminées pouvant attendre avant l\'affichage. Une file plus longue absorbe les pics GPU, au prix d\'une latence d\'entrée plus élevée.</string>
+    <string name="frame_gen_queue_target_0">Latence minimale (sans tampon)</string>
+    <string name="frame_gen_queue_target_1">Équilibré (1 image)</string>
+    <string name="frame_gen_queue_target_2">Le plus fluide (2 images)</string>
+    <string name="frame_gen_flow_scale_auto">Adapter l\'estimation du mouvement au jeu</string>
+    <string name="frame_gen_flow_scale_auto_description">Estime le mouvement à la résolution de rendu réelle du jeu plutôt qu\'à la sortie mise à l\'échelle. Aucune perte de précision, car la mise à l\'échelle n\'ajoute aucun détail de mouvement.</string>
+    <string name="frame_gen_flow_scale">Résolution de l\'estimation du mouvement</string>
+    <string name="frame_gen_flow_scale_description">Résolution de la passe de flux optique, en fraction de la sortie. La baisser est le moyen le plus économique de regagner des performances.</string>
+    <string name="frame_gen_unsupported">Génération d\'images indisponible</string>
+    <string name="frame_gen_unsupported_description">Ce pilote GPU ne prend pas en charge le modèle mémoire Vulkan ou la demi-précision (float16) nécessaires aux shaders de Lossless Scaling.</string>
+    <string name="lossless_scaling_setup_description">Facultatif. Fournissez votre propre Lossless.dll pour activer la génération d\'images plus tard</string>
+    <string name="lossless_scaling_install">Installer Lossless.dll</string>
+    <string name="lossless_scaling_install_description">La génération d\'images nécessite votre propre copie légale de Lossless.dll, issue de Lossless Scaling</string>
+    <string name="lossless_scaling_replace_description">Sélectionner une autre copie de Lossless.dll</string>
+    <string name="frame_generation_support">Génération d\'images</string>
+    <string name="frame_generation_supported">Prise en charge</string>
+    <string name="frame_generation_unsupported">Non prise en charge (pas de modèle mémoire Vulkan ni de float16)</string>
+    <string name="lossless_scaling">Lossless Scaling</string>
+    <string name="lossless_scaling_description">Fournissez votre propre copie de Lossless.dll pour activer la génération d\'images</string>
+    <string name="lossless_scaling_installed">Installé</string>
+    <string name="lossless_scaling_not_installed">Non installé</string>
+    <string name="lossless_scaling_replace">Remplacer</string>
+    <string name="lossless_scaling_remove">Supprimer</string>
+    <string name="lossless_scaling_remove_description">Supprimer le Lossless.dll installé et ses shaders préparés</string>
+    <string name="lossless_scaling_remove_confirmation">La génération d\'images ne fonctionnera plus tant que vous n\'aurez pas réinstallé Lossless.dll. Votre fichier d\'origine n\'est pas affecté.</string>
+    <string name="lossless_scaling_missing">Lossless.dll n\'est pas installé</string>
+    <string name="lossless_scaling_missing_description">Installez-le depuis Paramètres › Lossless Scaling pour utiliser la génération d\'images.</string>
+    <string name="lossless_scaling_locked">Fermez d\'abord le jeu</string>
+    <string name="lossless_scaling_locked_description">Lossless.dll ne peut pas être modifié pendant qu\'un jeu tourne.</string>
+    <string name="lossless_scaling_remove_unavailable">Rien à supprimer</string>
+    <string name="lossless_scaling_remove_unavailable_description">Lossless.dll n\'est pas encore installé.</string>
+    <string name="lossless_scaling_installing">Préparation des shaders de génération d\'images…</string>
+    <string name="lossless_scaling_install_success">Lossless.dll a bien été installé</string>
+    <string name="lossless_scaling_install_failed">Impossible d\'installer Lossless.dll</string>
+    <string name="error_lossless_copy_failed">Impossible de copier le fichier sélectionné.</string>
+    <string name="error_lossless_unreadable">Impossible de lire le fichier sélectionné.</string>
+    <string name="error_lossless_not_pe">Le fichier sélectionné n\'est pas une bibliothèque Windows. Sélectionnez Lossless.dll dans votre installation de Lossless Scaling.</string>
+    <string name="error_lossless_missing_shaders">Cette copie de Lossless.dll ne contient pas les shaders de génération d\'images. Mettez Lossless Scaling à jour et réessayez.</string>
+    <string name="error_lossless_translation_failed">Les shaders de génération d\'images n\'ont pas pu être traduits. Cette version de Lossless Scaling n\'est pas encore prise en charge.</string>
+    <string name="error_lossless_cache_failed">Les shaders traduits n\'ont pas pu être écrits dans le stockage. Vérifiez qu\'il reste de l\'espace libre.</string>
     <string name="advanced_settings">Paramètres avancés</string>
     <string name="settings_description">Configurer les paramètres de l\'émulateur</string>
     <string name="search_recently_played">Joué récemment</string>
@@ -400,6 +485,7 @@
     <string name="user_data_import_success">Les données utilisateur ont été importées avec succès</string>
     <string name="user_data_export_cancelled">Exportation annulée</string>
     <string name="user_data_import_failed_description">Assurez-vous que les dossiers de données utilisateur se trouvent à la racine du dossier ZIP et contiennent un fichier de configuration à config/config.ini, puis réessayez.</string>
+    <string name="about_compatibility">Compatibilité des jeux avec Lichii</string>
     <!-- General settings strings -->
     <string name="frame_limit_enable">Limiter la vitesse</string>
     <string name="frame_limit_enable_description">Limiter la vitesse d\'émulation à un pourcentage spécifié de la vitesse normale</string>
@@ -412,6 +498,8 @@
     <string name="cpu_backend">Backend du CPU</string>
     <string name="cpu_accuracy">Précision du CPU</string>
     <string name="value_with_units">%1$s%2$s</string>
+    <string name="program_args">Arguments homebrew</string>
+    <string name="program_args_description">Arguments de ligne de commande transmis aux homebrews au lancement (ex. -noglsl).</string>
 
     <!-- System settings strings -->
     <string name="device_name">Nom de l\'appareil</string>
@@ -424,10 +512,14 @@
     <string name="use_custom_rtc">RTC personnalisé</string>
     <string name="use_custom_rtc_description">Vous permet de définir une horloge en temps réel personnalisée distincte de l\'heure actuelle de votre système.</string>
     <string name="set_custom_rtc">Définir l\'horloge RTC personnalisée</string>
+    <string name="fast_cpu_time">Fréquence CPU</string>
+    <string name="fast_cpu_time_description">Augmente la fréquence annoncée par le CPU émulé, ce qui supprime certains limiteurs de FPS. Les CPU moins puissants peuvent voir leurs performances baisser, et certains jeux peuvent mal fonctionner.</string>
 
     <string name="custom_cpu_ticks">Ticks CPU personnalisés</string>
     <string name="custom_cpu_ticks_description">Définissez une valeur personnalisée de ticks CPU. Des valeurs plus élevées peuvent améliorer les performances, mais peuvent aussi provoquer des gels du jeu. Une plage de 77 à 21000 est recommandée.</string>
     <string name="cpu_ticks">Ticks</string>
+    <string name="yield_backoff">Libérer les threads en attente active</string>
+    <string name="yield_backoff_description">Quand un thread du jeu cède la main en boucle sans rien d\'autre à exécuter, il libère brièvement son cœur CPU hôte au lieu de tourner à vide. Économise du temps CPU et de l\'énergie, mais sur les appareils qui baissent leur fréquence selon la charge, cela peut nuire à la régularité des images.</string>
     <string name="memory_layout">Disposition de la mémoire</string>
     <string name="memory_layout_description">(EXPÉRIMENTAL) Modifie la disposition de la mémoire émulée.\nCe paramètre n’améliore pas les performances, mais peut aider pour les jeux utilisant des résolutions élevées via des mods. Ne pas utiliser sur les téléphones avec 8 Go de RAM ou moins. Fonctionne uniquement avec le backend Dynarmic (JIT).</string>
 
@@ -442,16 +534,26 @@
 
     <!-- Graphics settings strings -->
     <string name="renderer_resolution">Résolution (Mode Portable/Mode TV)</string>
+    <string name="renderer_resolution_locked">Résolution : verrouillée à 1x pour que les points de territoire et la jauge spéciale soient comptés correctement.</string>
     <string name="renderer_vsync">Mode VSync</string>
     <string name="renderer_scaling_filter">Filtre de fenêtre adaptatif</string>
+    <string name="fsr_sharpness">Netteté FSR/SGSR</string>
+    <string name="fsr_sharpness_description">Détermine le niveau de netteté de l\'image avec les filtres FSR ou SGSR</string>
     <string name="renderer_anti_aliasing">Méthode d\'anticrénelage</string>
+    <string name="oot_anti_aliasing">Anticrénelage d\'Ocarina of Time</string>
+    <string name="oot_anti_aliasing_description">The Legend of Zelda: Ocarina of Time uniquement. Jeu : le réseau d\'anticrénelage propre au jeu, qui accentue fortement la netteté. Sans accentuation : l\'image telle que le jeu la rend, sans le réseau (plus rapide ; idéal avec une résolution plus élevée). Prend effet au lancement du jeu.</string>
+    <string name="oot_anti_aliasing_game">Jeu</string>
+    <string name="oot_anti_aliasing_no_sharpening">Sans accentuation</string>
 
 
     <string name="advanced">Avancé</string>
 
     <string name="renderer_accuracy">Mode GPU</string>
+    <string name="renderer_accuracy_description">Contrôle le mode d\'émulation du GPU. La plupart des jeux s\'affichent correctement en mode Rapide, mais le mode Précis reste nécessaire pour certains. Les particules ne s\'affichent généralement correctement qu\'en mode Précis.</string>
     <string name="dma_accuracy">Précision DMA</string>
     <string name="dma_accuracy_description">Contrôle la précision du DMA. Une précision sûre peut résoudre les problèmes dans certains jeux, mais peut aussi affecter les performances dans certains cas. Si vous n\'êtes pas sûr, laissez ce paramètre sur Par défaut.</string>
+    <string name="gpu_fence_behavior">Comportement des barrières GPU</string>
+    <string name="gpu_fence_behavior_description">Contrôle le comportement de synchronisation des barrières (fences) GPU. Immédiat est l\'option la plus rapide, mais peut causer certains problèmes. Équilibré offre une meilleure compatibilité et peut corriger des problèmes dans certains jeux. Précis améliore encore la compatibilité au prix de certaines performances. Strict est l\'option la plus lente, mais peut corriger des problèmes nécessitant une synchronisation plus stricte. Par défaut suit le paramètre Précision du GPU.</string>
     <string name="anisotropic_filtering">Filtrage anisotropique</string>
     <string name="anisotropic_filtering_description">Améliore la qualité des textures lorsqu\'elles sont visualisées sous des angles obliques</string>
     <string name="vram_usage_mode">Mode VRAM</string>
@@ -470,23 +572,45 @@
     <string name="renderer_reactive_flushing">Utiliser le vidage réactif</string>
     <string name="renderer_reactive_flushing_description">Améliore la précision du rendu dans certains jeux au détriment des performances.</string>
     <string name="enable_buffer_history">Activer l\'historique du tampon</string>
+    <string name="enable_buffer_history_description">Donne accès aux états précédents des tampons. Cette option peut améliorer la qualité du rendu et la régularité des performances dans certains jeux.</string>
+    <string name="use_optimized_vertex_buffers">Tampons de sommets optimisés</string>
+    <string name="use_optimized_vertex_buffers_description">Active une liaison optimisée des tampons de sommets pour de meilleures performances. Nécessite les pilotes Turnip Mesa 26.0+ ou les pilotes QCOM. Plante avec les anciens pilotes Turnip (25.3 et antérieurs).</string>
     <string name="hacks">Contournements</string>
+    <string name="fast_gpu_time">Fréquence GPU</string>
+    <string name="fast_gpu_time_description">Fait croire au jeu que le travail du GPU se termine plus vite qu\'en réalité, pour qu\'il arrête de baisser la résolution et la distance d\'affichage afin de s\'adapter aux fréquences de la Switch.</string>
 
     <string name="skip_cpu_inner_invalidation">Ignorer l\'invalidation interne du CPU</string>
     <string name="skip_cpu_inner_invalidation_description">Ignore certaines invalidations de cache côté CPU lors des mises à jour mémoire, réduisant l\'utilisation du CPU et améliorant ses performances. Peut causer des bugs ou plantages sur certains jeux.</string>
+    <string name="fix_bloom_effects">Corriger les effets de bloom</string>
+    <string name="fix_bloom_effects_description">Réduit le flou du bloom dans LA/EOW (Adreno A6XX - A7XX / Turnip) et supprime le bloom dans Burnout. Attention : peut causer des artefacts graphiques dans d\'autres jeux.</string>
     <string name="emulate_bgr565">Emuler BGR565</string>
+    <string name="emulate_bgr565_description">Corrige les problèmes de couleurs inversées, d\'artefacts étranges ou d\'ombres anormales dans certains jeux.</string>
+    <string name="rescale_hack">Activer l\'ancienne passe de remise à l\'échelle</string>
+    <string name="rescale_hack_description">Active l\'ancienne gestion de la passe de configuration de remise à l\'échelle des jeux, via un chemin de remise à l\'échelle rapide</string>
     <string name="renderer_asynchronous_shaders">Utiliser les shaders asynchrones</string>
     <string name="renderer_asynchronous_shaders_description">Compile les shaders de manière asynchrone. Cela peut réduire les saccades mais peut aussi provoquer des problèmes graphiques.</string>
+    <string name="gpu_unswizzle_settings">Paramètres de l\'unswizzle GPU</string>
+    <string name="gpu_unswizzle_settings_description">Configure les paramètres de l\'unswizzle des textures sur le GPU, ou le désactive entièrement. Ajustez ces paramètres pour équilibrer performances et qualité du chargement des textures.</string>
+    <string name="gpu_unswizzle_enable">Activer l\'unswizzle GPU</string>
     <string name="gpu_unswizzle_disabled">Désactivé</string>
+    <string name="gpu_unswizzle_texture_size">Taille max. des textures pour l\'unswizzle GPU</string>
+    <string name="gpu_unswizzle_texture_size_description">Définit la taille maximale (en Mo) pour l\'unswizzle des textures sur le GPU. Le GPU est plus rapide pour les textures moyennes et grandes, mais le CPU peut être plus efficace pour les très petites. Ajustez cette valeur pour trouver l\'équilibre entre l\'accélération GPU et la charge CPU.</string>
+    <string name="gpu_unswizzle_stream_size">Taille du flux pour l\'unswizzle GPU</string>
+    <string name="gpu_unswizzle_stream_size_description">Définit la limite de données par image pour l\'unswizzle des grandes textures. Des valeurs élevées accélèrent le chargement des textures au prix d\'une latence d\'image plus élevée ; des valeurs basses réduisent la charge GPU mais peuvent faire apparaître les textures tardivement.</string>
+    <string name="gpu_unswizzle_chunk_size">Taille des blocs pour l\'unswizzle GPU</string>
+    <string name="gpu_unswizzle_chunk_size_description">Définit le nombre de tranches de profondeur traitées par lot pour les textures 3D. L\'augmenter améliore le débit sur les GPU puissants, mais peut provoquer des saccades ou des délais d\'attente du pilote sur du matériel moins puissant.</string>
     <string name="gpu_unswizzle_default_button">Par défaut</string>
 
 
     <string name="extensions">Extensions</string>
 
     <string name="dyna_state">État dynamique étendu</string>
+    <string name="dyna_state_description">Contrôle le nombre de fonctionnalités utilisables dans l\'état dynamique étendu (EDS). Une valeur plus élevée permet de réduire le nombre de compilations de pipelines, selon l\'état dynamique pris en charge par le pilote.</string>
     <string name="disabled">Désactivé</string>
     <string name="vertex_input_dynamic_state">État dynamique d\'entrée de sommet</string>
+    <string name="vertex_input_dynamic_state_description">Activer cette fonctionnalité permet une gestion plus flexible de l\'entrée des sommets, ce qui peut réduire le temps de compilation des pipelines pour les sommets et tampons.</string>
     <string name="sample_shading_fraction">Échantillonnage de shading</string>
+    <string name="sample_shading_fraction_description">Permet au fragment shader de s\'exécuter pour chaque échantillon d\'un fragment multi-échantillonné au lieu d\'une seule fois par fragment. Améliore la qualité graphique au prix de certaines performances.</string>
     <string name="display">Affichage</string>
 
     <string name="renderer_screen_layout">Orientation</string>
@@ -499,6 +623,7 @@
 
     <!-- Debug settings strings -->
     <string name="cpu">CPU</string>
+    <string name="clocks">Fréquences</string>
     <string name="use_auto_stub">Utiliser le stub automatique</string>
     <string name="use_auto_stub_description">Comble automatiquement les services et fonctions manquants. Peut améliorer la compatibilité mais peut provoquer des plantages et des problèmes de stabilité.</string>
 
@@ -506,18 +631,34 @@
     <string name="renderer_api">API</string>
     <string name="renderer_debug">Débogage des graphismes</string>
     <string name="renderer_debug_description">Définit l\'API graphique en mode de débogage lent.</string>
+    <string name="patch_old_qcom_drivers">Correctif des textures BCn</string>
+    <string name="patch_old_qcom_drivers_description">Remplace la détection automatique du format de texture BCn sur les GPU Adreno. Normalement détecté automatiquement selon la version d\'Android (activé à partir de l\'API 28).</string>
     <string name="fastmem">Fastmem</string>
 
     <string name="log">Journalisation</string>
     <string name="flush_by_line">Vider les journaux de débogage ligne par ligne</string>
     <string name="flush_by_line_description">Vide les journaux de débogage à chaque ligne écrite, facilitant le débogage en cas de plantage ou de gel.</string>
+    <string name="extended_logging">Activer la journalisation étendue</string>
+    <string name="extended_logging_description">Augmente la taille maximale du fichier journal de 100 Mio à 1 Gio.</string>
+    <string name="log_filter">Filtre du journal</string>
+    <string name="log_filter_description">Contrôle les catégories du journal de Lichii. Exemple : *:Info Service.LM:Debug</string>
     <!-- GPU Logging strings -->
     <string name="gpu_logging_header">Journalisation GPU</string>
     <string name="gpu_log_level">Niveau de journalisation</string>
+    <string name="gpu_log_level_description">Niveau de détail des journaux GPU (plus élevé = plus de détails, plus de charge)</string>
     <string name="gpu_log_vulkan_calls">Journaliser les appels API Vulkan</string>
+    <string name="gpu_log_vulkan_calls_description">Suivre tous les appels à l\'API Vulkan dans un tampon circulaire</string>
+    <string name="gpu_log_shader_dumps">Exporter les shaders SPIR-V</string>
+    <string name="gpu_log_shader_dumps_description">Enregistre les binaires SPIR-V recompilés (.spv) dans le dossier d\'export. À inspecter avec spirv-dis/spirv-cross/spirv-val.</string>
+    <string name="dump_guest_shaders">Exporter les shaders invités (Maxwell)</string>
+    <string name="dump_guest_shaders_description">Enregistre les fichiers de bytecode des shaders invités Maxwell (*.ash) dans le dossier d\'export. À inspecter avec nvdisasm.</string>
+    <string name="dump_macros">Exporter les macros Maxwell</string>
+    <string name="dump_macros_description">Enregistre les fichiers de programmes de macros Maxwell (*.macro) dans le dossier d\'export. À inspecter avec envydis.</string>
     <string name="gpu_log_memory_tracking">Monitorer la mémoire GPU</string>
     <string name="gpu_log_memory_tracking_description">Monitorer les allocations et désallocations de la mémoire GPU</string>
     <string name="gpu_log_driver_debug">Informations de débogage du pilote</string>
+    <string name="gpu_log_driver_debug_description">Capturer les informations de débogage propres au pilote (breadcrumbs Turnip, etc.)</string>
+    <string name="gpu_log_ring_buffer_size">Taille du tampon circulaire</string>
     <string name="gpu_log_ring_buffer_size_description">Nombre d\'appels Vulkans récents à monitorer (par défaut : 512)</string>
     <string name="gpu_log_ring_buffer_size_hint">64 à 4096 entrées</string>
 
@@ -692,9 +833,12 @@
     <string name="custom_save_directory_description">Définir un chemin personnalisé pour les sauvegardes</string>
     <string name="reset_to_nand">Réinitialiser par défaut</string>
     <string name="migrate_save_data">Migrer les données de sauvegarde</string>
+    <string name="migrate_save_data_question">Voulez-vous migrer les sauvegardes existantes vers le nouvel emplacement ?</string>
     <string name="save_migration_complete">Données de sauvegarde supprimées avec succès</string>
     <string name="save_migration_failed">Échec de la migration des données de sauvegarde</string>
+    <string name="save_directory_set">Dossier des sauvegardes défini</string>
     <string name="destination_has_saves">La destination contient déjà des données. Voulez-vous les écraser \?</string>
+    <string name="all_files_permission_required">L\'autorisation d\'accès à tous les fichiers est nécessaire pour les chemins personnalisés</string>
     <string name="grant_permission">Accorder la permission</string>
     <string name="custom_nand_directory">Dossier NAND</string>
     <string name="custom_nand_directory_description">Définir un chemin personnalisé pour le stockage NAND</string>
@@ -735,6 +879,8 @@
     <string name="clear_shader_cache_description">Supprime tous les shaders générés en jouant à ce jeu</string>
     <string name="clear_shader_cache_warning_description">Vous risquez de rencontrer davantage de saccades pendant que le cache des shaders se régénère.</string>
     <string name="cleared_shaders_successfully">Shaders effacés avec succès</string>
+    <string name="driver_shader_wipe_dialog_title">Shaders effacés</string>
+    <string name="driver_shader_wipe_dialog_message">Lichii a automatiquement effacé tous les caches de shaders pour préserver la validation des pipelines Vulkan. C\'est nécessaire lors d\'un changement de pilote GPU pour éviter les plantages et les corruptions graphiques. Vous pourriez constater quelques saccades le temps que les shaders soient recompilés.</string>
     <string name="addons_game">Addons : %1$s</string>
     <string name="save_data">Données de sauvegarde</string>
     <string name="save_data_description">Gérer les données de sauvegarde spécifiques à ce jeu</string>
@@ -772,12 +918,16 @@
 
     <!-- ROM loading errors -->
     <string name="loader_error_encrypted">Votre ROM est cryptée</string>
+    <string name="loader_error_encrypted_roms_description">Veuillez redumper vos cartouches de jeu ou vos titres installés.</string>
     <string name="loader_error_encrypted_keys_description"><![CDATA[Veuillez vous assurer que votre fichier prod.keys est installé pour que les jeux puissent être déchiffrés.]]></string>
     <string name="loader_error_video_core">Une erreur s\'est produite lors de l\'initialisation du noyau vidéo</string>
+    <string name="loader_error_memory">Mémoire insuffisante pour lancer le jeu</string>
+    <string name="loader_error_memory_description">Lichii n\'a pas pu allouer la mémoire du jeu. Fermez d\'autres applications pour libérer de la mémoire, puis réessayez.</string>
     <string name="loader_error_video_core_description">Cela est généralement dû à un pilote GPU incompatible. L\'installation d\'un pilote GPU personnalisé peut résoudre ce problème.</string>
     <string name="loader_error_file_not_found">Le fichier ROM n\'existe pas</string>
 
     <string name="loader_requires_firmware">Jeu nécessite un firmware</string>
+    <string name="loader_requires_firmware_description"><![CDATA[Ce jeu peut nécessiter un firmware pour fonctionner correctement, et aucun n\'est installé. Veuillez installer un firmware avant le lancement, ou appuyez sur \"OK\" pour lancer quand même.]]></string>
     <!-- Intent Launch strings -->
     <string name="searching_for_game">Recherche du jeu...</string>
     <string name="game_not_found_for_title_id">Jeu non trouvé pour l\'ID de titre : %1$s</string>
@@ -876,6 +1026,12 @@
     <string name="memory_4gb">4 Go (Recommandé)</string>
     <string name="memory_6gb">6 Go (Dangereux)</string>
     <string name="memory_8gb">8 Go (Dangereux)</string>
+    <string name="clock_normal">Normal</string>
+    <string name="clock_boost">Boost</string>
+    <string name="clock_fast">Overclock</string>
+    <string name="fast_gpu_normal">Normal</string>
+    <string name="fast_gpu_medium">Boost</string>
+    <string name="fast_gpu_high">Overclock</string>
 
     <!-- GPU swizzle texture size -->
     <string name="gpu_texturesizeswizzle_verysmall">Très petit (16 Mo)</string>
@@ -921,6 +1077,10 @@
     <string name="dma_accuracy_default">Défaut</string>
     <string name="dma_accuracy_unsafe">Dangereux</string>
     <string name="dma_accuracy_safe">Sûr</string>
+    <string name="gpu_fence_behavior_default">Par défaut</string>
+    <string name="gpu_fence_behavior_immediate">Immédiat</string>
+    <string name="gpu_fence_behavior_balanced">Équilibré</string>
+    <string name="gpu_fence_behavior_accurate">Précis</string>
 
     <string name="vram_usage_conservative">Conservateur</string>
     <string name="vram_usage_aggressive">Agressif</string>
@@ -956,6 +1116,7 @@
     <string name="freedreno_presets">Préréglages rapides</string>
     <string name="freedreno_current_settings">Paramètres actuels</string>
     <string name="freedreno_debug">Paramètres avancés</string>
+    <string name="freedreno_var_name">Nom de variable (ex. TU_DEBUG)</string>
     <string name="freedreno_var_value">Valeur de la variable</string>
     <string name="freedreno_add_variable">Ajouter la variable</string>
     <string name="freedreno_clear_all">Effacer tout</string>
@@ -966,6 +1127,7 @@
     <string name="freedreno_error_empty_name">Le nom de la variable ne peut pas être vide</string>
     <string name="freedreno_error_setting_variable">Échec de l\'assignation de la variable</string>
     <string name="freedreno_info_title">À propos de la configuration Freedreno</string>
+    <string name="freedreno_info_description">Configurez les options du pilote GPU Freedreno/Turnip pour le débogage, le profilage et l\'optimisation des performances. Les modifications sont enregistrées automatiquement. Consultez https://docs.mesa3d.org/drivers/freedreno.html pour une documentation détaillée.</string>
     <string name="freedreno_per_game_title">Paramètres de Freedreno</string>
     <string name="freedreno_per_game_description">Configurer les paramètres du pilote GPU pour ce jeu</string>
     <string name="freedreno_per_game_saved">Configuration Freedreno sauvegardée</string>
@@ -987,6 +1149,7 @@
     <string name="app_settings">Paramètres de l’App</string>
     <string name="theme_and_color">Thème et Couleur</string>
     <string name="fullscreen_mode">Mode plein écran</string>
+    <string name="fullscreen_mode_description">Masque les barres système d\'Android sur les écrans de l\'application. Balayez depuis un bord pour les afficher temporairement.</string>
     <!-- Theme Modes -->
     <string name="change_theme_mode">Changer le mode de thème</string>
     <string name="theme_mode_follow_system">Automatique</string>
@@ -1044,6 +1207,7 @@
     <string name="airplane_mode_description">Passe le mode avion au système d\'exploitation Switch</string>
 
     <string name="enable_overlay">Activer l\'applet d\'overlay</string>
+    <string name="enable_overlay_description">Active l\'applet d\'overlay intégré d\'Horizon. Maintenez le bouton HOME enfoncé pendant 1 seconde pour l\'afficher.</string>
     <!-- Profile Management -->
     <string name="profile_manager">Gestionnaire de profil</string>
     <string name="profile_manager_description">Gérer les profils utilisateurs</string>
@@ -1065,6 +1229,8 @@
     <string name="profile_max_users_title">Nombre d\'Utilisateurs Maximum Atteint</string>
     <string name="profile_max_users_message">Vous ne pouvez pas créer plus du 8 profils utilisateurs. Veuillez supprimer un des profils existants pour en créer un nouveau.</string>
     <string name="profile_delete_confirm_title">Supprimer le profil \?</string>
+    <string name="profile_delete_confirm_message">Voulez-vous vraiment supprimer %1$s ? Toutes les sauvegardes de cet utilisateur seront supprimées.</string>
+    <string name="profile_delete_current_user_message">Voulez-vous vraiment supprimer %1$s ? C\'est l\'utilisateur actuellement sélectionné. Le premier utilisateur disponible sera sélectionné à la place.</string>
     <string name="profile_create_failed">Échec de la création du profil utilisateur</string>
     <string name="profile_update_failed">Échec de la mise à jour du profil utilisateur</string>
     <string name="profile_image_load_error">Échec du chargement de l\'image : %1$s</string>

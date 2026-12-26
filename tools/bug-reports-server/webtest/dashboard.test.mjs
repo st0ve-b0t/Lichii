@@ -568,6 +568,7 @@ describe("automatic reports", () => {
   let server;
   let crash;
   let launch;
+  let memory;
   before(async () => {
     server = await startServer({ seed: false });
     const send = async (change) => {
@@ -580,7 +581,8 @@ describe("automatic reports", () => {
       return (await answer.json()).id;
     };
     crash = await send({});
-    launch = await send({ kind: "launch_failed", state: "loading", failure: { code: "video_core", where: "", thread: "", frames: [] }, settings: {} });
+    launch = await send({ kind: "launch_failed", state: "loading", failure: { code: "video_core", where: "", thread: "", frames: [] }, settings: {}, graphics_start: { error: "VK_ERROR_INITIALIZATION_FAILED", cards: 0 } });
+    memory = await send({ kind: "out_of_memory", memory: { pc_limit_mib: 46080, pc_left_mib: 430, pc_lichii_mib: 26624, graphics_used_mib: 7801, graphics_available_mib: 8064, refused_graphics_kib: 65536 } });
   });
   after(() => server?.stop());
 
@@ -603,7 +605,7 @@ describe("automatic reports", () => {
 
   it("lists them and shows their problems without a log", async () => {
     const { page, done } = await open(server, "/reports");
-    assert.equal(await page.locator(".report-row", { hasText: "Automatic report" }).count(), 2);
+    assert.equal(await page.locator(".report-row", { hasText: "Automatic report" }).count(), 3);
     for (const [id, title, what] of [[crash, "Where it crashed", "Crashed"], [launch, "Why it didn't start", "Didn't start"]]) {
       const { problem } = await api(server, `/reports/${id}`);
       await page.goto(`${server.url}/problems/${problem.id}`);
@@ -614,6 +616,25 @@ describe("automatic reports", () => {
       if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/automatic-problem-${what}.png`, fullPage: true });
     }
     await done();
+  });
+
+  it("shows the memory numbers and why graphics didn't start", async () => {
+    const { problem } = await api(server, `/reports/${memory}`);
+    const { problem: unstarted } = await api(server, `/reports/${launch}`);
+    const { problem: plain } = await api(server, `/reports/${crash}`);
+    const full = ["PC memory430.0 MiB left45.0 GiB limit, Lichii used 26.0 GiB", "Graphics memory7.6 GiB usedLichii may use 7.9 GiB", "Refused request64.0 MiB of graphics memory"];
+    const noStart = ["Graphics startVK_ERROR_INITIALIZATION_FAILED0 graphics cards found"];
+    for (const [path, want] of [[`/reports/${memory}`, full], [`/problems/${problem.id}`, full], [`/reports/${launch}`, noStart], [`/problems/${unstarted.id}`, noStart], [`/reports/${crash}`, []], [`/problems/${plain.id}`, []]]) {
+      for (const viewport of [DESKTOP, PHONE]) {
+        const { page, done } = await open(server, path, { viewport });
+        await page.getByRole("heading", { level: 1 }).waitFor();
+        const rows = await page.locator(".summary > div").allTextContents();
+        assert.deepEqual(rows.filter((row) => /^(PC memory|Graphics memory|Refused request|Graphics start)/.test(row)), want, path);
+        await audit(page);
+        if (process.env.SHOTS && want.length) await page.screenshot({ path: `${process.env.SHOTS}/numbers${path.replaceAll("/", "-")}-${viewport.width}.png`, fullPage: true });
+        await done();
+      }
+    }
   });
 });
 

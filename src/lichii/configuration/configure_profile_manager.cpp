@@ -8,6 +8,7 @@
 #include <functional>
 #include <iterator>
 #include <QColorDialog>
+#include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
@@ -79,6 +80,8 @@ QPixmap GetIcon(const Common::UUID& uuid) {
 }
 
 class ProfileButton final : public QAbstractButton {
+    Q_DECLARE_TR_FUNCTIONS(ProfileButton)
+
 public:
     explicit ProfileButton(bool rail_, int avatar_size_ = 0) : rail{rail_}, avatar_size{avatar_size_} {
         setFocusPolicy(Qt::StrongFocus);

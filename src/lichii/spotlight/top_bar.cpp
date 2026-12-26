@@ -351,7 +351,7 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
 
     const auto style = GetWindowLongPtrW(msg.hwnd, GWL_STYLE);
     constexpr auto caption_frame = WS_CAPTION | WS_THICKFRAME;
-    if ((style & caption_frame) != caption_frame) {
+    if ((style & caption_frame) != caption_frame && !caption_hidden) {
         return false;
     }
 
@@ -373,6 +373,12 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
         if (IsIconic(msg.hwnd)) {
             return false;
         }
+        // Windows 11 paints its caption here despite the -1 below once DWM leaves the frame to it,
+        // as after borderless fullscreen, and its maximize button again on every hover.
+        if (SuppressNonClientPaint(msg.hwnd)) {
+            *result = TRUE;
+            return true;
+        }
         // An lParam of -1 updates the activation state without repainting the non-client area.
         *result = DefWindowProcW(msg.hwnd, WM_NCACTIVATE, msg.wParam, -1);
         return true;
@@ -380,12 +386,15 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
     case WM_SETICON:
         // Without WS_CAPTION DefWindowProc updates the title or icon (taskbar, Alt+Tab) without
         // painting a caption. Restoring the style without SWP_FRAMECHANGED keeps the frame intact.
+        // Windows 11 may compute the frame again meanwhile, which has to stay without a border.
+        caption_hidden = true;
         SetWindowLongPtrW(msg.hwnd, GWL_STYLE, style & ~WS_CAPTION);
         *result = DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
         if (IsWindow(msg.hwnd)) {
             SetWindowLongPtrW(msg.hwnd, GWL_STYLE,
                               GetWindowLongPtrW(msg.hwnd, GWL_STYLE) | (style & WS_CAPTION));
         }
+        caption_hidden = false;
         return true;
     case WM_NCCALCSIZE: {
         auto& bounds = msg.wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(msg.lParam)->rgrc[0]
@@ -464,6 +473,12 @@ void WindowsWindowFrame::HandleEvent(QWidget& window, QEvent* event) {
         !window.windowFlags().testFlag(Qt::FramelessWindowHint)) {
         SetWindowPos(reinterpret_cast<HWND>(window.internalWinId()), nullptr, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    // Leaving fullscreen, Qt restores the style from before it. If a modal window blocked this one
+    // then, that style has WS_DISABLED, and nothing takes it off again.
+    if (event->type() == QEvent::WindowStateChange && window.internalWinId() &&
+        !window.isFullScreen() && QApplication::activeModalWidget() == nullptr) {
+        EnableWindow(reinterpret_cast<HWND>(window.internalWinId()), TRUE);
     }
 }
 

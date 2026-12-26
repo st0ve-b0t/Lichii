@@ -64,9 +64,10 @@ TEST_CASE("DLSS recording restores inputs before each evaluation failure returns
 }
 
 TEST_CASE("Scarlet keeps native color when delayed DLSS recording fails", "[dlss_contract][scarlet_upscale]") {
-    using Result = VideoCommon::DlssEvaluationResult;
-    for (const auto failure : {Result::Succeeded, Result::OptionsFailed, Result::TokenFailed,
-                               Result::ConstantsFailed, Result::EvaluateFailed}) {
+    using EvaluationResult = VideoCommon::DlssEvaluationResult;
+    for (const auto failure : {EvaluationResult::Succeeded, EvaluationResult::OptionsFailed,
+                               EvaluationResult::TokenFailed, EvaluationResult::ConstantsFailed,
+                               EvaluationResult::EvaluateFailed}) {
         bool failed = false;
         int native_color = 42;
         int output = 0;
@@ -74,16 +75,16 @@ TEST_CASE("Scarlet keeps native color when delayed DLSS recording fails", "[dlss
             true,
             [&] {
                 const auto result = VideoCommon::RecordDlssEvaluation(
-                    [&] { return failure != Result::OptionsFailed; },
-                    [&] { return failure != Result::TokenFailed; }, [] {},
-                    [&] { return failure != Result::ConstantsFailed; },
-                    [&] { return failure != Result::EvaluateFailed; }, [] {});
-                failed = result != Result::Succeeded;
+                    [&] { return failure != EvaluationResult::OptionsFailed; },
+                    [&] { return failure != EvaluationResult::TokenFailed; }, [] {},
+                    [&] { return failure != EvaluationResult::ConstantsFailed; },
+                    [&] { return failure != EvaluationResult::EvaluateFailed; }, [] {});
+                failed = result != EvaluationResult::Succeeded;
                 output = failed ? 0 : 99;
             },
             [&] { return failed; }, [&] { native_color = output; });
-        CHECK(committed == (failure == Result::Succeeded));
-        CHECK(native_color == (failure == Result::Succeeded ? 99 : 42));
+        CHECK(committed == (failure == EvaluationResult::Succeeded));
+        CHECK(native_color == (failure == EvaluationResult::Succeeded ? 99 : 42));
     }
     bool drew = false;
     CHECK(VideoCommon::CommitDlssOutput(false, [] { FAIL("unexpected wait"); },

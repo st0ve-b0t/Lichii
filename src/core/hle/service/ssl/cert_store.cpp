@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -173,8 +175,10 @@ Result CertStore::GetCertificates(u32* out_num_entries, std::span<u8> out_data,
     std::vector<BuiltInCertificateInfo> cert_infos;
     std::vector<u8> der_datas;
 
-    const u32 der_data_offset = (*out_num_entries + 1) * sizeof(BuiltInCertificateInfo);
-    u32 cur_der_offset = der_data_offset;
+    // The size check includes every header and the terminator.
+    const size_t der_data_offset =
+        (static_cast<size_t>(*out_num_entries) + 1) * sizeof(BuiltInCertificateInfo);
+    size_t cur_der_offset = der_data_offset;
 
     // Fill output.
     this->ForEachCertificate(certificate_ids, provider, [&](auto& entry) {
@@ -188,7 +192,7 @@ Result CertStore::GetCertificates(u32* out_num_entries, std::span<u8> out_data,
 
         cert_infos.push_back(cert_info);
         der_datas.insert(der_datas.end(), cur_der_data.begin(), cur_der_data.end());
-        cur_der_offset += static_cast<u32>(cur_der_data.size());
+        cur_der_offset += cur_der_data.size();
     });
 
     // Append terminator entry.
@@ -199,10 +203,14 @@ Result CertStore::GetCertificates(u32* out_num_entries, std::span<u8> out_data,
         .der_offset = 0,
     });
 
-    // Write to output span.
-    std::memcpy(out_data.data(), cert_infos.data(),
-                cert_infos.size() * sizeof(BuiltInCertificateInfo));
-    std::memcpy(out_data.data() + der_data_offset, der_datas.data(), der_datas.size());
+    const auto headers = std::as_bytes(std::span{cert_infos});
+    R_UNLESS(headers.size() == der_data_offset && headers.size() <= out_data.size(), ResultUnknown);
+    R_UNLESS(der_datas.size() <= out_data.size() - headers.size(), ResultUnknown);
+
+    std::memcpy(out_data.data(), headers.data(), headers.size());
+    if (!der_datas.empty()) {
+        std::memcpy(out_data.data() + der_data_offset, der_datas.data(), der_datas.size());
+    }
 
     R_SUCCEED();
 }
@@ -217,16 +225,32 @@ Result CertStore::GetCertificateBufSize(u32* out_size, u32* out_num_entries,
 Result CertStore::GetCertificateBufSize(u32* out_size, u32* out_num_entries,
                                         std::span<const CaCertificateId> certificate_ids,
                                         bool provider) {
-    // Output size is at least the size of the terminator entry.
-    *out_size = sizeof(BuiltInCertificateInfo);
-    *out_num_entries = 0;
+    constexpr size_t MaxSize = std::numeric_limits<u32>::max();
+    constexpr size_t HeaderSize = sizeof(BuiltInCertificateInfo);
+    constexpr size_t DerAlignment = 4;
+    size_t size = HeaderSize; // Terminator.
+    size_t num_entries = 0;
+    bool fits = true;
 
     this->ForEachCertificate(certificate_ids, provider, [&](auto& entry) {
-        *out_size += sizeof(BuiltInCertificateInfo);
-        *out_size += Common::AlignUp(static_cast<u32>(entry.second.der_data.size()), 4);
-        (*out_num_entries)++;
+        if (!fits) {
+            return;
+        }
+        const size_t remaining = MaxSize - size;
+        const size_t der_size = entry.second.der_data.size();
+        if (remaining < HeaderSize ||
+            der_size > Common::AlignDown(remaining - HeaderSize, DerAlignment)) {
+            fits = false;
+            return;
+        }
+        size += HeaderSize + Common::AlignUp(der_size, DerAlignment);
+        ++num_entries;
     });
 
+    R_UNLESS(fits, ResultUnknown);
+    *out_size = static_cast<u32>(size);
+    // Each counted entry consumes a header within the checked size.
+    *out_num_entries = static_cast<u32>(num_entries);
     R_SUCCEED();
 }
 

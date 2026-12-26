@@ -3,6 +3,7 @@
 
 #include <qdebug.h>
 #include "common/nx2_activity.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
 #include "emu_thread.h"

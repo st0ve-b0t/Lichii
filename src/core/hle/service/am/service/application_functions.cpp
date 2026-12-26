@@ -6,7 +6,6 @@
 #include <openssl/evp.h>
 
 #include "common/hex_util.h"
-#include "common/settings.h"
 #include "common/uuid.h"
 #include "core/core.h"
 #include "core/file_sys/common_funcs.h"

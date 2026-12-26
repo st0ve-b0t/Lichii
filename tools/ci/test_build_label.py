@@ -34,6 +34,12 @@ class BuildLabelTest(unittest.TestCase):
         self.assertEqual(build_label(), ("Lichii 2026.12.2", ""))
         self.assertEqual(build_label(), ("Lichii 2027.01.1", ""))
 
+    @patch("build_label.api")
+    def test_release_branch_counts_like_nx2(self, api):
+        api.side_effect = [{"created_at": "2026-12-25T18:00:00Z"}, [[self.first]]]
+        os.environ.update(GITHUB_REF="refs/heads/release/2026.12.2", GITHUB_RUN_NUMBER="800")
+        self.assertEqual(build_label(), ("Lichii 2026.12.2", ""))
+
     def test_repeat_and_ambiguous_history(self):
         second = release(725, "Lichii 2026.12.2")
         self.assertEqual(stable_label("710", "2027.01", [second, self.first]), self.first["name"])

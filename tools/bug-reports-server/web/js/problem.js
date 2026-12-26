@@ -4,6 +4,7 @@ import { filePath, get, query, zipPath, zoned } from "./api.js";
 import { clean, h, icon } from "./dom.js";
 import { ago, count, dayTime, plural } from "./format.js";
 import { logLine } from "./log.js";
+import { numberRows } from "./numbers.js";
 import { button, buttonLink, happened, iconButton, meter, outside, sectionHead, tile, time } from "./parts.js";
 import { reportRow } from "./reports.js";
 import { buildDetail, buildName, fixedIn, gameName, gpuName, HAPPENED_KIND, inText, issueName, onlyVendor, playerWords, quote, STATUS } from "./words.js";
@@ -77,6 +78,13 @@ function failureSection(problem) {
       if (tabs[i].getAttribute("aria-pressed") === "true") body.replaceChildren(panel);
     } } }, label));
   return h("section", { class: "section" }, sectionHead(title, h("div", { class: "segments compact", role: "group", "aria-label": "Show" }, tabs)), body);
+}
+
+/** The newest automatic report that says how much memory there was, or why graphics didn't start. */
+function numbers(problem) {
+  const rows = numberRows(problem.numbers ?? {});
+  return rows.length > 0 && h("section", { class: "section" }, sectionHead("Memory and graphics", h("a", { class: "link", href: `/reports/${problem.numbers.report_id}` }, `From ${problem.numbers.report_id}`)),
+    h("dl", { class: "summary" }, rows));
 }
 
 function shares(title, note, items, total) {
@@ -153,7 +161,7 @@ export async function problemPage(ctx, id) {
       h("div", { class: "problem-head" }, h("div", { class: "phone-game" }, tile(problem.game, 44), h("div", { class: "two" }, h("span", { class: "strong untrusted" }, gameName(problem.game)), h("span", { class: "small" }, kind))), title,
         h("div", { class: "tags" }, statusButton(ctx, problem), playersRead)),
       h("dl", { class: "numbers" }, number(count(problem.reports), "reports"), number(count(problem.reports_today), "today"), number(count(problem.builds.count), problem.builds.count === 1 ? "build" : "builds"), number(ago(problem.last_seen).replace(/ ago$/, ""), "since last")),
-      h("div", { class: "stack phone-stack" }, answer, note, failureSection(problem), builds(problem), screenshot(problem), whereItHappens(ctx, problem), reportList(ctx, problem, reports), issueCard(ctx, problem)),
+      h("div", { class: "stack phone-stack" }, answer, note, failureSection(problem), numbers(problem), builds(problem), screenshot(problem), whereItHappens(ctx, problem), reportList(ctx, problem, reports), issueCard(ctx, problem)),
       h("div", { class: "bottom-bar" },
         problem.status === "fixed" ? button("Mark as new", { kind: "primary large stretch", icon: "arrow-counter-clockwise", on: { click: quickly(() => setStatus(ctx, problem, "new")) } })
           : button("Mark fixed in build", { kind: "primary large stretch", icon: "check-circle", on: { click: () => markFixed(ctx, problem) } }),
@@ -180,7 +188,7 @@ export async function problemPage(ctx, id) {
       dots, h("span", { class: "grow" }), h("span", { class: "quiet" }, "The brief for Capy has the failure, the builds and the newest report summaries")),
     h("dl", { class: "numbers" }, number(count(problem.reports), problem.reports === 1 ? "report" : "reports"), number(count(problem.reports_today), "of them today"),
       number(count(problem.builds.count), problem.builds.count === 1 ? "build affected" : "builds affected"), number(dayTime(problem.first_seen), "first seen"), number(time(problem.last_seen), "last seen")),
-    h("div", { class: "columns" }, h("div", { class: "stack" }, answer, failureSection(problem), builds(problem), reportList(ctx, problem, reports)),
+    h("div", { class: "columns" }, h("div", { class: "stack" }, answer, failureSection(problem), numbers(problem), builds(problem), reportList(ctx, problem, reports)),
       h("div", { class: "stack" }, note, issueCard(ctx, problem), screenshot(problem), whereItHappens(ctx, problem))),
   ] };
 }

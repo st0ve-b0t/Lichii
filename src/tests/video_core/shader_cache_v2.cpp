@@ -731,6 +731,10 @@ TEST_CASE("Shader cache v2: two writers on one file lose no record",
             });
         }
         std::this_thread::sleep_for(100ms);
+        // On a busy machine the writer may not have tried the lock yet.
+        for (int tries = 0; tries < 1000 && first.Stats().busy == 0; ++tries) {
+            std::this_thread::sleep_for(10ms);
+        }
         REQUIRE(first.Stats().written_records == 0);
         other.reset();
         producers.clear();

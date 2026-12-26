@@ -9,6 +9,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <thread>
 #include <filesystem>
 #include <cstring>
@@ -254,6 +255,12 @@ u64 GenericEnvironment::ReadInstruction(u32 address) {
     return gpu_memory->Read<u64>(program_base + address);
 }
 
+u32 GenericEnvironment::ProgramSizeLimit() const {
+    // A lowered native program is read only inside its cached code (ReadInstruction throws past
+    // it), and lowering can make it longer than a Maxwell program's limit.
+    return native_source_size ? std::numeric_limits<u32>::max() : Shader::MAX_PROGRAM_SIZE;
+}
+
 u32 GenericEnvironment::TranslateProgramAddress(u32 address) const {
     if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) return *translated;
     if (native_source_size || Shader::Ampere::HasNativeAddressMap(code))
@@ -375,6 +382,11 @@ size_t GenericEnvironment::ReadSizeBytes() const noexcept {
     return read_highest - read_lowest + INST_SIZE;
 }
 
+bool GenericEnvironment::ReadInsideProgram() const noexcept {
+    return read_lowest >= start_address &&
+           u64{read_highest} + INST_SIZE <= u64{start_address} + Shader::MAX_PROGRAM_SIZE;
+}
+
 bool GenericEnvironment::CanBeSerialized() const noexcept {
     // Read properties, the texture markers and the local layout are four more values.
     return !has_unbound_instructions &&
@@ -479,7 +491,8 @@ void GenericEnvironment::Serialize(std::ostream& file, u32 read_properties) cons
 
 std::optional<u64> GenericEnvironment::TryFindSize() {
     static constexpr size_t BLOCK_SIZE = 0x1000;
-    static constexpr size_t MAXIMUM_SIZE = 0x100000;
+    // Control flow analysis gives up at the same size (ProgramSizeLimit).
+    static constexpr size_t MAXIMUM_SIZE = Shader::MAX_PROGRAM_SIZE;
 
     static constexpr u64 SELF_BRANCH_A = 0xE2400FFFFF87000FULL;
     static constexpr u64 SELF_BRANCH_B = 0xE2400FFFFF07000FULL;
@@ -1690,6 +1703,12 @@ bool FileEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, 
             index, offset, indirect);
     }
     return it->second != 0;
+}
+
+u32 FileEnvironment::ProgramSizeLimit() const {
+    // Only the recorded range is read (ReadInstruction throws outside it), and a lowered native
+    // program it replays may be longer than a Maxwell program's limit.
+    return std::numeric_limits<u32>::max();
 }
 
 u64 FileEnvironment::ReadInstruction(u32 address) {

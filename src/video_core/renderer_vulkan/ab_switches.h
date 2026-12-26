@@ -16,7 +16,6 @@
 #include "video_core/nx2_ab_cycle.h"
 #include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
-#include "video_core/nx2_front_macros.h"
 #include "video_core/query_cache/query_base.h"
 #include "video_core/renderer_vulkan/present/filter_format.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
@@ -81,10 +80,6 @@ inline constexpr std::array ab_switches{
     // leaves early had nothing to record, and its flags stay raised for the walk.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_DYNAMIC_SKIP", &UnlentDynamicSkipSwitch,
                                  [] { return g_unlent_draw_costs.dynamic_unchanged; }},
-    // Back. Decides per draw how it is sent. Both ways leave the same state behind, on the back
-    // too. Does nothing unless Mesh shaders is Compute Fallback, which a launch sets.
-    VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_MESH_EMULATION", &UnlentMeshEmulationSwitch,
-                                 [] { return g_unlent_draw_costs.mesh_emulations; }},
     // GPURender (or the back, while GPURender runs nothing). Asked for each emulated mesh draw, whose
     // dispatch and draw are recorded together. Slots left from before are never used.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_HOIST", &MeshHoistSwitch,
@@ -107,15 +102,6 @@ inline constexpr std::array ab_switches{
     // The front and the guest cores share the other cores instead of being pinned as well.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_PIN_BACK_ONLY", &PinBackOnlySwitch, nullptr,
                                  KeepGpuPinsName},
-    // The front, at each poll of a waiting acquire by itself: only when it drains next.
-    VideoCommon::AbCycle::Switch{
-        "EDEN_NX2_ACQUIRE_VALVE_LONG", &VideoCommon::AcquireValveLongSwitch,
-        [] { return VideoCommon::g_acquire_stats.valve_put_off.load(std::memory_order_relaxed); }},
-    // The front, which goes on while the switches flip: each macro call decides for itself, and
-    // both ways leave the same state.
-    VideoCommon::AbCycle::Switch{
-        "EDEN_NX2_MACRO_DIRECT", &VideoCommon::FrontMacros::DirectSwitch,
-        [] { return VideoCommon::FrontMacros::g_direct_calls.load(std::memory_order_relaxed); }},
     // The present thread and the guest's vsync timer, which go on while the switches flip: each
     // start decides for itself. Only with FPS Unlock and VSync Fifo.
     VideoCommon::AbCycle::Switch{
@@ -169,13 +155,12 @@ inline constexpr std::array ab_launch_only{
 /// EDEN_NX2_AB_CYCLE=1. Grouped by what they save, so that each gets enough slices in one run: in
 /// 9 minutes about +/-1.2% each for four settings, +/-1.5% for six. KEEP_GPU_PINS, PIN_BACK_ONLY
 /// and the READBACK switches are for a plan that names them: measured in Ocarina of Time on a Steam
-/// Machine, they made it slower or changed nothing. "mesh" does nothing unless Mesh shaders is
-/// Compute Fallback.
+/// Machine, they made it slower or changed nothing.
 inline constexpr const char* default_ab_plan =
-    "mesh: UNLENT_MESH_EMULATION, work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
-    "macros: MACRO_DIRECT, valve: ACQUIRE_VALVE_LONG, "
-    "all: UNLENT_MESH_EMULATION + ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
-    "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP + MACRO_DIRECT";
+    "work: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS, "
+    "draws: UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
+    "all: ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
+    "UNLENT_IMAGES_ACROSS_FRAMES + UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
 
 /// EDEN_NX2_AB_CYCLE=render: what takes work off GPURender (measured there, a ms added to it costs
 /// the frame about a ms).

@@ -33,9 +33,11 @@ constexpr double NearPicture = 6.0;  ///< The same view, with what moves in it b
 constexpr double LoosePicture = 18.0; ///< The same place, a little off
 constexpr double DrawShare = 0.3;
 constexpr double DrawSlack = 40.0;
+constexpr double EndDrawShare = 0.15; ///< At the spot: a wide view has people walking through it
 constexpr double MovingHeld = 0.5; ///< A picture that held for less moves by itself
 constexpr double MinDraws = 1000.0; ///< Fewer are a menu or a loading screen
 constexpr u32 MaxRepeats = 5;
+constexpr double StallSeconds = 1.5; ///< Without a frame, that lets everything go
 
 bool AboutAsMany(double a, double b, double share) {
     return std::abs(a - b) <= (std::max)(share * b, DrawSlack);
@@ -128,6 +130,26 @@ double Difference(const Picture& a, const Picture& b) {
         sum += static_cast<u32>(std::abs(int{a.luma[index]} - int{b.luma[index]}));
     }
     return static_cast<double>(sum) / static_cast<double>(a.luma.size());
+}
+
+double TurnedDifference(const Picture& a, const Picture& b) {
+    constexpr int Width = static_cast<int>(Picture::Width);
+    constexpr int Height = static_cast<int>(Picture::Height);
+    double least = 255.0;
+    for (int down = -1; down <= 1; ++down) {
+        for (int right = -3; right <= 3; ++right) {
+            int sum{};
+            for (int y = (std::max)(0, down); y < Height + (std::min)(0, down); ++y) {
+                for (int x = (std::max)(0, right); x < Width + (std::min)(0, right); ++x) {
+                    sum += std::abs(int{a.luma[y * Width + x]} -
+                                    int{b.luma[(y - down) * Width + x - right]});
+                }
+            }
+            least = (std::min)(least, static_cast<double>(sum) / ((Width - std::abs(right)) *
+                                                                  (Height - std::abs(down))));
+        }
+    }
+    return least;
 }
 
 Picture Shrink(std::span<const u8> bgra, u32 width, u32 height, bool invert_y) {
@@ -310,11 +332,11 @@ const Picture* Watcher::Latest() const {
     return nullptr;
 }
 
-double Watcher::Held(const Picture& picture, double limit) const {
+double Watcher::Held(const Picture& picture, double limit, Measure measure) const {
     double since = clock;
     for (auto view = views.rbegin(); view != views.rend(); ++view) {
         if (view->picture) {
-            if (Difference(*view->picture, picture) > limit) {
+            if (measure(*view->picture, picture) > limit) {
                 break;
             }
             since = view->at;
@@ -484,6 +506,7 @@ void Player::Play() {
         return;
     }
     input = {};
+    dropped = 0;
     walked |= group.Moves() && group.events.back().at >= 0.3;
     next = *playing + 1;
     playing.reset();
@@ -499,25 +522,26 @@ void Player::GiveUp(const std::string& why) {
 
 void Player::CheckEnd() {
     const Picture* const picture = watcher.Latest();
-    const double limit = std::clamp(recording.spread * 3.0, 4.0, 10.0);
+    // Half a column off is up to 6 where the picture is full of edges.
+    const double limit = std::clamp(recording.spread * 3.0, 8.0, 12.0);
     const Scene& end = recording.end;
     if (picture == nullptr) {
         return;
     }
-    if (watcher.Alive() && watcher.Held(end.picture, limit) >= 5.0 &&
-        watcher.Alike(end.draws, 0.08) >= 5.0) {
+    if (watcher.Alive() && watcher.Held(end.picture, limit, &TurnedDifference) >= 5.0 &&
+        watcher.Alike(end.draws, EndDrawShare) >= 5.0) {
         state = State::Arrived;
         log(fmt::format("ARRIVED after {:.0f} s: the picture differs by {:.1f} from the recorded "
                         "one (up to {:.1f} is fine), {:.0f} draws a frame (recorded {:.0f}), {} "
                         "inputs repeated",
-                        wall - start_wall, Difference(*picture, end.picture), limit,
+                        wall - start_wall, TurnedDifference(*picture, end.picture), limit,
                         watcher.Draws(), end.draws, repeats_all));
         return;
     }
     if (wall - wait_wall > end.wait * 2.0 + 30.0) {
         GiveUp(fmt::format("this is not the recorded spot: the picture differs by {:.1f} (up to "
                            "{:.1f} is fine), {:.0f} draws a frame (recorded {:.0f})",
-                           Difference(*picture, end.picture), limit, watcher.Draws(), end.draws));
+                           TurnedDifference(*picture, end.picture), limit, watcher.Draws(), end.draws));
     }
 }
 
@@ -538,8 +562,14 @@ Player::State Player::See(const Moment& moment) {
     }
     if (playing) {
         Play();
-        if (!watcher.Alive()) {
+        if (watcher.Silent() > StallSeconds) {
+            dropped |= input.buttons;
             input = {};
+        } else {
+            // What was let go in a stall stays so until the recording lets go of it too: the game
+            // would take it for a second press.
+            dropped &= input.buttons;
+            input.buttons &= ~dropped;
         }
         return state;
     }
@@ -551,7 +581,10 @@ Player::State Player::See(const Moment& moment) {
         return state;
     }
     if (next == recording.groups.size()) {
-        CheckEnd();
+        // Nothing changes without a new picture, except that the time runs out.
+        if (moment.picture || watcher.Silent() > StallSeconds) {
+            CheckEnd();
+        }
         return state;
     }
     const Scene& scene = recording.groups[next].before;
@@ -578,7 +611,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-/// Only directories with this file in them are ever deleted.
+/// Only directories with this file in them, and empty ones, are ever deleted.
 constexpr const char* Marker = ".lichii-autopilot-copy";
 
 fs::path Beside(const fs::path& file, const char* suffix) {
@@ -589,9 +622,17 @@ fs::path Beside(const fs::path& file, const char* suffix) {
 
 void MakeOwn(const fs::path& directory) {
     if (fs::exists(fs::symlink_status(directory))) {
-        if (fs::is_symlink(fs::symlink_status(directory)) || !fs::exists(directory / Marker)) {
+        if (fs::is_symlink(fs::symlink_status(directory)) ||
+            (!fs::exists(directory / Marker) &&
+             !(fs::is_directory(directory) && fs::is_empty(directory)))) {
             throw std::runtime_error{
                 fmt::format("{} is in the way, and not from here", directory.string())};
+        }
+        // The marker goes last: killed in between, the rest is still known to be from here.
+        for (const auto& entry : fs::directory_iterator{directory}) {
+            if (entry.path().filename() != Marker) {
+                fs::remove_all(entry.path());
+            }
         }
         fs::remove_all(directory);
     }

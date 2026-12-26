@@ -23,6 +23,7 @@
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QStackedLayout>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
 #include <QtConcurrent/QtConcurrentRun>
@@ -33,6 +34,7 @@
 #include "lichii/game/game_list.h"
 #include "lichii/game/search_field.h"
 #include "lichii/spotlight/dither.h"
+#include "lichii/spotlight/game_overlay_scale.h"
 #include "lichii/spotlight/hero.h"
 #include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/launcher.h"
@@ -56,11 +58,17 @@ public:
         setText(label);
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::StrongFocus);
-        setFixedHeight(44);
+        SetScale(1.0);
+    }
+
+    void SetScale(qreal factor) {
+        scale = factor;
+        setFixedHeight(qRound(44 * scale));
+        updateGeometry();
     }
 
     QSize sizeHint() const override {
-        return {280, 44};
+        return {qRound(280 * scale), qRound(44 * scale)};
     }
 
 protected:
@@ -71,21 +79,23 @@ protected:
         const QColor hover_color = primary ? Color::Accent() : Color::ControlHover();
         const QColor fill = isDown() ? Color::Control() : Mix(base, hover_color, hover.Value());
         painter.setBrush(fill);
-        painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Text(), 2.0)
+        painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Text(), 2.0 * scale)
                                               : QPen(Color::StrokeSubtle(), 1.0));
-        painter.drawRoundedRect(QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0), Radius::Row,
-                                Radius::Row);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(scale, scale, -scale, -scale),
+                                Radius::Row * scale, Radius::Row * scale);
 
         const QColor ink = primary && hover.Value() > 0.5 ? Color::OnAccent() : Color::Text();
-        int text_left = 16;
+        const int pad = qRound(16 * scale);
+        int text_left = pad;
         if (!icon_name.isEmpty()) {
-            const QPixmap pm = IconPixmap(icon_name, 18, ink, devicePixelRatioF());
-            painter.drawPixmap(QRect(16, (height() - 18) / 2, 18, 18), pm);
-            text_left = 44;
+            const int icon = qRound(18 * scale);
+            const QPixmap pm = IconPixmap(icon_name, icon, ink, devicePixelRatioF());
+            painter.drawPixmap(QRect(pad, (height() - icon) / 2, icon, icon), pm);
+            text_left = qRound(44 * scale);
         }
-        painter.setFont(Font(14, 500));
+        painter.setFont(Font(qRound(14 * scale), 500));
         painter.setPen(ink);
-        painter.drawText(QRect(text_left, 0, width() - text_left - 16, height()),
+        painter.drawText(QRect(text_left, 0, width() - text_left - pad, height()),
                          Qt::AlignVCenter | Qt::AlignLeft, text());
     }
 
@@ -100,6 +110,7 @@ protected:
 private:
     QString icon_name;
     bool primary = false;
+    qreal scale = 1.0;
     HoverFade hover{this};
 };
 
@@ -138,36 +149,31 @@ public:
         : QWidget(parent), callbacks(std::move(callbacks_)) {
         setObjectName(QStringLiteral("spotlightBigPictureMenu"));
         setFocusPolicy(Qt::StrongFocus);
+        // paintEvent paints the scrim and the panel. Without this, the style sheet's window colour
+        // goes under them and hides the library.
+        setStyleSheet(QStringLiteral("background: transparent;"));
         hide();
 
         panel = new QWidget(this);
         panel->setObjectName(QStringLiteral("spotlightBigPictureMenuPanel"));
-        auto* panel_layout = new QVBoxLayout(panel);
-        panel_layout->setContentsMargins(20, 18, 20, 14);
-        panel_layout->setSpacing(12);
+        panel_layout = new QVBoxLayout(panel);
 
-        auto* header = new QHBoxLayout;
-        header->setSpacing(10);
-        auto* brand_icon = new QLabel(panel);
-        brand_icon->setFixedSize(26, 26);
-        brand_icon->setPixmap(QIcon(QStringLiteral(":/img/lichii.ico"))
-                                  .pixmap({26, 26}, devicePixelRatioF()));
+        header = new QHBoxLayout;
+        brand_icon = new QLabel(panel);
         header->addWidget(brand_icon);
 
         auto* title_col = new QVBoxLayout;
         title_col->setContentsMargins(0, 0, 0, 0);
         title_col->setSpacing(1);
-        auto* title = new QLabel(tr("Lichii"), panel);
-        title->setFont(DisplayFont(17));
+        title = new QLabel(tr("Lichii"), panel);
         SetTextColor(title, Color::Text());
-        auto* subtitle = new QLabel(tr("Big Picture Menu"), panel);
-        subtitle->setFont(Font(11, 500));
+        subtitle = new QLabel(tr("Big Picture Menu"), panel);
         SetTextColor(subtitle, Color::TextMuted());
         title_col->addWidget(title);
         title_col->addWidget(subtitle);
         header->addLayout(title_col, 1);
 
-        auto* close_hint = new KeyCap(QStringLiteral("Esc"), panel, ControllerGlyph::B);
+        close_hint = new KeyCap(QStringLiteral("Esc"), panel, ControllerGlyph::B);
         header->addWidget(close_hint);
         panel_layout->addLayout(header);
 
@@ -180,15 +186,13 @@ public:
 
         auto* body = new QWidget(scroll);
         body->setAutoFillBackground(false);
-        auto* body_layout = new QVBoxLayout(body);
-        body_layout->setContentsMargins(0, 2, 0, 4);
-        body_layout->setSpacing(8);
+        body_layout = new QVBoxLayout(body);
 
-        const auto add_section_label = [body, body_layout](const QString& text) {
+        const auto add_section_label = [this, body](const QString& text) {
             auto* label = new QLabel(text, body);
-            label->setFont(Font(11, 600));
             SetTextColor(label, Color::TextMuted());
             body_layout->addWidget(label);
+            section_labels.append(label);
         };
 
         add_section_label(tr("Console"));
@@ -225,9 +229,9 @@ public:
         body_layout->addWidget(sort_control);
 
         add_section_label(tr("Library"));
-        const auto add_row = [body, body_layout, this](const QString& label, const QString& icon,
-                                                       const QString& obj_name, bool primary,
-                                                       std::function<void()> on_click) {
+        const auto add_row = [body, this](const QString& label, const QString& icon,
+                                          const QString& obj_name, bool primary,
+                                          std::function<void()> on_click) {
             auto* row = new OverlayActionRow(label, icon, primary, body);
             row->setObjectName(obj_name);
             connect(row, &QAbstractButton::clicked, this, [fn = std::move(on_click)] {
@@ -236,6 +240,7 @@ public:
                 }
             });
             body_layout->addWidget(row);
+            rows.append(row);
             return row;
         };
 
@@ -337,13 +342,13 @@ public:
         panel_layout->addWidget(scroll, 1);
 
         cue_bar = new BigPictureCueBar(panel);
-        cue_bar->SetScale(0.72);
         cue_bar->SetCues({
             {ControllerGlyph::Dpad, tr("Navigate")},
             {ControllerGlyph::A, tr("Select")},
             {ControllerGlyph::B, tr("Close")},
         });
         panel_layout->addWidget(cue_bar);
+        ApplyScale();
     }
 
     void Open(Lichii::LibraryPlatform current_platform, Lichii::LibrarySort current_sort,
@@ -388,13 +393,25 @@ public:
             return;
         }
         setGeometry(parentWidget()->rect());
-        const int margin = width() < 600 ? 12 : 28;
-        const int panel_w =
-            width() < 600 ? std::max(260, width() - margin * 2) : std::min(420, width() - margin * 2);
-        const int panel_h = std::min(height() - margin * 2, 680);
+        if (const qreal next = GameOverlayScale(size()); !qFuzzyCompare(scale, next)) {
+            scale = next;
+            ApplyScale();
+        }
+        cue_bar->SetFormFactor(FormFactorForSize(size()));
+        const int margin = width() < 600 ? 12 : Px(28);
+        const int panel_w = width() < 600 ? std::max(260, width() - margin * 2)
+                                          : std::min(Px(420), width() - margin * 2);
+        const int panel_h = std::min(height() - margin * 2, Px(680));
         const int x = width() < 600 ? (width() - panel_w) / 2 : width() - panel_w - margin;
         const int y = std::max(margin, (height() - panel_h) / 2);
         panel->setGeometry(x, y, panel_w, panel_h);
+        // A shorter list can leave the focused row outside it. Once the new sizes are in place:
+        QTimer::singleShot(0, this, [this] {
+            QWidget* const focus = focusWidget();
+            if (isVisible() && focus != nullptr && scroll->widget()->isAncestorOf(focus)) {
+                scroll->ensureWidgetVisible(focus, 36, 48); // As BigPictureNav does
+            }
+        });
     }
 
 protected:
@@ -405,8 +422,8 @@ protected:
             painter.setRenderHint(QPainter::Antialiasing);
             painter.setBrush(Color::MenuPanel());
             painter.setPen(QPen(Color::MenuStroke(), 1.0));
-            painter.drawRoundedRect(QRectF(panel->geometry()).adjusted(0.5, 0.5, -0.5, -0.5), 20,
-                                    20);
+            painter.drawRoundedRect(QRectF(panel->geometry()).adjusted(0.5, 0.5, -0.5, -0.5),
+                                    20 * scale, 20 * scale);
         }
     }
 
@@ -434,8 +451,48 @@ protected:
     }
 
 private:
+    int Px(int size) const {
+        return qRound(size * scale);
+    }
+
+    void ApplyScale() {
+        panel_layout->setContentsMargins(Px(20), Px(18), Px(20), Px(14));
+        panel_layout->setSpacing(Px(12));
+        header->setSpacing(Px(10));
+        const QSize icon(Px(26), Px(26));
+        brand_icon->setFixedSize(icon);
+        brand_icon->setPixmap(
+            QIcon(QStringLiteral(":/img/lichii.ico")).pixmap(icon, devicePixelRatioF()));
+        title->setFont(DisplayFont(Px(17)));
+        subtitle->setFont(Font(Px(11), 500));
+        close_hint->SetScale(Px(11), Px(24), Px(8));
+        body_layout->setContentsMargins(0, Px(2), 0, Px(4));
+        body_layout->setSpacing(Px(8));
+        for (auto* label : section_labels) {
+            label->setFont(Font(Px(11), 600));
+        }
+        for (auto* control : {platform_control, sort_control}) {
+            control->SetControlHeight(Px(36));
+        }
+        for (auto* row : rows) {
+            row->SetScale(scale);
+        }
+        cue_bar->SetScale(0.72 * scale);
+    }
+
     Callbacks callbacks;
+    /// The in-game menu's: 1 on a phone or a tablet.
+    qreal scale = 1.0;
     QWidget* panel = nullptr;
+    QVBoxLayout* panel_layout = nullptr;
+    QHBoxLayout* header = nullptr;
+    QLabel* brand_icon = nullptr;
+    QLabel* title = nullptr;
+    QLabel* subtitle = nullptr;
+    KeyCap* close_hint = nullptr;
+    QVBoxLayout* body_layout = nullptr;
+    QList<QLabel*> section_labels;
+    QList<OverlayActionRow*> rows;
     QScrollArea* scroll = nullptr;
     SegmentedControl* platform_control = nullptr;
     SegmentedControl* sort_control = nullptr;
@@ -555,6 +612,11 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     library_area->setSpacing(0);
     library_area->addLayout(library_body, 0, 0);
     library_area->addWidget(library, 0, 0, Qt::AlignTop);
+    no_games = new QLabel(Hero::tr("No games found"), library_container);
+    SetTextColor(no_games, Color::TextMuted());
+    no_games->setAttribute(Qt::WA_TransparentForMouseEvents);
+    no_games->hide();
+    library_area->addWidget(no_games, 0, 0, Qt::AlignCenter);
     root_column->addWidget(library_container, 1);
     nextendo_bar = new NextendoBar(games, this);
     root_column->addWidget(nextendo_bar);
@@ -793,6 +855,7 @@ void Launcher::UpdateFormFactor() {
     hero->SetFormFactor(next_factor, tv_scale);
     library->SetFormFactor(next_factor, tv_scale);
     games->SetFormFactor(next_factor, tv_scale);
+    UpdateNoGames();
     if (auto* nb = static_cast<NextendoBar*>(nextendo_bar); nb != nullptr) {
         nb->SetFormFactor(next_factor, tv_scale);
     }
@@ -1138,6 +1201,13 @@ bool Launcher::eventFilter(QObject* watched, QEvent* event) {
     return QWidget::eventFilter(watched, event);
 }
 
+void Launcher::UpdateNoGames() {
+    no_games->setFont(
+        DisplayFont(form_factor == BigPictureFormFactor::TV ? qRound(40.0 * tv_scale) : 26));
+    no_games->setVisible(big_picture && library_available && library_count == 0 &&
+                         !games->IsCarouselMode() && !games->IsPopulating());
+}
+
 void Launcher::UpdateSelection(const QModelIndex& game, int count) {
     if (!game.isValid() && showing_game && games->IsPopulating()) {
         return;
@@ -1145,6 +1215,7 @@ void Launcher::UpdateSelection(const QModelIndex& game, int count) {
     showing_game = game.isValid();
     library_count = count;
     library->SetCount(count);
+    UpdateNoGames();
     QString title = game.data(GameListItemPath::TitleRole).toString();
     if (title.isEmpty()) {
         title = QFileInfo(game.data(GameListItemPath::FullPathRole).toString()).completeBaseName();

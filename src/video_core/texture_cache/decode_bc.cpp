@@ -52,6 +52,8 @@ u32 ConvertedBytesPerBlock(VideoCore::Surface::PixelFormat pixel_format) {
         return 1;
     case PixelFormat::BC5_SNORM:
     case PixelFormat::BC5_UNORM:
+    case PixelFormat::EAC_R11_SNORM:
+    case PixelFormat::EAC_R11_UNORM:
         return 2;
     case PixelFormat::BC6H_SFLOAT:
     case PixelFormat::BC6H_UFLOAT:

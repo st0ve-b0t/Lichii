@@ -15,6 +15,7 @@ using VideoCommon::ClearCoversTarget;
 using VideoCommon::ClearDepthSlot;
 using VideoCommon::ClearWritesFirstLayer;
 using VideoCommon::ClearWritesTarget;
+using VideoCommon::DrawReplacesTarget;
 using VideoCommon::RenderAreaCoversTarget;
 using VideoCore::Surface::PixelFormat;
 
@@ -220,4 +221,49 @@ TEST_CASE("A clear's host render area covers a target only if it spans the scale
     CHECK_FALSE(RenderAreaCoversTarget(768, 703, 1536, 1408, 1, 1));
     CHECK(RenderAreaCoversTarget(2304, 2112, 1536, 1408, 3, 1));
     CHECK_FALSE(RenderAreaCoversTarget(2303, 2112, 1536, 1408, 3, 1));
+}
+
+TEST_CASE("A draw replaces a color target only with every channel on and nothing read back",
+          "[video_core][texture_cache]") {
+    constexpr u32 all = 0xFF;
+    auto regs = BoundTargets();
+    regs->color_mask[0].raw = 0x1111;
+    regs->color_mask[1].raw = 0x0111;
+    CHECK(DrawReplacesTarget(*regs, Color, ColorAddress, all));
+    CHECK_FALSE(DrawReplacesTarget(*regs, Color, OtherColorAddress, all));
+    // No alpha to write
+    CHECK(DrawReplacesTarget(*regs, PixelFormat::B10G11R11_FLOAT, OtherColorAddress, all));
+    CHECK_FALSE(DrawReplacesTarget(*regs, Color, DepthAddress, all));
+    CHECK_FALSE(DrawReplacesTarget(*regs, Depth, DepthAddress, all));
+    CHECK_FALSE(DrawReplacesTarget(*regs, DepthStencil, DepthAddress, all));
+    regs->color_mask_common = 1;
+    CHECK(DrawReplacesTarget(*regs, Color, OtherColorAddress, all));
+
+    // The shader outputs no alpha to one target
+    CHECK_FALSE(DrawReplacesTarget(*regs, Color, ColorAddress, 0xF7));
+    CHECK(DrawReplacesTarget(*regs, Color, OtherColorAddress, 0xF7));
+    CHECK_FALSE(DrawReplacesTarget(*regs, Color, OtherColorAddress, 0x7F));
+
+    // Only the channels the format has count
+    CHECK(DrawReplacesTarget(*regs, PixelFormat::R8_UNORM, ColorAddress, 0x1));
+    CHECK_FALSE(DrawReplacesTarget(*regs, PixelFormat::R8_UNORM, ColorAddress, 0xE));
+    CHECK(DrawReplacesTarget(*regs, PixelFormat::R16G16_FLOAT, ColorAddress, 0x3));
+    CHECK_FALSE(DrawReplacesTarget(*regs, PixelFormat::R16G16_FLOAT, ColorAddress, 0x1));
+    CHECK_FALSE(DrawReplacesTarget(*regs, PixelFormat::B10G11R11_FLOAT, ColorAddress, 0x3));
+
+    SECTION("Not with outputs mapped to other targets") {
+        regs->rt_control.target0.Assign(1);
+        regs->rt_control.target1.Assign(0);
+        CHECK_FALSE(DrawReplacesTarget(*regs, Color, ColorAddress, all));
+        CHECK_FALSE(DrawReplacesTarget(*regs, Color, OtherColorAddress, all));
+    }
+    SECTION("Not while it blends into the target") {
+        regs->blend.enable[0] = 1;
+        CHECK_FALSE(DrawReplacesTarget(*regs, Color, ColorAddress, all));
+        CHECK(DrawReplacesTarget(*regs, Color, OtherColorAddress, all));
+    }
+    SECTION("Not with a logic operation") {
+        regs->logic_op.enable = 1;
+        CHECK_FALSE(DrawReplacesTarget(*regs, Color, ColorAddress, all));
+    }
 }

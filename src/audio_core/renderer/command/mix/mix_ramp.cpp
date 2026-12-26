@@ -48,10 +48,8 @@ void MixRampCommand::Dump(const AudioRenderer::CommandListProcessor& processor,
 }
 
 void MixRampCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
-    auto output{processor.mix_buffers.subspan(output_index * processor.sample_count,
-                                              processor.sample_count)};
-    auto input{processor.mix_buffers.subspan(input_index * processor.sample_count,
-                                             processor.sample_count)};
+    auto output{processor.GetMixBuffer(output_index)};
+    auto input{processor.GetMixBuffer(input_index)};
     const auto ramp{(volume - prev_volume) / static_cast<f32>(processor.sample_count)};
     auto prev_sample_ptr{reinterpret_cast<s32*>(previous_sample)};
 

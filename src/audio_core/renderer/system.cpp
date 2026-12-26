@@ -114,7 +114,7 @@ Result System::Initialize(const AudioRendererParameterInternal& params,
         return Service::Audio::ResultInsufficientBuffer;
     }
 
-    if (process_handle_ == 0) {
+    if (process_handle_ == 0 || transfer_memory == nullptr) {
         return Service::Audio::ResultInvalidHandle;
     }
 
@@ -430,6 +430,9 @@ void System::Finalize() {
 
 void System::Start() {
     std::scoped_lock l{lock};
+    if (!initialized) {
+        return;
+    }
     frames_elapsed = 0;
     state = State::Started;
     active = true;
@@ -452,6 +455,12 @@ void System::Stop() {
 
 Result System::Update(std::span<const u8> input, std::span<u8> performance, std::span<u8> output) {
     std::scoped_lock l{lock};
+
+    // Renderer::Initialize ignores the result of System::Initialize, so a rejected open (bad
+    // revision, buffer too small) still leaves a session the guest can call into.
+    if (!initialized) {
+        return Service::Audio::ResultOperationFailed;
+    }
 
     const auto start_time{core.CoreTiming().GetGlobalTimeNs().count()};
     std::memset(output.data(), 0, output.size());
@@ -790,6 +799,18 @@ u32 System::DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time
 
         if (node_id_type != 1) {
             break;
+        }
+
+        // The voice index within the node id originates from the guest's voice
+        // parameters; bound it before indexing the voice context, whose getter
+        // only logs on overflow. The voices after it can still be dropped.
+        if (node_id_base >= voice_context.GetCount()) {
+            while (i < command_buffer.count && cmd->node_id == node_id) {
+                command_list += cmd->size;
+                cmd = reinterpret_cast<ICommand*>(command_list);
+                i++;
+            }
+            continue;
         }
 
         // Don't drop voices marked with the highest priority.

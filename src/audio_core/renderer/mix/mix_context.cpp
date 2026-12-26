@@ -44,6 +44,10 @@ MixInfo* MixContext::GetInfo(const s32 index) {
     return &mix_infos[index];
 }
 
+MixInfo* MixContext::FindInfo(const s32 mix_id) {
+    return mix_id >= 0 && mix_id < count ? &mix_infos[mix_id] : nullptr;
+}
+
 MixInfo* MixContext::GetFinalMixInfo() {
     return &mix_infos[0];
 }
@@ -74,6 +78,11 @@ void MixContext::UpdateDistancesFromFinalMix() {
             }
 
             if (mix_id == UnusedMixId) {
+                distance_to_final_mix = InvalidDistanceFromFinalMix;
+                break;
+            }
+
+            if (mix_id < 0 || mix_id >= count) {
                 distance_to_final_mix = InvalidDistanceFromFinalMix;
                 break;
             }

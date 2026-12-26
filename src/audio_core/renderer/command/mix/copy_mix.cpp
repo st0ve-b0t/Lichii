@@ -12,10 +12,8 @@ void CopyMixBufferCommand::Dump(
 }
 
 void CopyMixBufferCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
-    auto output{processor.mix_buffers.subspan(output_index * processor.sample_count,
-                                              processor.sample_count)};
-    auto input{processor.mix_buffers.subspan(input_index * processor.sample_count,
-                                             processor.sample_count)};
+    auto output{processor.GetMixBuffer(output_index)};
+    auto input{processor.GetMixBuffer(input_index)};
     std::memcpy(output.data(), input.data(), processor.sample_count * sizeof(s32));
 }
 

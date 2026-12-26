@@ -28,6 +28,7 @@
 #include "video_core/gpu.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
+#include "video_core/video_core.h"
 
 namespace Service::Nvidia::Devices {
 namespace {
@@ -463,6 +464,9 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
     const auto bind_id = channel_state->bind_id;
 
     if (g_nx2_driver) {
+        if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
+            entries.submitted_at = std::chrono::steady_clock::now();
+        }
         for ([[maybe_unused]] const auto& entry : entries.command_lists) {
             LOG_TRACE(Service_NVDRV, "nx2 GPFIFO entry raw={:#018x} addr={:#x} size={:#x}", entry.raw,
                      entry.addr.Value(), entry.size.Value());
@@ -487,9 +491,11 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             return value == nullptr || value[0] != '0';
         }();
         if (snapshot && channel_state->memory_manager && channel_state->payload) {
+            entries.copied_at = entries.submitted_at;
             // Before the copy: a suspension during it must count as one after it.
             entries.snapshot_suspensions =
                 channel_state->payload->dma_pusher.suspensions.load(std::memory_order_acquire);
+            channel_state->payload->dma_pusher.SampleGates(entries);
             size_t words = 0;
             for (const auto& entry : entries.command_lists) {
                 words += entry.size;

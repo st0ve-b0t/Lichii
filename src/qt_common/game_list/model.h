@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 #include <QFileSystemWatcher>
+#include <QPointer>
 #include <QStandardItemModel>
 #include <QStringList>
 #include <QVector>
@@ -105,6 +106,7 @@ private:
     void DonePopulating(const QStringList& watch_list);
     void FinishRows();
     void SetWatchedPaths(const QStringList& paths);
+    void QueueWatchChange(const QString& path);
     void ScheduleDirectoryChanges();
     void ResetExternalWatcher();
     void StopWorker();
@@ -124,6 +126,7 @@ private:
     bool content_changed = false;
     bool keys_changed = false;
     QStringList changed_paths;
+    QStringList notified_paths;
 
     std::shared_ptr<FileSys::VfsFilesystem> vfs;
     FileSys::ManualContentProvider* provider;

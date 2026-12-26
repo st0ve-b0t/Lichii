@@ -527,6 +527,11 @@ void MemoryManager::BeforeWrite(GPUVAddr addr, size_t size) {
             rasterizer->FinishRead(*address, size);
         }
     }
+    if (auto& acquired = Nx2AcquiredWords::Get(); acquired.Any()) {
+        if (const auto address = GpuToCpuAddress(addr)) {
+            acquired.OnGpuWrite(*address, size);
+        }
+    }
 }
 
 template <typename T>
@@ -888,6 +893,7 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
     };
     auto mapped_normal = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base = (DAddr(page_table[page_index]) << cpu_page_bits) + offset;
+        Nx2AcquiredWords::Get().OnGpuWrite(dev_addr_base, copy_amount);
         if (u8* physical = memory.GetPointer<u8>(dev_addr_base)) [[likely]] {
             std::memcpy(physical, src_buffer, copy_amount);
         } else {
@@ -899,6 +905,7 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
         const DAddr dev_addr_base = (DAddr(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
         u8* const physical = IsBigPageContinuous(page_index) ? memory.GetPointer<u8>(dev_addr_base)
                                                              : nullptr;
+        Nx2AcquiredWords::Get().OnGpuWrite(dev_addr_base, copy_amount);
         if (physical != nullptr) [[likely]] {
             std::memcpy(physical, src_buffer, copy_amount);
         } else {
@@ -933,6 +940,7 @@ void MemoryManager::WriteBlockUnsafeSinglePage(GPUVAddr gpu_dest_addr, DAddr dev
         FinishReadsBefore(device_addr, size, true);
     }
     split.StampWrite(device_addr, size, VideoCommon::GpuSplit::Writer::Block);
+    Nx2AcquiredWords::Get().OnGpuWrite(device_addr, size);
     if (u8* const physical = memory.GetPointer<u8>(device_addr)) [[likely]] {
         std::memcpy(physical, src_buffer, size);
     } else {

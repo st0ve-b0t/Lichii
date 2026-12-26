@@ -55,6 +55,11 @@ public:
 
     bool IsStickInverted(const Common::ParamPackage& params) override;
 
+    Common::Input::DriverResult SetVibration(
+        const PadIdentifier& identifier, const Common::Input::VibrationStatus& vibration) override;
+    bool IsVibrationEnabled(const PadIdentifier& identifier) override;
+    bool HoldsVibration(const PadIdentifier& identifier, Common::Input::VibrationSide side) override;
+
 private:
     enum class PadButton {
         Undefined = 0x0000,
@@ -137,6 +142,9 @@ private:
     void StartCommunication(std::size_t client, const std::string& host, u16 port);
     PadIdentifier GetPadIdentifier(std::size_t pad_index) const;
     Common::UUID GetHostUUID(const std::string& host) const;
+
+    // The socket that serves a pad, or nullptr if the pad is not one of ours. Needs clients_mutex.
+    Socket* GetSocket(const PadIdentifier& identifier) const;
 
     Common::Input::ButtonNames GetUIButtonName(const Common::ParamPackage& params) const;
 

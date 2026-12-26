@@ -8,11 +8,13 @@
 #include <cstring>
 
 #include <QAbstractButton>
+#include <QAbstractNativeEventFilter>
 #include <QApplication>
 #include <QFile>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QVBoxLayout>
@@ -26,6 +28,7 @@
 #endif
 
 #include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/stopping_overlay.h"
 #include "lichii/spotlight/top_bar.h"
 #include "qt_common/config/uisettings.h"
 
@@ -272,6 +275,35 @@ void ProbeBaselineWin10Artifact(int width, int height, const QRect& line_band,
     UnregisterClassW(ClassName, wc.hInstance);
 }
 
+/// Computes the frame of a window again whenever its style loses WS_CAPTION, as Windows 11 does for
+/// a window that has left borderless fullscreen.
+class FrameRecalculator final : public QAbstractNativeEventFilter {
+public:
+    explicit FrameRecalculator(HWND hwnd_) : hwnd(hwnd_) {
+        qApp->installNativeEventFilter(this);
+    }
+    ~FrameRecalculator() override {
+        qApp->removeNativeEventFilter(this);
+    }
+
+    bool nativeEventFilter(const QByteArray&, void* message, qintptr*) override {
+        const auto& msg = *static_cast<const MSG*>(message);
+        if (msg.hwnd == hwnd && msg.message == WM_STYLECHANGED &&
+            !(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_BORDER)) {
+            ++count;
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                             SWP_NOACTIVATE);
+        }
+        return false;
+    }
+
+    int count = 0;
+
+private:
+    HWND hwnd;
+};
+
 LRESULT HitTestAtClient(HWND hwnd, int client_x, int client_y) {
     POINT pt{client_x, client_y};
     ClientToScreen(hwnd, &pt);
@@ -314,6 +346,49 @@ private slots:
     }
 
 #ifdef Q_OS_WIN
+    void KeepsWindowsCaptionOffAnInactiveWindow() {
+        TestClientFrameWindow window;
+        window.resize(640, 360);
+        window.move(120, 120);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const auto hwnd = reinterpret_cast<HWND>(window.internalWinId());
+        // Leave the frame to Windows' own painting, as after borderless fullscreen.
+        const auto policy = DWMNCRP_DISABLED;
+        QVERIFY(SUCCEEDED(
+            DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy))));
+        QVERIFY(SetWindowRgn(hwnd, nullptr, TRUE));
+        QTest::qWait(100);
+
+        const auto buttons = window.WindowButtons();
+        QCOMPARE(buttons.size(), 3);
+        const QPoint center = buttons[1]->mapTo(&window, buttons[1]->rect().center());
+        const qreal dpr = window.devicePixelRatioF();
+        POINT cursor{qRound(center.x() * dpr), qRound(center.y() * dpr)};
+        ClientToScreen(hwnd, &cursor);
+        // The strip above the header's own buttons, where Windows paints its caption.
+        const auto caption_pixels = [&] {
+            const QImage shot = CaptureWindowDC(hwnd);
+            return CountNonBackdropBrightPixels(
+                shot, QRect(shot.width() / 2, qRound(8 * dpr), shot.width() / 2 - qRound(8 * dpr),
+                            qRound(8 * dpr)));
+        };
+        window.repaint();
+        const QImage painted = CaptureWindowDC(hwnd);
+        if (painted.isNull() || !PixelNearBackdrop(painted.pixel(painted.rect().center()))) {
+            QSKIP("The window's pixels can't be read on this session");
+        }
+        QCOMPARE(caption_pixels(), 0);
+        QVERIFY(SendMessageW(hwnd, WM_NCACTIVATE, FALSE, 0) != 0);
+        const int inactive = caption_pixels();
+        window.repaint();
+        SendMessageW(hwnd, WM_NCMOUSEMOVE, HTMAXBUTTON, MAKELPARAM(cursor.x, cursor.y));
+        const int hovered = caption_pixels();
+        SendMessageW(hwnd, WM_NCMOUSELEAVE, 0, 0);
+        QCOMPARE(inactive, 0);
+        QCOMPARE(hovered, 0);
+    }
+
     void SuppressesNativeCaptionPainting() {
         TestClientFrameWindow window;
         window.resize(640, 360);
@@ -420,6 +495,69 @@ private slots:
             qInfo("Window DC did not expose painted framebuffer pixels on this session; skipping "
                   "pixel assertion");
         }
+    }
+
+    void KeepsTheFrameOffWhenItIsComputedDuringATitleChange() {
+        TestClientFrameWindow window;
+        window.resize(640, 360);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const auto hwnd = reinterpret_cast<HWND>(window.internalWinId());
+        const auto client_fills_window = [hwnd] {
+            RECT outer{};
+            RECT client{};
+            GetWindowRect(hwnd, &outer);
+            GetClientRect(hwnd, &client);
+            return client.right == outer.right - outer.left &&
+                   client.bottom == outer.bottom - outer.top;
+        };
+        QVERIFY(client_fills_window());
+
+        FrameRecalculator recalculator(hwnd);
+        window.setWindowTitle(QStringLiteral("Lichii Back In The Library"));
+        QVERIFY(recalculator.count > 0);
+        QVERIFY(client_fills_window());
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL,
+                     reinterpret_cast<LPARAM>(LoadIconW(nullptr, IDI_APPLICATION)));
+        QVERIFY(recalculator.count > 1);
+        QVERIFY(client_fills_window());
+    }
+
+    void TakesTheMouseAfterEnteringFullscreenWhileBlocked() {
+        TestClientFrameWindow window;
+        window.resize(640, 360);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const auto enabled = [&window] {
+            return IsWindowEnabled(reinterpret_cast<HWND>(window.internalWinId())) != FALSE;
+        };
+        QVERIFY(enabled());
+
+        // A game stops in Big Picture: the main window goes back to fullscreen before the overlay
+        // is gone.
+        QPointer<Spotlight::StoppingOverlay> overlay =
+            new Spotlight::StoppingOverlay(&window, QString{}, &window);
+        QTRY_VERIFY(overlay->isVisible());
+        QTRY_VERIFY(!enabled());
+        overlay->deleteLater();
+        window.showFullScreen();
+        QTRY_VERIFY(overlay.isNull());
+        QVERIFY(enabled());
+
+        window.showNormal();
+        QApplication::processEvents();
+        QVERIFY(!window.isFullScreen());
+        QVERIFY(enabled());
+
+        // A window that is still blocked stays disabled.
+        overlay = new Spotlight::StoppingOverlay(&window, QString{}, &window);
+        QTRY_VERIFY(overlay->isVisible());
+        window.showFullScreen();
+        window.showNormal();
+        QApplication::processEvents();
+        QVERIFY(!enabled());
+        delete overlay;
+        QVERIFY(enabled());
     }
 
     void PreservesHitTestResizeMaximizeRestoreAndFullscreen() {

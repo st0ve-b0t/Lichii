@@ -22,3 +22,12 @@ TEST_CASE("Overlap write-backs stay on only for the tested titles",
     REQUIRE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::Vulkan));
     REQUIRE_FALSE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::Null));
 }
+
+TEST_CASE("Only Kirby and the Forgotten Land resizes targets without write-backs",
+          "[video_core][texture_cache][writeback]") {
+    using namespace VideoCommon::WritebackSwitches;
+    STATIC_REQUIRE(SkipsResizedTargets(KirbyForgottenLandNs2eProgramId));
+    STATIC_REQUIRE_FALSE(SkipsResizedTargets(DuskbloodsNetworkTestProgramId));
+    STATIC_REQUIRE_FALSE(SkipsResizedTargets(FireEmblemFortunesWeaveProgramId));
+    STATIC_REQUIRE_FALSE(SkipsResizedTargets(0));
+}

@@ -20,6 +20,7 @@
 
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
+#include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
 #include "core/debugger/debugger.h"
@@ -136,13 +137,23 @@ private:
 
         LOG_INFO(Debug_GDBStub, "Starting server on port {}...", port);
 
+        // The protocol has no password, so only this PC may connect unless the user says otherwise.
+        auto address = boost::asio::ip::address_v4::loopback();
+        if (Settings::values.gdbstub_allow_network.GetValue()) {
+            address = boost::asio::ip::address_v4::any();
+            LOG_WARNING(Debug_GDBStub,
+                        "Port {} is open to the network: anyone on it can read and change the "
+                        "game's memory",
+                        port);
+        }
+
         // Run the connection thread.
-        connection_thread = std::jthread([&, port](std::stop_token stop_token) {
+        connection_thread = std::jthread([&, address, port](std::stop_token stop_token) {
             Common::SetCurrentThreadName("Debugger");
 
             try {
                 // Initialize the listening socket and accept a new client.
-                tcp::endpoint endpoint{boost::asio::ip::address_v4::any(), port};
+                tcp::endpoint endpoint{address, port};
                 tcp::acceptor acceptor{io_context, endpoint};
 
                 AsyncAccept(acceptor, [&](auto&& peer) { AcceptConnection(std::move(peer)); });
@@ -160,8 +171,16 @@ private:
 
         std::scoped_lock lk{connection_lock};
 
-        // Find the process we are going to debug.
-        SetDebugProcess();
+        // Find the process we are going to debug. A game that just starts has no thread yet, and
+        // one that shuts down has no process left.
+        auto processes = system.Kernel().GetProcessList();
+        Kernel::KScopedAutoObject<Kernel::KThread> first_thread =
+            FirstLiveThread(processes.empty() ? nullptr : processes.back().GetPointerUnsafe());
+        if (first_thread.IsNull()) {
+            LOG_WARNING(Debug_GDBStub, "There is nothing to debug, closing the connection");
+            return;
+        }
+        debug_process = std::move(processes.back());
 
         // Ensure everything is stopped.
         PauseEmulation();
@@ -177,7 +196,7 @@ private:
         AsyncReceiveInto(state->client_socket, state->client_data, [&](auto d) { ClientData(d); });
 
         // Set the active thread.
-        UpdateActiveThread();
+        state->active_thread = std::move(first_thread);
 
         // Set up the frontend.
         frontend->Connected();
@@ -331,8 +350,17 @@ private:
     }
 
 private:
-    void SetDebugProcess() {
-        debug_process = std::move(system.Kernel().GetProcessList().back());
+    Kernel::KScopedAutoObject<Kernel::KThread> FirstLiveThread(Kernel::KProcess* process) {
+        if (process == nullptr) {
+            return {system.Kernel(), nullptr};
+        }
+        Kernel::KScopedLightLock ll{process->GetListLock()};
+        for (auto& thread : process->GetThreadList()) {
+            if (thread.GetState() != Kernel::ThreadState::Terminated) {
+                return {system.Kernel(), std::addressof(thread)};
+            }
+        }
+        return {system.Kernel(), nullptr};
     }
 
     Kernel::KProcess::ThreadList& ThreadList() {

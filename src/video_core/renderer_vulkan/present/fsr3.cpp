@@ -49,12 +49,6 @@ void FSR3::CreateImages(const Device& device) {
         CreateWrappedImageView(device, m_dynamic_images[Easu], m_format);
     m_dynamic_image_views[Rcas] =
         CreateWrappedImageView(device, m_dynamic_images[Rcas], m_format);
-
-    // Allocate a history image for temporal accumulation feedback.
-    m_prev_frame_image =
-        CreateWrappedImage(m_memory_allocator, m_extent, m_format);
-    m_prev_frame_view =
-        CreateWrappedImageView(device, m_prev_frame_image, m_format);
 }
 
 void FSR3::CreateRenderPasses(const Device& device) {
@@ -146,7 +140,6 @@ void FSR3::UploadImages(const Device& device, Scheduler& scheduler) {
         scheduler.Record([&](vk::CommandBuffer cmdbuf) {
             ClearColorImage(cmdbuf, *m_dynamic_images[Easu]);
             ClearColorImage(cmdbuf, *m_dynamic_images[Rcas]);
-            ClearColorImage(cmdbuf, *m_prev_frame_image);
         });
         scheduler.Finish();
     }
@@ -222,7 +215,6 @@ VkImageView FSR3::Draw(const Device& device, Scheduler& scheduler, size_t image_
         TransitionImageLayout(cmdbuf, rcas_image, VK_IMAGE_LAYOUT_GENERAL);
     });
 
-    ++m_frame_counter;
     return *m_dynamic_image_views[Rcas];
 }
 

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -191,6 +193,117 @@ TEST_CASE("A native access built from its own candidates is routed among them al
     CHECK(std::ranges::count(selections, size_t{2}) == 2);
 }
 
+TEST_CASE("Global loads of 8 and 16 bits take their bits from the word that holds them",
+          "[shader][global_memory_routes]") {
+    const auto opcode = GENERATE(IR::Opcode::LoadGlobalU8, IR::Opcode::LoadGlobalS8,
+                                 IR::Opcode::LoadGlobalU16, IR::Opcode::LoadGlobalS16);
+    // Routed among two buffers alone, or among every bound one
+    const bool routed = GENERATE(true, false);
+    CAPTURE(opcode, routed);
+
+    ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    IR::IREmitter ir{block};
+    const auto word = [&](u32 offset) { return ir.GetCbuf(ir.Imm32(0), ir.Imm32(offset)); };
+    const auto address = [&](const IR::U32& low, const IR::U32& high) {
+        return IR::U64{ir.PackUint2x32(ir.CompositeConstruct(low, high))};
+    };
+    const IR::U1 first{ir.INotEqual(word(0x200), ir.Imm32(0))};
+    const IR::U32 low{ir.Select(first, word(0x100), word(0x108))};
+    const IR::U32 high{ir.Select(first, word(0x104), word(0x10c))};
+    const IR::U32 other{ir.IMul(word(0x208), ir.Imm32(3))};
+    const IR::U64 source{address(routed ? low : IR::U32{ir.Select(first, low, other)}, high)};
+    const IR::U32 value{[&] {
+        switch (opcode) {
+        case IR::Opcode::LoadGlobalU8:
+            return ir.LoadGlobalU8(source);
+        case IR::Opcode::LoadGlobalS8:
+            return ir.LoadGlobalS8(source);
+        case IR::Opcode::LoadGlobalU16:
+            return ir.LoadGlobalU16(source);
+        default:
+            return ir.LoadGlobalS16(source);
+        }
+    }()};
+    ir.WriteGlobal32(address(word(0x110), word(0x114)), value);
+
+    IR::Program program;
+    program.stage = Stage::Compute;
+    program.workgroup_size = {1, 1, 1};
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+    HostTranslateInfo host{};
+    host.min_ssbo_alignment = 16;
+    host.support_int64 = true;
+    NativeEnvironment env;
+    Optimization::GlobalMemoryToStorageBufferPass(env, program, host);
+    Optimization::CollectShaderInfoPass(env, program);
+    program.info.constant_buffer_descriptors = {{0, 1}};
+    REQUIRE(value.InstRecursive()->GetOpcode() == opcode);
+    REQUIRE(program.global_memory_route.contains(value.InstRecursive()) == routed);
+
+    Profile profile{};
+    profile.supported_spirv = 0x00010300;
+    profile.support_int64 = true;
+    profile.support_descriptor_aliasing = GENERATE(true, false);
+    profile.unified_descriptor_binding = true;
+    profile.min_ssbo_alignment = 16;
+    const std::vector<u32> code{Backend::SPIRV::EmitSPIRV(profile, program)};
+    Dump(code, "subword-" + std::to_string(static_cast<u32>(opcode)) +
+                   (routed ? "-routed" : "-any") +
+                   (profile.support_descriptor_aliasing ? "" : "-words"));
+
+    static constexpr u32 op_constant{43};
+    static constexpr u32 op_function{54};
+    static constexpr u32 op_function_call{57};
+    static constexpr u32 op_shift_left{196};
+    static constexpr u32 op_bitwise_and{199};
+    static constexpr u32 op_bit_field_s_extract{202};
+    static constexpr u32 op_bit_field_u_extract{203};
+    const bool is_signed{opcode == IR::Opcode::LoadGlobalS8 || opcode == IR::Opcode::LoadGlobalS16};
+    const bool is_byte{opcode == IR::Opcode::LoadGlobalU8 || opcode == IR::Opcode::LoadGlobalS8};
+    std::map<u32, std::vector<u32>> results;
+    std::set<u32> functions;
+    std::vector<u32> extracts;
+    for (size_t i = 5; i < code.size(); i += code[i] >> 16) {
+        const u32 op{code[i] & 0xffff};
+        const u32 length{code[i] >> 16};
+        if (op == op_constant || op == op_function_call || op == op_shift_left ||
+            op == op_bitwise_and || op == op_bit_field_s_extract || op == op_bit_field_u_extract) {
+            results[code[i + 2]] = {code.begin() + i, code.begin() + i + length};
+        }
+        if (op == op_function) {
+            functions.insert(code[i + 2]);
+        } else if (op == (is_signed ? op_bit_field_s_extract : op_bit_field_u_extract)) {
+            extracts.push_back(code[i + 2]);
+        }
+    }
+    const auto constant = [&](u32 id) {
+        const auto& instruction{results.at(id)};
+        REQUIRE((instruction[0] & 0xffff) == op_constant);
+        return instruction[3];
+    };
+    REQUIRE(extracts.size() == 1);
+    const auto& extract{results.at(extracts.front())};
+    CHECK(constant(extract[5]) == (is_byte ? 8 : 16));
+    // Eight bits for each byte the address is into its word
+    const auto& shift{results.at(extract[4])};
+    REQUIRE((shift[0] & 0xffff) == op_shift_left);
+    CHECK(constant(shift[4]) == 3);
+    const auto& byte{results.at(shift[3])};
+    REQUIRE((byte[0] & 0xffff) == op_bitwise_and);
+    CHECK(constant(byte[4]) == 3);
+    // The word comes from a function the module has, called with a word's address
+    const auto& load{results.at(extract[3])};
+    REQUIRE((load[0] & 0xffff) == op_function_call);
+    CHECK(functions.contains(load[3]));
+    const auto& aligned{results.at(load[4])};
+    REQUIRE((aligned[0] & 0xffff) == op_bitwise_and);
+    CHECK(constant(aligned[4]) == ~3U);
+}
+
 TEST_CASE("Selecting the buffer routes every access among all bound buffers",
           "[shader][global_memory_routes]") {
     Fixture fixture;
@@ -278,6 +391,132 @@ TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shade
     CHECK(searches.front().second.size() == 6);
     Dump(all_buffers, "single_candidate_all_buffers");
     Dump(single, "single_candidate_routed");
+}
+
+TEST_CASE("NVIDIA compute indexes one array of its storage buffers instead of a case per buffer",
+          "[shader][global_memory_routes]") {
+    static constexpr u32 op_capability{17};
+    static constexpr u32 op_type_array{28};
+    static constexpr u32 op_type_pointer{32};
+    static constexpr u32 op_constant{43};
+    static constexpr u32 op_variable{59};
+    static constexpr u32 op_decorate{71};
+    static constexpr u32 op_selection_merge{247};
+    static constexpr u32 op_branch_conditional{250};
+    static constexpr u32 op_switch{251};
+    static constexpr u32 storage_buffer_class{12};
+    static constexpr u32 decoration_binding{33};
+    static constexpr u32 decoration_non_uniform{5300};
+    static constexpr u32 storage_buffer_array_non_uniform_indexing{5308};
+    static constexpr u32 variable_pointers_storage_buffer{4441};
+    static constexpr u32 variable_pointers{4442};
+
+    Profile profile{};
+    profile.supported_spirv = 0x00010600;
+    profile.support_int64 = true;
+    profile.support_descriptor_aliasing = true;
+    profile.unified_descriptor_binding = true;
+    profile.min_ssbo_alignment = 16;
+    profile.select_global_memory_buffer = true;
+    HostTranslateInfo host{};
+    host.index_storage_buffer_array = true;
+
+    Fixture fixture;
+    Info& info{fixture.program.info};
+    Optimization::ChooseStorageBufferArray(fixture.program, host);
+    REQUIRE(info.storage_buffer_array);
+    const auto code{Vulkan::EmitComputeShader(profile, fixture.program, 0x1234)};
+    Dump(code, "storage_buffer_array");
+
+    std::map<u32, std::array<u32, 2>> pointers;
+    std::map<u32, u32> array_lengths;
+    std::map<u32, u32> constants;
+    std::map<u32, u32> bindings;
+    std::set<u32> capabilities;
+    std::vector<std::array<u32, 2>> buffers;
+    size_t switches{};
+    size_t misplaced_merges{};
+    size_t non_uniform{};
+    for (size_t i = 5; i < code.size(); i += code[i] >> 16) {
+        switch (code[i] & 0xffff) {
+        case op_capability:
+            capabilities.insert(code[i + 1]);
+            break;
+        case op_type_array:
+            array_lengths[code[i + 1]] = code[i + 3];
+            break;
+        case op_type_pointer:
+            pointers[code[i + 1]] = {code[i + 2], code[i + 3]};
+            break;
+        case op_constant:
+            constants[code[i + 2]] = code[i + 3];
+            break;
+        case op_variable:
+            if (code[i + 3] == storage_buffer_class) {
+                buffers.push_back({code[i + 1], code[i + 2]});
+            }
+            break;
+        case op_decorate:
+            if (code[i + 2] == decoration_binding) {
+                bindings[code[i + 1]] = code[i + 3];
+            }
+            non_uniform += code[i + 2] == decoration_non_uniform;
+            break;
+        case op_selection_merge:
+            // Anything between the merge and its branch crashes NVIDIA's SPIR-V reader
+            misplaced_merges += (code[i + (code[i] >> 16)] & 0xffff) != op_branch_conditional;
+            break;
+        case op_switch:
+            ++switches;
+            break;
+        default:
+            break;
+        }
+    }
+    CHECK(switches == 0);
+    CHECK(misplaced_merges == 0);
+    CHECK(non_uniform != 0);
+    CHECK(capabilities.contains(storage_buffer_array_non_uniform_indexing));
+    CHECK_FALSE(capabilities.contains(variable_pointers_storage_buffer));
+    CHECK_FALSE(capabilities.contains(variable_pointers));
+    // Every view of the buffers is an array of all three, after the constant buffer
+    REQUIRE_FALSE(buffers.empty());
+    for (const auto& [type, variable] : buffers) {
+        const u32 array{pointers.at(type)[1]};
+        REQUIRE(array_lengths.contains(array));
+        CHECK(constants.at(array_lengths.at(array)) == info.storage_buffers_descriptors.size());
+        CHECK(bindings.at(variable) == 1);
+    }
+}
+
+TEST_CASE("Only compute programs that can index their storage buffers use one array",
+          "[shader][global_memory_routes]") {
+    HostTranslateInfo host{};
+    const auto chosen = [&](auto&& change) {
+        Fixture fixture;
+        change(fixture.program);
+        Optimization::ChooseStorageBufferArray(fixture.program, host);
+        return fixture.program.info.storage_buffer_array;
+    };
+    CHECK_FALSE(chosen([](IR::Program&) {}));
+    host.index_storage_buffer_array = true;
+    CHECK(chosen([](IR::Program&) {}));
+    CHECK_FALSE(chosen([](IR::Program& program) { program.stage = Stage::Fragment; }));
+    CHECK_FALSE(chosen([](IR::Program& program) { program.stage = Stage::Mesh; }));
+    CHECK_FALSE(chosen([](IR::Program& program) { program.info.uses_global_memory = false; }));
+    CHECK_FALSE(chosen([](IR::Program& program) { program.info.uses_atomic_f32_add = true; }));
+    CHECK_FALSE(chosen(
+        [](IR::Program& program) { program.info.storage_buffers_descriptors.resize(1); }));
+    // The programs of #619 keep the routing NVIDIA's Linux driver is known to run
+    const auto kept = [&](u64 hash) {
+        Fixture fixture;
+        Optimization::ChooseStorageBufferArray(fixture.program, host);
+        Vulkan::KeepKnownRouting(fixture.program, hash);
+        return fixture.program.info.storage_buffer_array;
+    };
+    CHECK_FALSE(kept(0xf98012dc9a4465ff));
+    CHECK_FALSE(kept(0xe78efceda31f97a8));
+    CHECK(kept(0x1234));
 }
 
 TEST_CASE("Task and mesh programs search the bound buffers inline",

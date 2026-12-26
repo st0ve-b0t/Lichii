@@ -253,8 +253,8 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
       command_pool{std::make_unique<CommandPool>(*master_semaphore, device)},
       upload_batch{std::make_unique<UploadBatch>()} {
 
-    // The submission timestamps also feed the performance overlay's GPU % and bug reports, so they
-    // exist without EDEN_DKB_FRAME_TRACE.
+    // The submission timestamps also feed the performance overlay's GPU %, so they exist
+    // without EDEN_DKB_FRAME_TRACE; nothing is written to them until a sample is asked for.
     const auto physical = device.GetPhysical();
     trace_timestamp_bits =
         physical.GetQueueFamilyProperties()[device.GetGraphicsFamily()].timestampValidBits;
@@ -531,15 +531,12 @@ Scheduler::FrameMark Scheduler::NextFrameMark() {
     if (Common::DkbFrameTrace::Enabled() || VideoCommon::GpuPassTable::Enabled()) {
         return FrameMark::Both;
     }
-    if (gpu_busy_started) {
-        gpu_busy_started = false;
-        return FrameMark::End;
-    }
-    if (!trace_query_pool || !gpu_busy_rate.Ready(std::chrono::steady_clock::now())) {
+    u32 marks = gpu_busy_marks.load(std::memory_order_relaxed);
+    if (marks == 0 ||
+        !gpu_busy_marks.compare_exchange_strong(marks, marks - 1, std::memory_order_relaxed)) {
         return FrameMark::None;
     }
-    gpu_busy_started = true;
-    return FrameMark::Start;
+    return marks == 2 ? FrameMark::Start : FrameMark::End;
 }
 
 void Scheduler::MarkFrameEnd(u64 frame, FrameMark mark) {

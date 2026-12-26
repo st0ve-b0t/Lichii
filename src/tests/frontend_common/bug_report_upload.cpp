@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -611,29 +613,52 @@ TEST_CASE("A cancel that can't be saved is not undone by a save already running"
     const auto options = setup.Options(server.Url());
     const auto record = options.directory / "lichii-bug-test.json";
     const auto partial = options.directory / "lichii-bug-test.json.partial";
+    int pipe = -1;
     server.fail = [&](const httplib::Request& request, httplib::Response& response) {
-        if (request.method == "DELETE") {
-            FakeServer::Refuse(response, 503, "not_accepting");
-            return true;
-        }
-        // Saving the new ID waits until something reads this pipe.
+        // The new ID is saved into this pipe, which is too small for the record. The save can't end
+        // before the test has read all of it.
         if (request.method == "POST" && request.path == "/v1/reports") {
             mkfifo(partial.c_str(), 0600);
+            pipe = open(partial.c_str(), O_RDONLY | O_NONBLOCK);
+            return false;
         }
-        return false;
+        // Nothing else is accepted, so the report is never sent before a late cancel.
+        FakeServer::Refuse(response, 503, "not_accepting");
+        return true;
     };
     Updates updates;
     BugReports::Queue queue{options, updates.Listener()};
-    queue.Add(setup.zip, setup.Summary());
+    auto summary = setup.Summary();
+    summary["padding"] = std::string(300'000, 'x');
+    queue.Add(setup.zip, summary);
     REQUIRE(server.WaitCount("POST /v1/reports", 1));
-    std::this_thread::sleep_for(200ms);
+
+    const auto until = std::chrono::steady_clock::now() + 20s;
+    const auto wait_read = [&](auto done) {
+        std::array<char, 4096> part;
+        while (!done(read(pipe, part.data(), part.size()))) {
+            if (std::chrono::steady_clock::now() > until) {
+                return false;
+            }
+            std::this_thread::sleep_for(100us);
+        }
+        return true;
+    };
+    const bool save_began = wait_read([](ssize_t size) { return size > 0; });
     std::filesystem::create_directories(options.directory / "lichii-bug-test.json.cancelled" / "x");
-    std::thread cancel{[&] { queue.Cancel(setup.zip); }};
-    std::this_thread::sleep_for(200ms);
-    const int pipe = open(partial.c_str(), O_RDONLY | O_NONBLOCK);
-    cancel.join();
-    const bool deleted = server.WaitCount("DELETE /v1/reports/LR-7K3M-0001", 1);
+    auto cancel = std::async(std::launch::async, [&] { queue.Cancel(setup.zip); });
+    // Cancel waits for the save. One that doesn't gets the time to end first.
+    cancel.wait_for(200ms);
+    const bool save_ended = wait_read([](ssize_t size) { return size == 0; });
+    // After a timeout, a save that still runs fails at the closed pipe, and none opens it again.
+    if (!save_ended) {
+        std::filesystem::remove(partial);
+    }
     close(pipe);
+    cancel.get();
+    const bool deleted = server.WaitCount("DELETE /v1/reports/LR-7K3M-0001", 1);
+    REQUIRE(save_began);
+    REQUIRE(save_ended);
     REQUIRE(deleted);
     REQUIRE_FALSE(std::filesystem::exists(record));
     REQUIRE(std::filesystem::exists(setup.zip));
@@ -680,6 +705,26 @@ TEST_CASE("An automatic report is sent once a day and can be deleted",
     REQUIRE(BugReports::DeleteSentReport(server.Url(), options.directory, sent->id));
     REQUIRE(server.reports.empty());
     REQUIRE(BugReports::SentReports(options.directory).empty());
+}
+
+TEST_CASE("An earlier yes sends no memory or graphics numbers before the player was told",
+          "[frontend_common][report_upload][privacy]") {
+    const Setup setup;
+    const json numbers{{"pc_left_mib", 430}, {"refused_graphics_kib", 65536}};
+    const json start{{"error", "VK_ERROR_INITIALIZATION_FAILED"}, {"cards", 0}};
+    for (const bool told : {false, true}) {
+        FakeServer server;
+        Updates updates;
+        auto options = setup.Options(server.Url());
+        options.directory /= told ? "told" : "not told";
+        BugReports::Queue queue{options, updates.Listener()};
+        auto report = Crash();
+        report.body["memory"] = numbers;
+        report.body["graphics_start"] = start;
+        queue.AddAutomatic(BugReports::Sendable(report, told));
+        REQUIRE(updates.Wait(State::Sent));
+        CHECK(server.last_summary == (told ? report : Crash()).body);
+    }
 }
 
 TEST_CASE("An automatic report waits from its first failure", "[frontend_common][report_upload]") {

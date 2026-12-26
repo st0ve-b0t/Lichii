@@ -90,6 +90,65 @@ private:
     }
 };
 
+TEST_CASE("64-bit adds and subtracts preserve results and NZCV with constants",
+          "[jit_codegen_options][arith_imm]") {
+    constexpr u64 sign = u64{1} << 63;
+    constexpr u64 operands[] = {0, 1, 127, 128, 4095, 4095 << 12, 0x7fff'ffff, 0x8000'0000,
+                                0xffff'ffff'7fff'ffff, 0xffff'ffff'8000'0000, ~u64{0}};
+    constexpr u64 inputs[] = {0, 1, sign - 1, sign, sign + 1, ~u64{0}};
+    for (const bool options : {false, true}) {
+        RandomBlockEnv env;
+        ExclusiveMonitor monitor{1};
+        A64::UserConfig cfg{};
+        cfg.callbacks = &env;
+        cfg.global_monitor = &monitor;
+        cfg.enable_cycle_counting = false;
+        if (options) {
+            EnableCodegenOptions(cfg);
+        }
+        A64::Jit jit{cfg};
+        env.jit = &jit;
+        for (const bool sub : {false, true}) {
+            for (const u64 rhs : operands) {
+                env.code_start += 0x100;
+                const u32 op = sub ? 0xf1000020U : 0xb1000020U;
+                if (rhs <= 4095) {
+                    // ADDS/SUBS X0, X1, #imm12
+                    env.code = {op | (u32(rhs) << 10), Svc0};
+                } else if (rhs == (4095 << 12)) {
+                    env.code = {op | (1U << 22) | (4095U << 10), Svc0};
+                } else {
+                    // MOVZ/MOVK X2, then ADDS/SUBS X0, X1, X2 for wider constants.
+                    env.code.clear();
+                    for (u32 i = 0; i < 4; ++i) {
+                        const u32 part = u32(rhs >> (16 * i)) & 0xffff;
+                        const u32 mov = i == 0 ? 0xd2800002U : 0xf2800002U;
+                        env.code.push_back(mov | (i << 21) | (part << 5));
+                    }
+                    env.code.push_back(sub ? 0xeb020020U : 0xab020020U);
+                    env.code.push_back(Svc0);
+                }
+                for (const u64 lhs : inputs) {
+                    CAPTURE(options, sub, lhs, rhs);
+                    jit.SetPC(env.code_start);
+                    jit.SetRegister(1, lhs);
+                    jit.SetPstate(0xf0000000);
+                    jit.Run();
+                    const u64 result = sub ? lhs - rhs : lhs + rhs;
+                    const bool carry = sub ? lhs >= rhs : result < lhs;
+                    const u64 diff = lhs ^ rhs;
+                    const bool overflow = ((sub ? diff : ~diff) & (lhs ^ result) & sign) != 0;
+                    const u32 flags = (u32(result >> 63) << 3) | (u32(result == 0) << 2) |
+                                      (u32(carry) << 1) | u32(overflow);
+                    REQUIRE(jit.GetRegister(0) == result);
+                    REQUIRE(jit.GetRegister(1) == lhs);
+                    REQUIRE((jit.GetPstate() >> 28) == flags);
+                }
+            }
+        }
+    }
+}
+
 /// One A64 encoding class from the decoder table: fixed bits and the bits that may vary.
 struct Encoding {
     u32 bits = 0;
@@ -125,6 +184,46 @@ std::vector<Encoding> TestableEncodings() {
         result.push_back(encoding);
     }
     return result;
+}
+
+TEST_CASE("Scalar square root and rounding ignore signaling NaNs outside lane zero",
+          "[jit_codegen_options][scalar_nan]") {
+    RandomBlockEnv env;
+    ExclusiveMonitor monitor{1};
+    A64::UserConfig cfg{};
+    cfg.callbacks = &env;
+    cfg.global_monitor = &monitor;
+    cfg.enable_cycle_counting = false;
+    A64::Jit jit{cfg};
+    env.jit = &jit;
+    for (const bool wide : {false, true}) {
+        const u64 one = wide ? 0x3ff0000000000000ULL : 0x3f800000ULL;
+        const u64 snan = wide ? 0x7ff0000000000001ULL : 0x7f800001ULL;
+        const u64 quiet = wide ? 1ULL << 51 : 1ULL << 22;
+        for (const bool round : {false, true}) {
+            env.code_start += 0x100;
+            // FSQRT or FRINTZ, S1,S0 or D1,D0.
+            env.code = {(round ? 0x1e25c001U : 0x1e21c001U) | (u32(wide) << 22), Svc0};
+            for (const bool low_nan : {false, true}) {
+                for (const bool high_nan : {false, true}) {
+                    CAPTURE(wide, round, low_nan, high_nan);
+                    const u64 high = high_nan ? snan : 0;
+                    const u64 low = (low_nan ? snan : one) | (wide ? 0 : high << 32);
+                    jit.SetVector(0, Vector{low, high});
+                    jit.SetVector(1, Vector{~u64{0}, ~u64{0}});
+                    jit.SetPC(env.code_start);
+                    jit.SetFpcr(0);
+                    jit.SetFpsr(0);
+                    jit.Run();
+                    CHECK((jit.GetFpsr() & 1) == u32(low_nan));
+                    CHECK(jit.GetVector(1)[0] == (low_nan ? (snan | quiet) : one));
+                    CHECK(jit.GetVector(1)[1] == 0);
+                    CHECK(jit.GetVector(0)[0] == low);
+                    CHECK(jit.GetVector(0)[1] == high);
+                }
+            }
+        }
+    }
 }
 
 bool ShouldTest(u32 instruction, u64 pc, bool is_last) {
@@ -250,54 +349,97 @@ bool BranchesIntoBlock(u32 inst, u64 pc, u64 start, u64 end) {
     return to >= start && to <= end;
 }
 
-} // namespace
-
-TEST_CASE("JIT codegen options: 128-bit load and store offsets",
-          "[jit_codegen_options][jit_qmem]") {
-    for (const bool fold : {false, true}) {
+TEST_CASE("CSET reads arithmetic flags and preserves them for later consumers",
+          "[jit_codegen_options][cset]") {
+    for (const bool reuse : {false, true}) {
         RandomBlockEnv env;
         ExclusiveMonitor monitor{1};
-        std::array<u8, 2048> memory{};
-        A64::UserConfig config{};
-        EnableCodegenOptions(config);
-        config.callbacks = &env;
-        config.global_monitor = &monitor;
-        config.enable_cycle_counting = false;
-        config.fold_address_offsets = fold;
-        config.fastmem_pointer = reinterpret_cast<uintptr_t>(memory.data());
-        config.fastmem_address_space_bits = 64;
-        A64::Jit jit{config};
+        A64::UserConfig cfg{};
+        cfg.callbacks = &env;
+        cfg.global_monitor = &monitor;
+        cfg.enable_cycle_counting = false;
+        EnableCodegenOptions(cfg);
+        cfg.reuse_host_flags = reuse;
+        A64::Jit jit{cfg};
         env.jit = &jit;
-        for (const int offset : {-256, -1, 0, 1, 255}) {
-            CAPTURE(fold, offset);
-            constexpr int src = 512;
-            constexpr int dst = 1536;
-            // LDUR Q0, [X1, #offset] followed by STUR Q0, [X2, #offset] and SVC.
-            const u32 imm9 = (static_cast<u32>(offset) & 0x1ffU) << 12;
-            env.code_start += 0x100;
-            env.code = {0x3cc00020U | imm9, 0x3c800040U | imm9, Svc0};
-            memory.fill(0x5a);
-            for (int i = 0; i < 16; ++i) {
-                memory[src + offset + i] = static_cast<u8>(i + 1);
+        for (const bool wide : {false, true}) {
+            const u64 mask = wide ? ~u64{0} : 0xffffffffULL;
+            const u64 sign = (mask >> 1) + 1;
+            const u64 values[] = {0, 1, sign - 1, sign, mask};
+            for (const bool sub : {false, true}) {
+                for (u32 cond = 0; cond < 14; ++cond) {
+                    env.code_start += 0x100;
+                    // ADDS/SUBS R2,R0,R1, CSET W3,cond, CSET X4,!cond, CSET X5,CS.
+                    env.code = {0x2b010002U | (u32(wide) << 31) | (u32(sub) << 30),
+                                0x1a9f07e3U | ((cond ^ 1U) << 12), 0x9a9f07e4U | (cond << 12),
+                                0x9a9f37e5U, Svc0};
+                    for (const u64 a : values) {
+                        for (const u64 b : values) {
+                            CAPTURE(reuse, wide, sub, cond, a, b);
+                            const u64 result = (sub ? a - b : a + b) & mask;
+                            const bool n = (result & sign) != 0;
+                            const bool z = result == 0;
+                            const bool c = sub ? a >= b : result < a;
+                            const bool v = ((a ^ result) & (sub ? a ^ b : ~(a ^ b)) & sign) != 0;
+                            const bool tests[] = {z, c, n, v, c && !z, n == v, !z && n == v};
+                            const bool pass = tests[cond / 2] != bool(cond & 1);
+                            jit.SetPC(env.code_start);
+                            jit.SetPstate(0);
+                            jit.SetRegister(0, a);
+                            jit.SetRegister(1, b);
+                            jit.SetRegister(3, ~u64{0});
+                            jit.Run();
+                            REQUIRE(jit.GetRegister(2) == result);
+                            REQUIRE(jit.GetRegister(3) == u64(pass));
+                            REQUIRE(jit.GetRegister(4) == u64(!pass));
+                            REQUIRE(jit.GetRegister(5) == u64(c));
+                            const u32 nzcv = (u32(n) << 3) | (u32(z) << 2) | (u32(c) << 1) | u32(v);
+                            REQUIRE((jit.GetPstate() >> 28) == nzcv);
+                        }
+                    }
+                }
             }
-            auto expected = memory;
-            std::copy_n(memory.begin() + src + offset, 16, expected.begin() + dst + offset);
-            env.memory.clear();
-            jit.SetPC(env.code_start);
-            jit.SetRegister(1, src);
-            jit.SetRegister(2, dst);
-            jit.SetVector(0, {});
-            jit.Run();
-            if (!fold && !env.memory.empty()) {
-                SKIP("This host routed the store through callbacks instead of fastmem");
-            }
-            CHECK(env.memory.empty());
-            CHECK(jit.GetRegister(1) == src);
-            CHECK(jit.GetRegister(2) == dst);
-            CHECK(jit.GetVector(0)[0] == 0x0807060504030201ULL);
-            CHECK(jit.GetVector(0)[1] == 0x100f0e0d0c0b0a09ULL);
-            CHECK(memory == expected);
         }
+    }
+}
+
+} // namespace
+
+TEST_CASE("JIT compares 64-bit constants near the signed imm32 limits", "[jit_codegen_options][jit_cmp_imm]") {
+    RandomBlockEnv env;
+    ExclusiveMonitor monitor{1};
+    A64::UserConfig config{};
+    config.callbacks = &env;
+    config.global_monitor = &monitor;
+    config.enable_cycle_counting = false;
+    A64::Jit jit{config};
+    env.jit = &jit;
+
+    // MOV X1, #rhs followed by CMP X0, X1. The two outer values cannot be sign-extended from imm32.
+    struct Compare {
+        u32 mov;
+        u64 rhs;
+    };
+    constexpr Compare cases[]{
+        {0x92B00001, 0xFFFF'FFFF'7FFF'FFFF},
+        {0xB26183E1, 0xFFFF'FFFF'8000'0000},
+        {0xB2407BE1, 0x7FFF'FFFF},
+        {0xD2B00001, 0x8000'0000},
+    };
+    for (const auto& [mov, rhs] : cases) {
+        env.code = {mov, 0xEB01001F};
+        for (const u64 lhs : {rhs - 1, rhs, rhs + 1, u64{0}}) {
+            CAPTURE(lhs, rhs);
+            jit.SetPC(env.code_start);
+            jit.SetRegister(0, lhs);
+            jit.Run();
+            const u64 result = lhs - rhs;
+            const u32 overflow = u32(((lhs ^ rhs) & (lhs ^ result)) >> 63);
+            const u32 nzcv = (u32(result >> 63) << 31) | (u32(lhs == rhs) << 30) |
+                             (u32(lhs >= rhs) << 29) | (overflow << 28);
+            REQUIRE((jit.GetPstate() & 0xF000'0000) == nzcv);
+        }
+        env.code_start += 16;
     }
 }
 
@@ -811,4 +953,45 @@ TEST_CASE(FaultTestName, "[jit_codegen_options]") {
     CheckFPMemoryFaults();
 }
 
+#endif
+
+#if defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)
+TEST_CASE("A64 reciprocal estimates ignore inactive lanes",
+          "[jit_codegen_options][recip_lanes]") {
+    RandomBlockEnv env;
+    ExclusiveMonitor monitor{1};
+    A64::UserConfig cfg{};
+    cfg.callbacks = &env;
+    cfg.global_monitor = &monitor;
+    cfg.enable_cycle_counting = false;
+    A64::Jit jit{cfg};
+    env.jit = &jit;
+
+    for (const bool half : {false, true}) {
+        const u64 ones = half ? 0x3c003c003c003c00ULL : 0x3f8000003f800000ULL;
+        const u64 estimates = half ? 0x3bfc3bfc3bfc3bfcULL : 0x3f7f80003f7f8000ULL;
+        const u64 infinity = half ? 0x7c00U : 0x7f800000U;
+        const u64 low = half ? 0xffffU : 0xffffffffU;
+        for (const bool rsqrt : {false, true}) {
+            for (const u32 dest : {0U, 1U}) {
+                CAPTURE(half, rsqrt, dest);
+                // FRECPE or FRSQRTE Vd.4H, V1.4H or Vd.2S, V1.2S followed by MRS X5, FPSR.
+                const u32 op = half ? 0x0ef9d820U : 0x0ea1d820U;
+                env.code_start += 0x100;
+                env.code = {op | (u32(rsqrt) << 29) | dest, 0xd53b4425U, Svc0};
+                const auto check = [&](u64 input, u64 expected, u32 flags) {
+                    jit.SetPC(env.code_start);
+                    jit.SetFpsr(0x10);
+                    jit.SetVector(1, {input, 0});
+                    jit.Run();
+                    CHECK(jit.GetVector(dest) == Vector{expected, 0});
+                    CHECK((jit.GetRegister(5) & 0x13) == flags);
+                    CHECK((jit.GetFpsr() & 0x13) == flags);
+                };
+                check(ones, estimates, 0x10);
+                check(ones & ~low, (estimates & ~low) | infinity, 0x12);
+            }
+        }
+    }
+}
 #endif

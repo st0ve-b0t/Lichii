@@ -4,6 +4,8 @@
 #pragma once
 
 #include <array>
+#include <string>
+#include <type_traits>
 #include <vector>
 #include "common/common_types.h"
 
@@ -121,6 +123,17 @@ Packet& Packet::Read(std::vector<T>& out_data) {
     // First extract the size
     u32 size = 0;
     Read(size);
+
+    // Don't allocate for more elements than the rest of the packet can hold. A string takes at least
+    // its length on the wire. read_pos can be past the end after IgnoreBytes on a short packet.
+    static_assert(std::is_arithmetic_v<T> || std::is_same_v<T, std::string>);
+    constexpr std::size_t min_wire_size = std::is_arithmetic_v<T> ? sizeof(T) : sizeof(u32);
+    const std::size_t remaining = read_pos < data.size() ? data.size() - read_pos : 0;
+    if (size > remaining / min_wire_size) {
+        is_valid = false;
+        out_data.clear();
+        return *this;
+    }
     out_data.resize(size);
 
     // Then extract the data

@@ -78,8 +78,9 @@ frame, and with it in play the bypass applies only inside a park. `TryOcarinaUps
 upscaler after four declines in a row, for 30 frames, because the guest's network dispatch is the
 only route back to it — skipping that too would end its attempts for good. It is logged when the
 reason changes and every 120th repeat. Temporal upscaling is not in play when the setting is off,
-when the backend resolves to `Native` (no FSR 3.1 support on the device), or once an evaluation has
-failed and latched: nothing clears that latch, so the bypass applies on every frame from then on. A
+when the backend resolves to `Native` (no FSR 3.1 support on the device, or a resolution setting
+other than 1x, whose rescaled scene the upscaler never takes), or once an evaluation has failed and
+latched: nothing clears that latch, so the bypass applies on every frame from then on. A
 GPU where the upscaler declines every draw therefore keeps the frame it had with the setting off
 rather than the one with a network paying for an upscale that never happens.
 

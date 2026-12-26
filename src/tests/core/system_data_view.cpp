@@ -21,6 +21,7 @@
 
 #include "common/hex_util.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/constants.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/errors.h"
@@ -60,6 +61,7 @@
 #include "core/hle/service/system_data_view.h"
 #include "core/loader/deconstructed_rom_directory.h"
 #include "core/reporter.h"
+#include "tests/common/restore_eden_path.h"
 #include "tests/audio_core/sysmix_test_context.h"
 
 namespace {

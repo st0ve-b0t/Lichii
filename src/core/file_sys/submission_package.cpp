@@ -307,6 +307,10 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
             ncas[cnmt.GetTitleID()][{cnmt.GetType(), ContentRecordType::Meta}] = nca;
 
             for (const auto& rec : cnmt.GetContentRecords()) {
+                if (rec.type >= ContentRecordType::Count) {
+                    continue;
+                }
+
                 const auto id_string = Common::HexToString(rec.nca_id, false);
                 auto next_file = GetNCAFileById(rec.nca_id);
 

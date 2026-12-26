@@ -133,8 +133,8 @@ struct Span {
 /// The waits of a kind that ended since begin_ns, oldest first.
 [[nodiscard]] std::vector<Span> DisplayWaitsSince(DisplayWait wait, s64 begin_ns);
 
-/// A frame the host GPU was timed for, about one a second: from begin_ns to end_ns, of which the
-/// GPU worked busy_ns.
+/// A frame the host GPU was timed for, on request: from begin_ns to end_ns, of which the GPU
+/// worked busy_ns.
 struct GpuSample {
     s64 begin_ns;
     s64 end_ns;

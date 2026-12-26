@@ -42,6 +42,8 @@ Run `./build/bin/eden-cli -c <path to your config file (see logs where you run E
 
 - `target remote localhost:6543`
 
+Only programs on the same PC can connect. To debug from another one, also turn on **Allow connections from the network** below GDB stub (in the config file, `gdbstub_allow_network\default=false` and `gdbstub_allow_network=true` under `[Debugging]`). The stub has no password: anyone on your network can then read and change the game's memory and stop the game.
+
 Type `c` (for continue) and then if it crashes just do a `bt` (backtrace) and `layout asm`
 
 ### gdb cheatsheet

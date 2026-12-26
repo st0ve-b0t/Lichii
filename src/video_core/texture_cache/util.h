@@ -49,6 +49,9 @@ struct OverlapResult {
 
 [[nodiscard]] u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;
 
+/// False for a BCn, ETC2 or EAC image whose decoded texels CalculateConvertedSizeBytes can't count.
+[[nodiscard]] bool ConvertedSizeFits(const ImageInfo& info) noexcept;
+
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;
 
@@ -209,6 +212,10 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
 /// takes the same guest memory with the same layout.
 [[nodiscard]] bool IsPaddedWidth(const ImageInfo& info, u32 width) noexcept;
 
+/// Whether two block-linear 2D images of one level and layer differ in the length of their rows in
+/// guest memory, and in nothing else but their height: a resized target, not a padded one.
+[[nodiscard]] bool IsResizedTarget(const ImageInfo& lhs, const ImageInfo& rhs) noexcept;
+
 /// Whether a block-linear 2D image is wider than tall by padding only.
 [[nodiscard]] bool IsPaddedSquare(const ImageInfo& info) noexcept;
 
@@ -256,6 +263,9 @@ struct RenderTargetClip {
 [[nodiscard]] bool IsSubresource(const ImageInfo& candidate, const ImageBase& image,
                                  GPUVAddr candidate_addr, RelaxedOptions options, bool broken_views,
                                  bool native_bgr);
+
+/// How loosely two images over the same memory have to match to be aliases.
+[[nodiscard]] RelaxedOptions AliasOptions(const ImageInfo& lhs, const ImageInfo& rhs) noexcept;
 
 [[nodiscard]] bool IsSubCopy(const ImageInfo& candidate, const ImageBase& image,
                              GPUVAddr candidate_addr);

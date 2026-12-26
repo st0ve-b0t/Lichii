@@ -353,21 +353,16 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
 #undef X
 }
 
-namespace {
-bool IsMemoryError(VkResult result) {
-    return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
-}
-} // Anonymous namespace
-
-Exception::Exception(VkResult result_) : result{result_} {
+Exception::Exception(VkResult result_, Common::MemoryNumbers::Refused refused) : result{result_} {
     if (IsMemoryError(result)) {
-        Common::CrashRecord::SetOutOfMemory(true);
+        Common::CrashRecord::SetOutOfMemory(refused);
+        Common::MemoryNumbers::NoteRefused(refused);
     }
 }
 
 Exception::~Exception() {
     if (IsMemoryError(result)) {
-        Common::CrashRecord::SetOutOfMemory(false);
+        Common::CrashRecord::SetOutOfMemory(std::nullopt);
     }
 }
 

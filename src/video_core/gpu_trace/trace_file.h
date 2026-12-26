@@ -159,7 +159,8 @@ struct MemoryRecord {
 
 /// Followed by u64 GPFIFO entries[entry_count], u32 prefetch words[prefetch_count], u32
 /// submitted_offsets[offset_count], u32 submitted words[word_count] and u32
-/// deferred_entries[deferred_count] (entries whose words weren't copied at submit).
+/// deferred_entries[deferred_count] (entries whose words weren't copied at submit), then
+/// GateValueRecord[gate_count] (0 in older traces).
 struct SubmitRecord {
     s32 channel;
     u32 entry_count;
@@ -167,7 +168,14 @@ struct SubmitRecord {
     u32 offset_count;
     u64 word_count;
     u32 deferred_count;
-    u32 padding{};
+    u32 gate_count{};
+};
+
+/// CommandList::GateValue: what a semaphore word held just before the list was copied.
+struct GateValueRecord {
+    u32 address_low;
+    u32 address_high;
+    u32 value;
 };
 
 struct PresentLayer {

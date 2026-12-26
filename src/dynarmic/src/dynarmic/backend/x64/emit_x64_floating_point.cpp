@@ -152,8 +152,13 @@ SharedLabel ProcessNaN(BlockOfCode& code, EmitContext& ctx, Xbyak::Xmm a) {
 
 template<size_t fsize>
 void PostProcessNaN(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm tmp) {
-    code.movaps(tmp, result);
-    FCODE(cmpunordp)(tmp, tmp);
+    // A packed comparison would raise invalid for a signaling NaN in an unused lane.
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        FCODE(vcmpunords)(tmp, result, result);
+    } else {
+        code.movaps(tmp, result);
+        FCODE(cmpunords)(tmp, tmp);
+    }
     ICODE(psll)(tmp, int(fsize - 1));
     code.xorps(result, tmp);
 }

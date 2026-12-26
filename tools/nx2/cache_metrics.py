@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Shader cache and stutter metrics from Lichii logs.
 
-  cache_metrics.py parse <log> [--session N] [--start-s S] [--end-s S]
+  cache_metrics.py parse <log> [--session N] [--start-s S] [--end-s S] [--top N]
   cache_metrics.py compare --a <log|json>... --b <log|json>... [--label-a A] [--label-b B]
 
 parse prints one JSON object per log. The numbers come from the EDEN_NX2_STUTTER_TRACE=1 lines
@@ -10,6 +10,9 @@ parse prints one JSON object per log. The numbers come from the EDEN_NX2_STUTTER
 lines (Total Pipeline Count, Shader precache, Runtime pipelines in the last 10 s, DKB renderer),
 and every metric names its source. compare prints a markdown table of the mean, min and max of
 repeated runs of A and B and the difference of the means.
+
+Use --top N to include the N slowest traced frames in the selected window. Details come
+from Nx2StutterDetail lines when available. Frames without an Nx2Stutter line are omitted.
 
 Standard library only.
 """
@@ -137,7 +140,7 @@ def round_or_none(value, digits=3):
     return None if value is None else round(value, digits)
 
 
-def analyze(lines, start_s=None, end_s=None):
+def analyze(lines, start_s=None, end_s=None, top=0):
     """Metrics of one session. start_s/end_s (log seconds) bound the frame and stutter stats;
     by default they run from the first presented frame to the end of the log."""
     markers = {}
@@ -153,6 +156,7 @@ def analyze(lines, start_s=None, end_s=None):
     driver_build_times = {"boot": None, "prebuild": None}
     summaries = []
     stutters = []
+    details = {}
     for line in lines:
         text = line.text
         if "Nx2" in text:
@@ -167,6 +171,12 @@ def analyze(lines, start_s=None, end_s=None):
                 values["t"] = line.t
                 if "cache_bytes" in values:
                     summaries.append(values)
+                continue
+            if top and "Nx2StutterDetail " in text:
+                match = re.search(r"Nx2StutterDetail frame=(\d+) ms=[\d.]+ zones=(.*?) "
+                                  r"sites=(.*?) long=(.*)$", text)
+                if match:
+                    details[int(match[1])] = dict(zip(("zones", "sites", "long"), match.groups()[1:]))
                 continue
             if "Nx2Stutter " in text:
                 values = fields(text[text.index("Nx2Stutter "):])
@@ -369,8 +379,24 @@ def analyze(lines, start_s=None, end_s=None):
                                                           "400) or 100 ms")
 
     # Every frame over 33 ms has its own line: exact counts and causes in the window.
+    in_window = [s for s in stutters if window_start <= s["t"] <= window_end]
+    if top:
+        ranked = sorted(in_window, key=lambda s: float(s["ms"]), reverse=True)
+
+        def frame_builds(value):
+            try:
+                return pairs(value)
+            except ValueError:
+                # A log can end partway through the last build count.
+                return None
+
+        result["top_stutters"] = [
+            {"frame": s.get("frame"), "time_s": s["t"], "ms": s["ms"],
+             "cause": s.get("cause", "other"), "busy": s.get("busy"),
+             "builds": frame_builds(s["builds"]), "detail": details.get(s.get("frame"))}
+            for s in ranked[:top]
+        ]
     if summaries or stutters:
-        in_window = [s for s in stutters if window_start <= s["t"] <= window_end]
         # Each line is a frame over 33 ms; its ms is rounded, so 33.04 ms reads as 33.0.
         result["frames_over_33ms"] = len(in_window)
         result["frames_over_100ms"] = sum(1 for s in in_window if float(s["ms"]) > 100.0)
@@ -397,12 +423,12 @@ def analyze(lines, start_s=None, end_s=None):
     return result
 
 
-def parse_log(path, session=None, start_s=None, end_s=None):
+def parse_log(path, session=None, start_s=None, end_s=None, top=0):
     sessions = split_sessions(read_lines(path))
     if not sessions:
         raise ValueError(f"{path}: empty log")
     index = len(sessions) - 1 if session is None else session
-    result = analyze(sessions[index], start_s, end_s)
+    result = analyze(sessions[index], start_s, end_s, top)
     result["log"] = str(path)
     result["session"] = index
     result["sessions"] = len(sessions)
@@ -477,6 +503,7 @@ def main(argv=None):
     parse.add_argument("--session", type=int, help="session index (default: the last)")
     parse.add_argument("--start-s", type=float, help="window start, log seconds")
     parse.add_argument("--end-s", type=float, help="window end, log seconds")
+    parse.add_argument("--top", type=int, default=0, help="include N slowest traced frames")
     diff = commands.add_parser("compare", help="markdown table of A against B")
     diff.add_argument("--a", nargs="+", required=True)
     diff.add_argument("--b", nargs="+", required=True)
@@ -484,7 +511,9 @@ def main(argv=None):
     diff.add_argument("--label-b", default="B")
     args = parser.parse_args(argv)
     if args.command == "parse":
-        result = parse_log(args.log, args.session, args.start_s, args.end_s)
+        if args.top < 0:
+            parser.error("--top must be nonnegative")
+        result = parse_log(args.log, args.session, args.start_s, args.end_s, args.top)
         json.dump(result, sys.stdout, indent=1)
         sys.stdout.write("\n")
         return 0

@@ -4,6 +4,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <utility>
+
+#include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -246,6 +249,13 @@ KPhysicalAddress KMemoryManager::AllocateAndOpenContinuous(size_t num_pages, siz
         return 0;
     }
 
+    // Windows commits the pages here: out of commit, the allocation fails instead of the access.
+    if (!this->HasCommitRoom(this->UncommittedBytes(allocated_block, num_pages)) ||
+        !this->MarkUsed(allocated_block, num_pages)) {
+        chosen_manager->Free(allocated_block, num_pages);
+        return 0;
+    }
+
     // Maintain the optimized memory bitmap, if we should.
     if (m_has_optimized_process[static_cast<size_t>(pool)]) {
         chosen_manager->TrackUnoptimizedAllocation(m_system.Kernel(), allocated_block, num_pages);
@@ -253,14 +263,22 @@ KPhysicalAddress KMemoryManager::AllocateAndOpenContinuous(size_t num_pages, siz
 
     // Open the first reference to the pages.
     chosen_manager->OpenFirst(allocated_block, num_pages);
-    this->MarkUsed(allocated_block, num_pages);
 
     return allocated_block;
 }
 
-void KMemoryManager::MarkUsed(KPhysicalAddress address, size_t num_pages) {
-    m_system.DeviceMemory().buffer.MarkUsed(GetInteger(address) - Core::DramMemoryMap::Base,
-                                            num_pages * PageSize);
+bool KMemoryManager::MarkUsed(KPhysicalAddress address, size_t num_pages) {
+    return m_system.DeviceMemory().buffer.MarkUsed(GetInteger(address) - Core::DramMemoryMap::Base,
+                                                   num_pages * PageSize);
+}
+
+size_t KMemoryManager::UncommittedBytes(KPhysicalAddress address, size_t num_pages) const {
+    return m_system.DeviceMemory().buffer.UncommittedBytes(
+        GetInteger(address) - Core::DramMemoryMap::Base, num_pages * PageSize);
+}
+
+bool KMemoryManager::HasCommitRoom(size_t bytes) const {
+    return m_system.DeviceMemory().buffer.HasCommitRoom(bytes);
 }
 
 void KMemoryManager::MarkDirty(KPhysicalAddress address, size_t num_pages) {
@@ -275,17 +293,26 @@ Result KMemoryManager::AllocatePageGroupImpl(KPageGroup* out, size_t num_pages, 
     R_UNLESS(0 <= heap_index, ResultOutOfMemory);
 
     // Ensure that we don't leave anything un-freed.
+    // A node can span adjacent managers (AddBlock joins contiguous blocks): free each portion.
     ON_RESULT_FAILURE {
         for (const auto& it : *out) {
-            auto& manager = this->GetManager(it.GetAddress());
-            const size_t node_num_pages = std::min<u64>(
-                it.GetNumPages(), (manager.GetEndAddress() - it.GetAddress()) / PageSize);
-            manager.Free(it.GetAddress(), node_num_pages);
+            KPhysicalAddress cur_address = it.GetAddress();
+            size_t remaining_pages = it.GetNumPages();
+            while (remaining_pages > 0) {
+                auto& manager = this->GetManager(cur_address);
+                const size_t cur_pages =
+                    (std::min)(remaining_pages, manager.GetPageOffsetToEnd(cur_address));
+                manager.Free(cur_address, cur_pages);
+                cur_address += cur_pages * PageSize;
+                remaining_pages -= cur_pages;
+            }
         }
         out->Finalize();
     };
 
     // Keep allocating until we've allocated all our pages.
+    boost::container::small_vector<std::pair<KPhysicalAddress, size_t>, 64> blocks;
+    size_t uncommitted = 0;
     for (s32 index = heap_index; index >= 0 && num_pages > 0; index--) {
         const size_t pages_per_alloc = KPageHeap::GetBlockNumPages(index);
         for (Impl* cur_manager = this->GetFirstManager(pool, dir); cur_manager != nullptr;
@@ -305,12 +332,8 @@ Result KMemoryManager::AllocatePageGroupImpl(KPageGroup* out, size_t num_pages, 
                 // Add the block to our group.
                 R_TRY(out->AddBlock(allocated_block, pages_per_alloc));
 
-                // Maintain the optimized memory bitmap, if we should.
-                if (unoptimized) {
-                    cur_manager->TrackUnoptimizedAllocation(m_system.Kernel(), allocated_block,
-                                                            pages_per_alloc);
-                }
-
+                blocks.emplace_back(allocated_block, pages_per_alloc);
+                uncommitted += this->UncommittedBytes(allocated_block, pages_per_alloc);
                 num_pages -= pages_per_alloc;
             }
         }
@@ -319,8 +342,16 @@ Result KMemoryManager::AllocatePageGroupImpl(KPageGroup* out, size_t num_pages, 
     // Only succeed if we allocated as many pages as we wanted.
     R_UNLESS(num_pages == 0, ResultOutOfMemory);
 
-    for (const auto& block : *out) {
-        this->MarkUsed(block.GetAddress(), block.GetNumPages());
+    // Windows commits the pages here: out of commit, the allocation fails instead of the access.
+    // Committed pages can't be given back, so the whole group has to fit before the first is.
+    R_UNLESS(this->HasCommitRoom(uncommitted), ResultOutOfMemory);
+    for (const auto& [address, pages] : blocks) {
+        R_UNLESS(this->MarkUsed(address, pages), ResultOutOfMemory);
+
+        // Maintain the optimized memory bitmap, if we should.
+        if (unoptimized) {
+            this->GetManager(address).TrackUnoptimizedAllocation(m_system.Kernel(), address, pages);
+        }
     }
 
     // We succeeded!

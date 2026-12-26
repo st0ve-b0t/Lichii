@@ -22,6 +22,8 @@ struct PendingImageDownload {
     u64 tick{};
     /// The GPU submission tick at deletion (0 on OpenGL).
     u64 retired_tick{};
+    /// There was no memory to stage its contents: nothing to write to guest memory.
+    bool refused{};
 
     Image& GetImage(Common::SlotVector<Image>& images) const {
         return retired_image ? *retired_image : images[object_id];

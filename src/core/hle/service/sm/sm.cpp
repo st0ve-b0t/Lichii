@@ -215,26 +215,18 @@ namespace {
 
 // A session served by a Switch 2 stub interface named after the missing service (see
 // nx2_stub_interface.h), set up like a session handed out by a service.
-Kernel::KClientSession* CreateStubSession(Core::System& system, HLERequestContext& ctx,
-                                          const std::string& name) {
+Result CreateStubSession(Kernel::KClientSession** out_client, Core::System& system,
+                         HLERequestContext& ctx, const std::string& name) {
     auto& kernel = system.Kernel();
-    ASSERT(Kernel::GetCurrentProcess(kernel).GetResourceLimit()->Reserve(
-        kernel, Kernel::LimitableResource::SessionCountMax, 1));
-
-    auto* session = Kernel::KSession::Create(kernel);
-    session->Initialize(kernel, nullptr, 0);
-    Kernel::KSession::Register(kernel, session);
-
-    auto manager =
-        std::make_shared<SessionRequestManager>(kernel, ctx.GetManager()->GetServerManager());
+    auto& server_manager = ctx.GetManager()->GetServerManager();
+    auto manager = std::make_shared<SessionRequestManager>(kernel, server_manager);
     if (name == "stpl:u") {
         manager->SetSessionHandler(std::make_shared<INx2StreamPlayService>(system));
     } else {
         manager->SetSessionHandler(std::make_shared<INx2StubInterface>(
             system, INx2StubInterface::InternName(fmt::format("{}{}", Nx2StubPrefix, name))));
     }
-    ctx.GetManager()->GetServerManager().RegisterSession(&session->GetServerSession(), manager);
-    return &session->GetClientSession();
+    R_RETURN(CreateSession(out_client, kernel, server_manager, std::move(manager)));
 }
 
 } // namespace
@@ -274,8 +266,7 @@ Result SM::GetServiceImpl(Kernel::KClientSession** out_client_session, HLEReques
         if (caller != nullptr && caller->IsSwitch2()) {
             LOG_WARNING(Service_SM, "(STUBBED) Switch 2 service {} does not exist, returning a stub",
                         name);
-            *out_client_session = CreateStubSession(system, ctx, name);
-            return ResultSuccess;
+            return CreateStubSession(out_client_session, system, ctx, name);
         }
         LOG_INFO(Service_SM, "Waiting for service {} to become available", name);
         ctx.SetIsDeferred();

@@ -381,6 +381,14 @@ public:
     void RecordStartupThread(KernelCore& kernel, KThread* thread);
     void WaitForStartupThreads(KernelCore& kernel);
 
+    void SetStarvedWorkerOf(u64 creator_id) {
+        m_starved_worker_creator_id = creator_id;
+    }
+
+    bool IsStarvedWorkerOf(u64 creator_id) const {
+        return m_starved_worker_creator_id == creator_id;
+    }
+
     s64 GetYieldScheduleCount() const {
         return m_schedule_count;
     }
@@ -599,6 +607,9 @@ public:
     ThreadWaitReasonForDebugging GetWaitReasonForDebugging() const {
         return m_wait_reason_for_debugging;
     }
+
+    /// The objects the thread waits for the first of. Only valid while the scheduler lock is held.
+    std::span<KSynchronizationObject* const> GetWaitObjectsForDebugging(KernelCore& kernel) const;
 
     ThreadType GetThreadType() const {
         return m_thread_type;
@@ -916,6 +927,7 @@ private:
     s64 m_schedule_count{};
     s64 m_last_scheduled_tick{};
     std::vector<KThread*> m_pending_started_threads;
+    u64 m_starved_worker_creator_id{};
     std::atomic<bool> m_entered_kernel{false};
     std::atomic<Nx2ThreadStats::Counters*> m_nx2_stats{};
     std::array<QueueEntry, Core::Hardware::NUM_CPU_CORES> m_per_core_priority_queue_entry{};

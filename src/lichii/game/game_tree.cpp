@@ -342,6 +342,15 @@ GameTree::GameTree(QWidget* parent) : QTreeView(parent) {
             qOverload<>(&QWidget::update));
 }
 
+void GameTree::currentChanged(const QModelIndex& current, const QModelIndex& previous) {
+    QTreeView::currentChanged(current, previous);
+    // Qt repaints the cells, but drawRow paints as wide as the view, which can be wider than them.
+    for (const auto& index : {current, previous}) {
+        const QRect cell = visualRect(index);
+        viewport()->update(0, cell.y(), viewport()->width(), cell.height());
+    }
+}
+
 void GameTree::drawRow(QPainter* painter, const QStyleOptionViewItem& option,
                        const QModelIndex& index) const {
     using namespace Spotlight;
@@ -354,9 +363,13 @@ void GameTree::drawRow(QPainter* painter, const QStyleOptionViewItem& option,
         const auto& metrics = static_cast<LibraryRowDelegate*>(itemDelegate())->layout;
         if (metrics.Active()) {
             const int radius = metrics.Pixels(18, 12, 14);
-            painter->setPen(focus ? QPen(Color::Accent(), metrics.Pixels(3, 2, 2)) : Qt::NoPen);
+            const int line = metrics.Pixels(3, 2, 2);
+            // A line that crosses into the next row stays there when the focus moves on.
+            const qreal inset = std::max(2.0, line / 2.0);
+            painter->setPen(focus ? QPen(Color::Accent(), line) : Qt::NoPen);
             painter->setBrush(selected ? Color::Pick(0x2a1620, 0xffe4ed) : Color::RowHover());
-            painter->drawRoundedRect(QRectF(option.rect).adjusted(2, 2, -2, -2), radius, radius);
+            painter->drawRoundedRect(QRectF(option.rect).adjusted(inset, inset, -inset, -inset),
+                                     radius, radius);
         } else {
             painter->setPen(focus ? Color::Accent() : Qt::transparent);
             painter->setBrush(selected ? Color::Fill() : Color::FillFaint());

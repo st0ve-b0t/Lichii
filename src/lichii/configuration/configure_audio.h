@@ -56,6 +56,7 @@ private:
     std::vector<std::function<void(bool)>> apply_funcs{};
 
     bool updating_devices = false;
+    bool restoring_sink = false;
     QComboBox* sink_combo_box;
     QPushButton* restore_sink_button;
     QComboBox* output_device_combo_box;

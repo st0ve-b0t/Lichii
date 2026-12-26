@@ -10,7 +10,6 @@
 #include "common/logging.h"
 #include "common/nx2_activity.h"
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
 #include "core/debugger/debugger.h"

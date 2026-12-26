@@ -33,6 +33,33 @@ TEST_CASE("Ampere F2I round up preserves conversion mode", "[video_core][ampere]
     REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(std::array{unsupported, exit})));
 }
 
+TEST_CASE("Ampere F2I to U16 keeps every rounding, with and without FTZ", "[video_core][ampere]") {
+    using Shader::Ampere::Instruction;
+    using Shader::Ampere::LowerToMaxwell;
+    const Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    // PRAGMATA and Kunitsu-Gami compute: F2I.U16.CEIL.NTZ R7, R7 is mode 0x0020a800.
+    for (const u32 rounding : {0U, 1U, 2U, 3U}) {
+        for (const u32 ftz : {0U, 1U}) {
+            CAPTURE(rounding, ftz);
+            const Instruction convert{{0x00077305, 0x00000007,
+                                       0x00202800U | (rounding << 14) | (ftz << 16), 0x000e6200}};
+            const auto lowered = LowerToMaxwell(std::array{convert, exit});
+            INFO(lowered.error);
+            REQUIRE(static_cast<bool>(lowered));
+            const auto conversion = std::ranges::find_if(lowered.instructions, [](u64 word) {
+                return (word >> 48) == 0x5cb0;
+            });
+            REQUIRE(conversion != lowered.instructions.end());
+            CHECK((*conversion & 0xff) == 7);
+            CHECK(((*conversion >> 8) & 3) == 1);  // U16
+            CHECK(((*conversion >> 10) & 3) == 2); // F32
+            CHECK(((*conversion >> 12) & 1) == 0); // unsigned
+            CHECK(((*conversion >> 39) & 3) == rounding);
+            CHECK(((*conversion >> 44) & 1) == ftz);
+        }
+    }
+}
+
 TEST_CASE("Ampere F2I signed byte retains signed truncation and FTZ", "[video_core][ampere]") {
     using Shader::Ampere::Instruction;
     using Shader::Ampere::LowerToMaxwell;

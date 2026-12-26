@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <compare>
 #include <cstddef>
 #include <deque>
 #include <functional>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -122,12 +124,26 @@ namespace Core {
 /// Guest frames (Switch 1 game composites or Switch 2 vi2 presents); input replay is locked to it.
 extern std::atomic<u64> g_nx2_present_count;
 /// Steady-clock time of each guest present, by present count, for the debug server's frame_times
-/// tool and bug reports.
+/// tool and bug reports. Stored before the present is counted.
 extern std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns;
-/// Called by RecordGuestPresent with each new count, right after the count, while set. Only the
-/// debug server's frame-step input sets it.
-extern std::atomic<void (*)(u64)> g_nx2_present_hook;
+struct GuestPresents {
+    /// The game session the count belongs to: every game counts from 1 again.
+    u64 session;
+    u64 count;
+
+    /// Later sessions have higher numbers, so this is the order of the presents.
+    auto operator<=>(const GuestPresents&) const = default;
+};
+/// Called by RecordGuestPresent with each new present, right after its count, while set. Only the
+/// debug server's input commands set it.
+extern std::atomic<void (*)(GuestPresents)> g_nx2_present_hook;
 void RecordGuestPresent();
+
+/// Restarts the count at 0 in a new session.
+void ResetGuestPresents();
+/// The presents of the current session up to the last one before before_ns on the steady clock
+/// (default: all). Throws std::runtime_error if the ring no longer reaches back to it.
+[[nodiscard]] GuestPresents ReadGuestPresents(u64 before_ns = ~u64{});
 
 class CpuManager;
 class Debugger;
@@ -164,7 +180,14 @@ enum class SystemResultStatus : u32 {
     ErrorUnknown,        ///< Any other error
     ErrorLoader,         ///< The base for loader errors (too many to repeat)
     ErrorMemoryAllocation = 0x10007, ///< Outside ErrorLoader plus the u16 loader result range
+    ErrorKernelBusy = 0x10008, ///< A thread of the last game never finished; needs a restart
 };
+
+/// Whether UnstallApplication resumes the guest after a stall: not while it is paused (the
+/// frontend's Pause), nor once shutdown has requested its stop (System::StopToken).
+[[nodiscard]] constexpr bool ResumesAfterStall(bool paused, bool stop_requested) {
+    return !paused && !stop_requested;
+}
 
 class System {
 public:
@@ -219,6 +242,11 @@ public:
     std::unique_lock<std::mutex> StallApplication();
     void UnstallApplication();
 
+    /// Requested when emulation shuts down (ShutdownMainProcess, once the guest is told to stop and
+    /// before the services are closed): a host wait inside a service call that would otherwise
+    /// block their close gives up on it.
+    [[nodiscard]] std::stop_token StopToken() const;
+
     void SetNVDECActive(bool is_nvdec_active);
     [[nodiscard]] bool GetNVDECActive();
 
@@ -238,6 +266,11 @@ public:
     [[nodiscard]] SystemResultStatus Load(Frontend::EmuWindow& emu_window,
                                           const std::string& filepath,
                                           Service::AM::FrontendAppletParameters& params);
+
+    /// Load, but an exception is logged and becomes an error. The next game can still start.
+    [[nodiscard]] SystemResultStatus TryLoad(Frontend::EmuWindow& emu_window,
+                                             const std::string& filepath,
+                                             Service::AM::FrontendAppletParameters& params);
 
     /// Brings up the kernel, Host1x and the GPU without an application process, audio or
     /// services, for a GPU trace replay (video_core/gpu_trace/replay.h). ShutdownMainProcess

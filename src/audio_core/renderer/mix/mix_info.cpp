@@ -56,8 +56,8 @@ bool MixInfo::Update(EdgeMatrix& edge_matrix, const InParameter& in_params,
         const auto& info{effect_context.GetInfo(i)};
         if (mix_id == info.GetMixId()) {
             const auto processing_order{info.GetProcessingOrder()};
-            if (processing_order > effect_count) {
-                break;
+            if (processing_order < 0 || processing_order >= effect_count) {
+                continue;
             }
             effect_order_buffer[processing_order] = i;
         }
@@ -68,8 +68,12 @@ bool MixInfo::Update(EdgeMatrix& edge_matrix, const InParameter& in_params,
 
 bool MixInfo::UpdateConnection(EdgeMatrix& edge_matrix, const InParameter& in_params,
                                SplitterContext& splitter_context) {
+    const auto is_splitter{[&splitter_context](const s32 id) {
+        return id >= 0 && id < static_cast<s32>(splitter_context.GetInfoCount());
+    }};
+
     auto has_new_connection{false};
-    if (dst_splitter_id != UnusedSplitterId) {
+    if (is_splitter(dst_splitter_id)) {
         auto& splitter_info{splitter_context.GetInfo(dst_splitter_id)};
         has_new_connection = splitter_info.HasNewConnection();
     }
@@ -85,7 +89,7 @@ bool MixInfo::UpdateConnection(EdgeMatrix& edge_matrix, const InParameter& in_pa
     edge_matrix.RemoveEdges(mix_id);
 
     if (in_params.dest_mix_id == UnusedMixId) {
-        if (in_params.dest_splitter_id != UnusedSplitterId) {
+        if (is_splitter(in_params.dest_splitter_id)) {
             // If the splitter is used, connect this mix to each active destination.
             auto& splitter_info{splitter_context.GetInfo(in_params.dest_splitter_id)};
             auto const destination_count{splitter_info.GetDestinationCount()};

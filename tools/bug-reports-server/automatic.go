@@ -26,6 +26,12 @@ const (
 	kindLaunchFailed   = "launch_failed"
 	// guestModule stands for the game's own code, which has no module in Lichii's process.
 	guestModule = "guest"
+
+	maxMemoryMiB = 16 << 20
+	maxCards     = 64
+	// The two sizes that stay the same on a PC are rounded, so that they can't tell it from others.
+	limitStepMiB     = 1024
+	availableStepMiB = 128
 )
 
 type automaticReport struct {
@@ -66,6 +72,38 @@ type automaticReport struct {
 		Frames []frame `json:"frames"`
 	} `json:"failure"`
 	Settings map[string]any `json:"settings"`
+	// Memory and GraphicsStart are missing in reports from older builds, as is any number a system doesn't tell.
+	Memory        *automaticMemory `json:"memory"`
+	GraphicsStart *graphicsStart   `json:"graphics_start"`
+}
+
+type automaticMemory struct {
+	// PC memory is RAM and page file together.
+	PCLimitMiB  *int64 `json:"pc_limit_mib,omitempty"`
+	PCLeftMiB   *int64 `json:"pc_left_mib,omitempty"`
+	PCLichiiMiB *int64 `json:"pc_lichii_mib,omitempty"`
+	// GraphicsAvailableMiB is all that Lichii may use, with what it already uses.
+	GraphicsUsedMiB      *int64 `json:"graphics_used_mib,omitempty"`
+	GraphicsAvailableMiB *int64 `json:"graphics_available_mib,omitempty"`
+	// The request that was refused, by the memory it was for.
+	RefusedPCKiB       *int64 `json:"refused_pc_kib,omitempty"`
+	RefusedGraphicsKiB *int64 `json:"refused_graphics_kib,omitempty"`
+}
+
+// graphicsStart is why the graphics driver could not start.
+type graphicsStart struct {
+	// Error is the name of a VkResult.
+	Error string `json:"error,omitempty"`
+	Cards *int64 `json:"cards,omitempty"`
+}
+
+func (m *automaticMemory) valid() bool {
+	in := func(value *int64, limit, step int64) bool {
+		return value == nil || (*value >= 0 && *value <= limit && *value%step == 0)
+	}
+	return in(m.PCLimitMiB, maxMemoryMiB, limitStepMiB) && in(m.PCLeftMiB, maxMemoryMiB, 1) && in(m.PCLichiiMiB, maxMemoryMiB, 1) &&
+		in(m.GraphicsUsedMiB, maxMemoryMiB, 1) && in(m.GraphicsAvailableMiB, maxMemoryMiB, availableStepMiB) &&
+		in(m.RefusedPCKiB, maxMemoryMiB<<10, 1) && in(m.RefusedGraphicsKiB, maxMemoryMiB<<10, 1)
 }
 
 var (
@@ -82,6 +120,7 @@ var (
 	modulePattern    = regexp.MustCompile(`^[A-Za-z0-9_.+-]{1,40}$`)
 	offsetPattern    = regexp.MustCompile(`^0x[0-9a-f]{1,16}$`)
 	settingName      = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	vulkanError      = regexp.MustCompile(`^(VK_(ERROR_[A-Z0-9]+(_[A-Z0-9]+){0,9}|INCOMPLETE|NOT_READY|TIMEOUT))?$`)
 )
 
 func parseAutomatic(raw []byte) (automaticReport, error) {
@@ -126,6 +165,13 @@ func parseAutomatic(raw []byte) (automaticReport, error) {
 		return a, invalid("a failed launch needs a code")
 	case len(a.Settings) > maxSettings:
 		return a, invalid("too many settings")
+	case a.Memory != nil && !a.Memory.valid():
+		return a, invalid("memory has an unknown form")
+	case a.GraphicsStart != nil && (a.Kind != kindLaunchFailed || f.Code != "video_core"):
+		return a, invalid("only a graphics driver that could not start has graphics_start")
+	case a.GraphicsStart != nil && (len(a.GraphicsStart.Error) > 80 || !vulkanError.MatchString(a.GraphicsStart.Error) ||
+		(a.GraphicsStart.Cards != nil && (*a.GraphicsStart.Cards < 0 || *a.GraphicsStart.Cards > maxCards))):
+		return a, invalid("graphics_start has an unknown form")
 	}
 	for _, at := range f.Frames {
 		if !modulePattern.MatchString(at.Module) || !offsetPattern.MatchString(at.Offset) {
@@ -258,7 +304,7 @@ func (s *server) saveAutomatic(ctx context.Context, tx *sql.Tx, u upload, key st
 		program, version = a.Game.ProgramID, a.Game.Version
 	}
 	raw, err := json.Marshal(summary{Automatic: &automaticDigest{Breakage: found, BuildID: a.Build.ID, Code: a.Failure.Code, CPU: a.Hardware.CPU,
-		MemoryGiB: a.Hardware.MemoryGiB, Settings: a.Settings}})
+		MemoryGiB: a.Hardware.MemoryGiB, Settings: a.Settings, automaticNumbers: automaticNumbers{a.Memory, a.GraphicsStart}}})
 	if err != nil {
 		return err
 	}

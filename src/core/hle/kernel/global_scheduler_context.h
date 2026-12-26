@@ -50,6 +50,8 @@ public:
     void AddThread(KThread* thread) noexcept;
     void RemoveThread(KThread* thread) noexcept;
     void PreemptThreads(KernelCore& kernel) noexcept;
+    /// Lets the preemption interrupt move creator behind worker while worker starves (#3207).
+    void AddStarvedWorker(KThread* creator, KThread* worker) noexcept;
     bool IsLocked() const noexcept;
     void UnregisterDummyThreadForWakeup(KThread* thread) noexcept;
     void RegisterDummyThreadForWakeup(KThread* thread) noexcept;
@@ -60,6 +62,7 @@ private:
     friend class KScopedSchedulerLockAndSleep;
 
     std::atomic_bool m_scheduler_update_needed{};
+    bool m_has_starved_workers{};
     KSchedulerPriorityQueue m_priority_queue;
     LockType m_scheduler_lock;
     std::mutex m_global_list_guard;

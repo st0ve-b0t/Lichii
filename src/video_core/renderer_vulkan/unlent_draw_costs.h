@@ -44,17 +44,6 @@ namespace Vulkan {
     return UnlentDynamicSkipSwitch().On();
 }
 
-/// EDEN_NX2_UNLENT_MESH_EMULATION=1: task and mesh draws that run on the compute fallback go to
-/// GPURender without the back waiting for it. Off, the back waits at every one until GPURender
-/// caught up and recorded it.
-[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentMeshEmulationSwitch() {
-    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_MESH_EMULATION"};
-    return value;
-}
-[[nodiscard]] inline bool UnlentMeshEmulation() {
-    return UnlentMeshEmulationSwitch().On();
-}
-
 /// EDEN_NX2_MESH_HOIST=1: an emulated mesh draw that continues the open render pass runs its
 /// dispatches before that pass (Scheduler::OpenHoistSlot) instead of ending it. Always done on
 /// MoltenVK, there only in passes an emulated mesh draw began.
@@ -77,13 +66,6 @@ namespace Vulkan {
 [[nodiscard]] inline VideoCommon::LiveSwitch& UnlentFewerFencesSwitch() {
     static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_FEWER_FENCES"};
     return value;
-}
-
-/// Whether the back may send a draw of this pipeline to GPURender unlent, as far as task and mesh
-/// programs go. `native`: the device runs them (and EDEN_NX2_RENDER_UNLEND_MESH is on).
-[[nodiscard]] constexpr bool UnlendsMeshPipeline(bool mesh, bool emulated, bool native,
-                                                 bool emulation) noexcept {
-    return !mesh || (emulated ? emulation : native);
 }
 
 /// The device features that decide which dirty flags UpdateDynamicStates reads.
@@ -154,7 +136,6 @@ struct UnlentDrawCosts {
     std::array<u64, static_cast<size_t>(ImageMiss::Count)> image_misses{};
     u64 inputs_recorded{};
     u64 inputs_repeated{}; ///< the same input again, left out with the switch on
-    u64 mesh_emulations{}; ///< draws on the compute fallback (EDEN_NX2_UNLENT_MESH_EMULATION)
     u64 mesh_hoisted{};    ///< emulated mesh draws, lent or not, that left the pass open
     u64 mesh_batched{};    ///< emulated mesh draws whose dispatches shared their barriers
     u64 mesh_in_place{};   ///< ...and those whose dispatches ran outside any pass, in their place

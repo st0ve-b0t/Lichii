@@ -37,14 +37,15 @@ constexpr OcarinaUpscalePass FindOcarinaUpscalePass(u64 native_key, u64 shader_h
         return OneToOne;
     case 0xe4cda162ff6009e2ULL: // shader 9302bc0d6d1d9bc1, in the field (#903)
     case 0xd8efd9f0c95abd80ULL: // shader 03bf0ffc7d2d0bed, handheld (#1866)
+    case 0x6093c9143ba0904dULL: // shader 4fc573c197e2879c, in menus (#903)
         return Scaled;
     }
-    // No capture of these programs has their native key yet. None of them ran in a v131072
+    // No capture of the other two programs has their native key yet. Neither ran in a v131072
     // session on RADV, handheld with and without Max Resolution, into the Deku Tree.
     switch (shader_hash) {
     case 0xef542df87cacfe9eULL:
         return ThreeQuarter;
-    case 0x4c1ae2fe58f30a97ULL: // in menus (#903)
+    case 0x4c1ae2fe58f30a97ULL: // an older hash of 6093c9143ba0904d
         return Scaled;
     case 0xc033c3ddc9f0897bULL:
         return OneToOne;
@@ -74,10 +75,13 @@ constexpr bool OcarinaUpscaleSizesMatch(OcarinaUpscalePass pass, bool full_size_
 
 /// render_scaled: a DLSS render-scale patch shrank the scene to a size FSR 3.1 takes, so FSR 3.1
 /// reconstructs it when DLSS can't run.
+/// resolution_scaled: the resolution setting is not 1x. The upscaler refuses the rescaled scene on
+/// every frame, and its retries would switch No sharpening off and on.
 constexpr OcarinaUpscaleBackend SelectOcarinaUpscaler(bool fsr_enabled, bool dlss_enabled,
                                                     bool dlss_available, bool render_scaled,
-                                                    std::string_view override) {
-    if (override == "native") {
+                                                    std::string_view override,
+                                                    bool resolution_scaled = false) {
+    if (resolution_scaled || override == "native") {
         return OcarinaUpscaleBackend::Native;
     }
     if (override == "fsr") {

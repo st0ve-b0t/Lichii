@@ -60,6 +60,8 @@ add_library(core STATIC
     debugger/nx2_debug_tools.h
     debugger/nx2_freeze_watch.cpp
     debugger/nx2_freeze_watch.h
+    debugger/nx2_stall_watch.cpp
+    debugger/nx2_stall_watch.h
     debugger/nx2_report_parts.cpp
     debugger/nx2_report_parts.h
     debugger/nx2_report_text.cpp
@@ -761,6 +763,7 @@ add_library(core STATIC
     hle/service/hle_ipc.cpp
     hle/service/hle_ipc.h
     hle/service/ipc_helpers.h
+    hle/service/ipc_latency.h
     hle/service/kernel_helpers.cpp
     hle/service/kernel_helpers.h
     hle/service/lbl/lbl.cpp
@@ -791,6 +794,7 @@ add_library(core STATIC
     hle/service/ldr/ldr.h
     hle/service/lm/lm.cpp
     hle/service/lm/lm.h
+    hle/service/lm/lm_log_reader.h
     hle/service/mig/mig.cpp
     hle/service/mig/mig.h
     hle/service/mii/mii.cpp

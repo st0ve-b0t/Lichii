@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/texture_cache/host_memory_limit.h"
 
 namespace Vulkan {
 
@@ -42,6 +43,18 @@ constexpr size_t PrebuildLimit(size_t kept, size_t boot_built) {
         return MaxUnusedPrebuiltPipelines;
     }
     return kept - std::min(kept, boot_built);
+}
+
+/// Commit the game's textures, render targets and buffers may take before pipelines no draw has
+/// used get any: nine in ten Windows sessions players sent held at most 5.4 GiB of them.
+inline constexpr u64 GraphicsCommitRoom = u64{6} << 30;
+
+/// Whether the host has the commit for a cached pipeline no draw has used yet. In Ocarina of Time,
+/// with 11,261 of them built (an estimated 0.4 MiB each, NVIDIA), a PC with 32 GiB of RAM got down
+/// to 0.8 GiB of commit. Arguments as for VideoCommon::HostCriticalMemory.
+constexpr bool RoomForUnusedPipeline(u64 device_usage, u64 commit_room) {
+    constexpr u64 needed = VideoCommon::HostCommitReserve + GraphicsCommitRoom;
+    return commit_room >= needed || device_usage >= needed - commit_room;
 }
 
 /// Whether a boot load starts the background prebuild before waiting for its boot builds, so the

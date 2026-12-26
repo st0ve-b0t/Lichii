@@ -31,6 +31,7 @@
 #include "core/debugger/nx2_report_parts.h"
 #include "core/debugger/nx2_report_text.h"
 #include "core/debugger/nx2_session_use.h"
+#include "core/debugger/nx2_stall_watch.h"
 #include "core/debugger/nx2_timed_part.h"
 #include "core/debugger/nx2_zip.h"
 #include "core/file_sys/control_metadata.h"
@@ -75,6 +76,7 @@ textures and shaders: keep it private to the maintainers.
 - threads-host.txt: every thread of Lichii with its call stack, looked at three times half a second
   apart. Frames are module+offset: resolve them with llvm-symbolizer and this build's symbols.
 - threads-guest.txt: every thread of the game with what it waits for and its call stack.
+- stalls.txt: both lists again, read during the last stalls of over a second (nightlies only).
 - activity.json: the last frame, the GPU queue, what is waiting on the driver now and for how long,
   pipeline builds, audio streams and video decoders. memory.json: RAM and GPU memory in use.
 - refused_shaders.json: the shaders Lichii could not translate since the game started, and why.
@@ -354,6 +356,7 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
         refused_shaders = RefusedShadersReport();
     }
     events = EventsReport(now_ns);
+    stalls = StallsReport(now_ns);
     frame_history = FrameHistory(
         Common::Nx2Activity::GuestPresentsSince(now_ns - FRAME_HISTORY_SECONDS * 1'000'000'000), now_ns);
     memory = HostMemoryReport();
@@ -483,6 +486,14 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     json game = {{"title", ""}, {"version", ""}, {"mods", json::array()}, {"mod_files", nullptr}};
     take("host threads", host_part, host_threads);
     take("guest threads", guest_part, guest_threads);
+    // The player may have asked during a stall: its next frame can come as late as the capture.
+    SCOPE_EXIT {
+        try {
+            stalls = StallsReport(now_ns);
+        } catch (const std::bad_alloc&) {
+            // Without memory for it, the ones read at the start stay.
+        }
+    };
     take("GPU memory", gpu_memory_part, memory["gpu"]);
     take("game, update, DLC and mods", game_part, game);
     mods = std::move(game["mods"]);
@@ -594,7 +605,8 @@ BugBundle::Result BugBundle::Write(std::string_view description, std::optional<u
     }
     add("events.txt", Bytes(events), true);
     for (const auto& [name, text] : {std::pair{"threads-host.txt", &host_threads},
-                                     std::pair{"threads-guest.txt", &guest_threads}}) {
+                                     std::pair{"threads-guest.txt", &guest_threads},
+                                     std::pair{"stalls.txt", &stalls}}) {
         if (!text->empty()) {
             add(name, Bytes(Redact(*text)), true);
         }

@@ -263,9 +263,13 @@ enum {
     CMP_ORD = 7,
 };
 
+/// Whether a `call rel32` at `ref` reaches `target`. rel32 is signed and counts from the end of the
+/// five-byte instruction. Xbyak also refuses a distance from its start that does not fit.
 constexpr bool IsWithin2G(uintptr_t ref, uintptr_t target) noexcept {
-    u64 const distance = target - (ref + 5);
-    return (distance & 0xffff'ffff) == distance;
+    const auto fits = [](u64 distance) {
+        return distance <= 0x7fff'ffff || distance >= 0xffff'ffff'8000'0000;
+    };
+    return fits(target - ref) && fits(target - (ref + 5));
 }
 
 template <typename T>

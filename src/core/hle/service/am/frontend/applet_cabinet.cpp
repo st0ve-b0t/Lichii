@@ -50,8 +50,7 @@ void Cabinet::Initialize() {
     const auto applet_input_data = storage->GetData();
     ASSERT(applet_input_data.size() >= sizeof(StartParamForAmiiboSettings));
 
-    std::memcpy(&applet_input_common, applet_input_data.data(),
-                sizeof(StartParamForAmiiboSettings));
+    ReadArgument(applet_input_common, applet_input_data);
 }
 
 Result Cabinet::GetStatus() const {

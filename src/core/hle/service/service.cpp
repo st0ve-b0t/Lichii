@@ -25,6 +25,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/am/am_types.h"
 #include "core/hle/service/ipc_helpers.h"
+#include "core/hle/service/ipc_latency.h"
 #include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/service.h"
 #include "core/hle/service/nx2_stub_interface.h"
@@ -274,7 +275,28 @@ void CountRequest(const std::string& service, u32 command, u32 type, u32 result)
 
 Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
                                                HLERequestContext& ctx) {
+    static const auto threshold = IpcLatency::Threshold(std::getenv("EDEN_NX2_IPC_LATENCY_US"));
+    static IpcLatency::TraceBudget budget;
+    const bool trace = threshold.count() != 0 && budget.HasSpace() &&
+                       Common::Log::IsLevelEnabled(Common::Log::Class::Service, Common::Log::Level::Info);
+    std::optional<IpcLatency::Sample> slow;
+    // Log after releasing the service lock. Exclude the separate IPC summary from the sample.
+    SCOPE_EXIT {
+        if (!slow) {
+            return;
+        }
+        if (const auto remaining = budget.TryReserve()) {
+            LOG_INFO(Service, "ipc latency {}::{} type={} lock_us={} dispatch_us={} total_us={}{}",
+                     service_name, ctx.GetCommand(), static_cast<u32>(ctx.GetCommandType()),
+                     slow->lock.count(), slow->dispatch.count(),
+                     (slow->lock + slow->dispatch).count(),
+                     *remaining == 0 ? " (IPC latency trace limit reached)" : "");
+        }
+    };
+    using Clock = IpcLatency::Clock;
+    const auto start = trace ? Clock::now() : Clock::time_point{};
     const auto guard = LockService();
+    const auto locked = trace ? Clock::now() : Clock::time_point{};
     SCOPE_EXIT {
         const auto* cmd_buf = ctx.CommandBuffer();
         u32 result_word = 0;
@@ -326,6 +348,9 @@ Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
     // memory that may be shutting down as well.
     if (system.IsPoweredOn()) {
         ctx.WriteToOutgoingCommandBuffer();
+    }
+    if (trace) {
+        slow = IpcLatency::Measure(threshold, start, locked, Clock::now());
     }
 
     return result;

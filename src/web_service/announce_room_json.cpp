@@ -114,9 +114,15 @@ WebService::WebResult RoomJson::Register() {
     if (result.result_code != WebService::WebResult::Code::Success) {
         return result;
     }
-    auto reply_json = nlohmann::json::parse(result.returned_data);
-    room = reply_json.get<AnnounceMultiplayerRoom::Room>();
-    room_id = reply_json.at("id").get<std::string>();
+    try {
+        auto reply_json = nlohmann::json::parse(result.returned_data);
+        room = reply_json.get<AnnounceMultiplayerRoom::Room>();
+        room_id = reply_json.at("id").get<std::string>();
+    } catch (const nlohmann::json::exception& e) {
+        LOG_ERROR(WebService, "Couldn't parse the lobby register reply: {}", e.what());
+        return WebService::WebResult{WebService::WebResult::Code::LibError,
+                                     "Couldn't parse the lobby reply", ""};
+    }
     return WebService::WebResult{WebService::WebResult::Code::Success, "", room.verify_uid};
 }
 
@@ -129,7 +135,16 @@ AnnounceMultiplayerRoom::RoomList RoomJson::GetRoomList() {
     if (reply.empty()) {
         return {};
     }
-    return nlohmann::json::parse(reply).at("rooms").get<AnnounceMultiplayerRoom::RoomList>();
+    return ParseRoomListReply(reply);
+}
+
+AnnounceMultiplayerRoom::RoomList ParseRoomListReply(const std::string& reply) {
+    try {
+        return nlohmann::json::parse(reply).at("rooms").get<AnnounceMultiplayerRoom::RoomList>();
+    } catch (const nlohmann::json::exception& e) {
+        LOG_ERROR(WebService, "Couldn't parse the room list reply: {}", e.what());
+        return {};
+    }
 }
 
 void RoomJson::Delete() {

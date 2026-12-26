@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "audio_core/renderer/sink/device_sink_info.h"
 #include "audio_core/renderer/upsampler/upsampler_manager.h"
 
@@ -38,6 +40,9 @@ void DeviceSinkInfo::Update(BehaviorInfo::ErrorInfo& error_info, OutStatus& out_
         in_use = in_params.in_use;
         node_id = in_params.node_id;
         *current_params = *device_params;
+        // input_count is guest data and indexes the six entry inputs array when commands are
+        // generated, and sizes the sample buffer the device sink command fills.
+        current_params->input_count = (std::min)(current_params->input_count, MaxChannels);
     }
 
     auto current_state{reinterpret_cast<DeviceState*>(state.data())};

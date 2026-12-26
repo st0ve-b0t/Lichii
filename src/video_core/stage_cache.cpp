@@ -85,6 +85,10 @@ u32 StageCache::Recorder::TranslateProgramAddress(u32 address) const {
     return inner.TranslateProgramAddress(address);
 }
 
+u32 StageCache::Recorder::ProgramSizeLimit() const {
+    return inner.ProgramSizeLimit();
+}
+
 bool StageCache::Recorder::IsNativeProgram() const {
     return inner.IsNativeProgram();
 }
