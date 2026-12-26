@@ -85,6 +85,8 @@ private:
                         size_t image_index);
 
     void RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer);
+    void SetFilterFormat(const Device& device, const Tegra::FramebufferConfig& framebuffer,
+                         bool hdr_output);
     void SetAntiAliasPass(const Device& device);
 #ifdef HAS_RESHADE
     void SetPostProcessPass(const Device& device, bool is_applet);
@@ -117,6 +119,9 @@ private:
 
     Settings::AntiAliasing anti_alias_setting{};
     std::variant<std::monostate, FXAA, SMAA> anti_alias{};
+    /// Of the images FXAA and FSR 3 draw to.
+    VkFormat filter_format{VK_FORMAT_R16G16B16A16_SFLOAT};
+    VkExtent2D filter_extent{}; ///< Output size of the upscaler
     std::optional<HdrConvert> hdr_convert{};
     std::variant<std::monostate, SGSR, FSR, FSR3> sr_filter{};
 #ifdef HAS_RESHADE

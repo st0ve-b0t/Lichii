@@ -18,6 +18,7 @@
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_front_macros.h"
 #include "video_core/query_cache/query_base.h"
+#include "video_core/renderer_vulkan/present/filter_format.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/vertex_input_cache.h"
 
@@ -88,6 +89,10 @@ inline constexpr std::array ab_switches{
     // dispatch and draw are recorded together. Slots left from before are never used.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_HOIST", &MeshHoistSwitch,
                                  [] { return g_unlent_draw_costs.mesh_hoisted; }},
+    // The same. A slot can hold dispatches of both kinds: each says which it is.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_BATCH", &MeshBatchSwitch,
+                                 [] { return g_unlent_draw_costs.mesh_batched; },
+                                 "EDEN_NX2_MESH_HOIST"},
     // Guest threads and the back, under the buffer cache's mutex. Guest threads go on while the
     // switches flip: every read decides for itself, and either way is right at any time
     // (ReadBackWaits).
@@ -134,6 +139,11 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_LEAN_REPORTS", &VideoCommon::LeanReportsSwitch,
         [] { return VideoCommon::g_lean_reports.load(std::memory_order_relaxed); }},
+    // The thread that draws the frame to be presented, at each layer: the filters' images are made
+    // anew when it changed.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_PRESENT_10BIT", &Present10BitSwitch,
+        [] { return g_present_10bit_layers.load(std::memory_order_relaxed); }},
     // They only make it slower: for a plan that names them.
     delay_switch<VideoCommon::DelayProbe::Place::Back>,
     delay_switch<VideoCommon::DelayProbe::Place::Render>,
@@ -174,6 +184,12 @@ inline constexpr const char* render_ab_plan =
     "reports: LEAN_REPORTS, walks: UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
     "all: FRONT_WAKE_DUE + BACK_STREAM_UNIFORMS + UNLENT_FEWER_FENCES + LEAN_REPORTS + "
     "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
+
+/// EDEN_NX2_AB_CYCLE=gpu: what takes work off the host GPU. The first two do nothing unless Mesh
+/// shaders is Compute Fallback, the last one nothing unless FXAA or FSR 3 is on.
+inline constexpr const char* gpu_ab_plan =
+    "hoist: MESH_HOIST, batch: MESH_HOIST + MESH_BATCH, filters: PRESENT_10BIT, "
+    "all: MESH_HOIST + MESH_BATCH + PRESENT_10BIT";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

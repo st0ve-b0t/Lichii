@@ -17,7 +17,8 @@ class StagingBufferPool;
 
 class FXAA final : public AntiAliasPass {
 public:
-    explicit FXAA(const Device& device, MemoryAllocator& allocator, size_t image_count, VkExtent2D extent);
+    explicit FXAA(const Device& device, MemoryAllocator& allocator, size_t image_count,
+                  VkExtent2D extent, VkFormat format);
     ~FXAA() override;
 
     void Draw(const Device& device, Scheduler& scheduler, size_t image_index, VkImage* inout_image, VkImageView* inout_image_view) override;
@@ -43,6 +44,7 @@ private:
     };
     std::vector<Image> m_dynamic_images{};
     const VkExtent2D m_extent;
+    const VkFormat m_format; ///< Of the filter's own images
     const u32 m_image_count;
     vk::ShaderModule m_vertex_shader{};
     vk::ShaderModule m_fragment_shader{};

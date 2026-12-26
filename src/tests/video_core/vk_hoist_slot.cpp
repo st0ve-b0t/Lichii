@@ -52,6 +52,20 @@ struct Harness {
         return hoisted;
     }
 
+    /// The same with EDEN_NX2_MESH_BATCH: one that can't be hoisted opens a slot and is its first.
+    bool BatchedMeshDraw(const Vulkan::Framebuffer& framebuffer, int step) {
+        scheduler.KeepHoistSlots(true);
+        const bool hoisted = scheduler.CanHoist(&framebuffer);
+        if (!hoisted) {
+            scheduler.RequestOutsideRenderPassOperationContext();
+            scheduler.OpenHoistSlot();
+        }
+        scheduler.Hoist(Step(-step), Vulkan::Scheduler::HoistBarriers::Shared);
+        scheduler.RequestRenderpass(&framebuffer);
+        scheduler.Record(Step(step));
+        return hoisted;
+    }
+
     void Draw(const Vulkan::Framebuffer& framebuffer, int step) {
         scheduler.RequestRenderpass(&framebuffer);
         scheduler.Record(Step(step));
@@ -120,6 +134,30 @@ TEST_CASE("Mesh dispatches run before the pass they continue, whichever draw beg
     h.scheduler.Finish();
     // In their order, before their pass and after all that was recorded before it.
     CHECK(h.steps == std::vector{1, -2, -3, 2, 3, 100, -5, -7, 4, 5, 6, 7});
+}
+
+TEST_CASE("Mesh dispatches that share barriers run in the same places", "[video_core][vulkan]") {
+    Harness h;
+    Target a(h, 0x100000);
+    Target b(h, 0x200000);
+    h.Draw(a.framebuffer, 1);
+    CHECK_FALSE(h.BatchedMeshDraw(a.framebuffer, 2));
+    CHECK(h.BatchedMeshDraw(a.framebuffer, 3));
+    // One with barriers of its own among them: the switch was flipped.
+    CHECK(h.MeshDraw(a.framebuffer, 4));
+    CHECK(h.BatchedMeshDraw(a.framebuffer, 5));
+    CHECK_FALSE(h.BatchedMeshDraw(b.framebuffer, 6));
+    SECTION("the worker has the slot's commands") {
+        h.scheduler.DispatchWork();
+        CHECK_FALSE(h.BatchedMeshDraw(b.framebuffer, 7));
+        h.scheduler.Finish();
+        CHECK(h.steps == std::vector{1, -2, -3, -4, -5, 2, 3, 4, 5, -6, 6, -7, 7});
+    }
+    SECTION("the pass goes on") {
+        CHECK(h.BatchedMeshDraw(b.framebuffer, 7));
+        h.scheduler.Finish();
+        CHECK(h.steps == std::vector{1, -2, -3, -4, -5, 2, 3, 4, 5, -6, -7, 6, 7});
+    }
 }
 
 TEST_CASE("Mesh dispatches stay in place where the open pass may feed them",

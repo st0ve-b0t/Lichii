@@ -791,6 +791,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         ab_cycle.emplace(VideoCommon::AbCycle::ParsePlan(
                              std::string_view{plan} == "1"        ? default_ab_plan
                              : std::string_view{plan} == "render" ? render_ab_plan
+                             : std::string_view{plan} == "gpu"    ? gpu_ab_plan
                                                                   : plan,
                              ab_switches,
                              ab_launch_only, base),
@@ -7684,7 +7685,7 @@ void RasterizerVulkan::ReportUnlentDrawCosts() {
                  "tables or views changed, {:.0f} headers changed, {:.0f} uploads, {:.0f} "
                  "uncacheable | vertex input: {:.0f} recorded, {:.0f} repeats {} | dynamic state: "
                  "{:.0f} unchanged {} | emulated mesh draws: {:.0f} left the pass open, {:.0f} ran "
-                 "in place",
+                 "in place, {:.0f} shared barriers",
                  rate(costs.draws), rate(costs.image_hits), rate(costs.image_hits_across_frames),
                  missed(ImageMiss::Handles), missed(ImageMiss::Frame), missed(ImageMiss::Tables),
                  missed(ImageMiss::Headers), missed(ImageMiss::Upload),
@@ -7692,7 +7693,7 @@ void RasterizerVulkan::ReportUnlentDrawCosts() {
                  rate(costs.inputs_repeated),
                  UnlentInputDedup() ? "left out" : "recorded again", rate(costs.dynamic_unchanged),
                  UnlentDynamicSkip() ? "left early" : "walked", rate(costs.mesh_hoisted),
-                 rate(costs.mesh_in_place));
+                 rate(costs.mesh_in_place), rate(costs.mesh_batched));
     }
     costs = {.window_start = now};
 }

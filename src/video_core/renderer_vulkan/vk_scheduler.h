@@ -207,6 +207,16 @@ public:
     /// A command Hoist places at an earlier point of the command buffer.
     using HoistedCommand = std::function<void(vk::CommandBuffer)>;
 
+    /// What orders a slot's commands with the work around them.
+    enum class HoistBarriers : u8 {
+        /// Each command records its own.
+        Own,
+        /// Commands next to each other share one barrier before and one after them, so the GPU may
+        /// run them side by side. For compute commands that read nothing another one in the slot
+        /// writes and write nothing another one touches, or that order what they share themselves.
+        Shared,
+    };
+
     /// Call outside a render pass, right before requesting one: leaves a slot at this point of the
     /// command buffer. While the pass that begins next stays the active one, Hoist runs commands
     /// at the slot, before that pass, so they need not end it.
@@ -230,8 +240,9 @@ public:
     /// command not reading what that pass renders.
     [[nodiscard]] bool CanHoist(const Framebuffer* framebuffer) const;
 
-    /// Runs `command` at the slot. Only right after CanHoist returned true.
-    void Hoist(HoistedCommand&& command);
+    /// Runs `command` at the slot. Only right after CanHoist returned true, or right after
+    /// OpenHoistSlot, where the slot is the present point of the command buffer.
+    void Hoist(HoistedCommand&& command, HoistBarriers barriers = HoistBarriers::Own);
 
     /// Whether a slot is open at all (cheap; CanHoist decides for a given draw).
     [[nodiscard]] bool HasHoistSlot() const {
@@ -617,7 +628,11 @@ private:
     bool flush_pending{};
     /// OpenHoistSlot's slot, while Hoist may still add to it (only the recording thread
     /// touches it: it is dropped before its chunk goes to the worker).
-    std::shared_ptr<std::vector<HoistedCommand>> hoist_slot;
+    struct SlotCommand {
+        HoistedCommand run;
+        HoistBarriers barriers;
+    };
+    std::shared_ptr<std::vector<SlotCommand>> hoist_slot;
     u64 hoist_pass_serial{};   ///< render_pass_serial of the pass the slot precedes
     u64 hoist_record_serial{}; ///< record_serial right after the slot was recorded
     bool keep_hoist_slots{};   ///< KeepHoistSlots

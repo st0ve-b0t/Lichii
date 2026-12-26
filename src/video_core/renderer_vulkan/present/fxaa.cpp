@@ -15,8 +15,10 @@
 
 namespace Vulkan {
 
-FXAA::FXAA(const Device& device, MemoryAllocator& allocator, size_t image_count, VkExtent2D extent)
+FXAA::FXAA(const Device& device, MemoryAllocator& allocator, size_t image_count,
+           VkExtent2D extent, VkFormat format)
     : m_extent(extent)
+    , m_format(format)
     , m_image_count(u32(image_count))
 {
     CreateImages(device, allocator);
@@ -35,13 +37,13 @@ FXAA::~FXAA() = default;
 void FXAA::CreateImages(const Device& device, MemoryAllocator& allocator) {
     for (u32 i = 0; i < m_image_count; i++) {
         Image& image = m_dynamic_images.emplace_back();
-        image.image = CreateWrappedImage(allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
-        image.image_view = CreateWrappedImageView(device, image.image, VK_FORMAT_R16G16B16A16_SFLOAT);
+        image.image = CreateWrappedImage(allocator, m_extent, m_format);
+        image.image_view = CreateWrappedImageView(device, image.image, m_format);
     }
 }
 
 void FXAA::CreateRenderPasses(const Device& device) {
-    m_renderpass = CreateWrappedRenderPass(device, VK_FORMAT_R16G16B16A16_SFLOAT);
+    m_renderpass = CreateWrappedRenderPass(device, m_format);
 
     for (auto& image : m_dynamic_images) {
         image.framebuffer =

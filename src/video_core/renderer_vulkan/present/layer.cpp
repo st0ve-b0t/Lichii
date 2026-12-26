@@ -13,6 +13,7 @@
 
 #include "common/settings.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/renderer_vulkan/present/filter_format.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
 #include "video_core/renderer_vulkan/present/fsr3.h"
 #include "video_core/renderer_vulkan/present/sgsr.h"
@@ -70,6 +71,7 @@ Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler
     , device_memory(device_memory_)
     , filters(filters_)
     , image_count(image_count_)
+    , filter_extent(output_size)
 {
     CreateDescriptorPool(device);
     CreateDescriptorSets(device, layout);
@@ -80,7 +82,7 @@ Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler
     } else if (filters.get_scaling_filter() == Settings::ScalingFilter::SgsrEdge) {
         sr_filter.emplace<SGSR>(device, memory_allocator, image_count, output_size, true);
     } else if (filters.get_scaling_filter() == Settings::ScalingFilter::Fsr3) {
-        sr_filter.emplace<FSR3>(device, memory_allocator, image_count, output_size);
+        sr_filter.emplace<FSR3>(device, memory_allocator, image_count, output_size, filter_format);
     }
 }
 
@@ -134,6 +136,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
                                             Service::Nvnflinger::LayerStackId::Recording)) == 0;
 
     RefreshResources(device, framebuffer);
+    SetFilterFormat(device, framebuffer, hdr_output);
     if (!hdr_output) {
         SetAntiAliasPass(device);
     }
@@ -279,6 +282,48 @@ void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfi
     CreateRawImages(device, framebuffer);
 }
 
+void Layer::SetFilterFormat(const Device& device, const Tegra::FramebufferConfig& framebuffer,
+                            bool hdr_output) {
+    // 10 bits a channel hold what an 8 or 10 bit frame has, and what the filters make of them
+    // outside 0 to 1 the frame can't show. Two bits of alpha are enough only where nothing blends
+    // with it.
+    using Service::android::PixelFormat;
+    constexpr VkFormat narrow = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    const bool fits = !hdr_output && framebuffer.blending == Tegra::BlendMode::Opaque &&
+                      framebuffer.pixel_format != PixelFormat::RgbaFp16;
+    const VkFormat format =
+        Present10BitSwitch().On() && fits &&
+                device.IsFormatSupported(narrow,
+                                         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                             VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+                                         FormatType::Optimal)
+            ? narrow
+            : VK_FORMAT_R16G16B16A16_SFLOAT;
+    const bool has_fxaa = std::holds_alternative<FXAA>(anti_alias);
+    const bool has_fsr3 = std::holds_alternative<FSR3>(sr_filter);
+    if (format == narrow && (has_fxaa || has_fsr3)) {
+        g_present_10bit_layers.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (format == filter_format) {
+        return;
+    }
+    filter_format = format;
+    if (!has_fxaa && !has_fsr3) {
+        return;
+    }
+    for (const u64 tick : resource_ticks) {
+        scheduler.Wait(tick);
+    }
+    if (has_fxaa) {
+        anti_alias.emplace<std::monostate>(); // SetAntiAliasPass makes the new one.
+    }
+    if (has_fsr3) {
+        sr_filter.emplace<FSR3>(device, memory_allocator, image_count, filter_extent,
+                                filter_format);
+    }
+}
+
 void Layer::SetAntiAliasPass(const Device& device) {
     if (!std::holds_alternative<std::monostate>(anti_alias) && anti_alias_setting == filters.get_anti_aliasing())
         return;
@@ -292,7 +337,8 @@ void Layer::SetAntiAliasPass(const Device& device) {
 
     switch (anti_alias_setting) {
     case Settings::AntiAliasing::Fxaa:
-        anti_alias.emplace<FXAA>(device, memory_allocator, image_count, render_area);
+        anti_alias.emplace<FXAA>(device, memory_allocator, image_count, render_area,
+                                 filter_format);
         break;
     case Settings::AntiAliasing::Smaa:
         anti_alias.emplace<SMAA>(device, memory_allocator, image_count, render_area);

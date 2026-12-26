@@ -3765,8 +3765,13 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         if (HoistsMeshDispatches()) {
             draws_cell = std::make_shared<MeshEmulationDraws>();
         }
-        auto dispatch = [this, draws_cell, descriptor_data, chunks = std::move(mesh_chunks),
-                         rescaling_data = rescaling.Data(),
+        const bool hoists{HoistsMeshDispatches() && !writes_storage};
+        // Its barriers can be shared with the other dispatches at the slot: each writes only
+        // buffers of its own draw (it writes no storage), but for the arena counter of the
+        // distribution passes, whose own barriers order them, and reads none of the others'.
+        const bool batches{hoists && MeshBatchSwitch().On()};
+        auto dispatch = [this, draws_cell, descriptor_data, batches,
+                         chunks = std::move(mesh_chunks), rescaling_data = rescaling.Data(),
                          is_rescaling = texture_cache.IsRescaling(),
                          uses_render_area = render_area.uses_render_area,
                          render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {
@@ -3811,10 +3816,12 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             // The scheduler orders earlier compute writes only before the next render pass
             // (COMPUTE -> ALL_GRAPHICS); these dispatches run before it, and the programs read
             // what the game's compute passes wrote (foliage instance lists, for one).
-            memory_barrier(VK_ACCESS_MEMORY_WRITE_BIT,
-                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            if (!batches) {
+                memory_barrier(VK_ACCESS_MEMORY_WRITE_BIT,
+                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
             boost::container::small_vector<DescriptorUpdateEntry, 16> entries;
             if (num_descriptor_entries != 0) {
                 entries.assign(descriptor_data, descriptor_data + num_descriptor_entries);
@@ -3903,11 +3910,16 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                     cmdbuf.DispatchIndirect(chunk_args.buffer, chunk_args.offset);
                 }
             }
-            memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
-                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+            if (!batches) {
+                memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+            }
         };
+        const auto barriers{batches ? Scheduler::HoistBarriers::Shared
+                                    : Scheduler::HoistBarriers::Own};
+        g_unlent_draw_costs.mesh_batched += batches ? 1 : 0;
         // Ending the render pass for every dispatch reopens it for every draw, which a tile
         // based GPU pays for with a load and a store of the targets. While the pass the previous
         // emulated mesh draw began is still the active one and this draw continues it, nothing
@@ -3915,11 +3927,10 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         // render, so it runs at the slot left before that pass and the pass stays open
         // (Scheduler::OpenHoistSlot). A program that writes buffers or images stays in its
         // place: an earlier draw of the pass could read them.
-        const bool hoists{HoistsMeshDispatches() && !writes_storage};
         scheduler.KeepHoistSlots(MeshHoistSwitch().On());
         if (hoists && IsBuilt() && !mesh_reads_target &&
             scheduler.CanHoist(framebuffer)) {
-            scheduler.Hoist(std::move(dispatch));
+            scheduler.Hoist(std::move(dispatch), barriers);
             ++g_unlent_draw_costs.mesh_hoisted;
         } else {
             ++g_unlent_draw_costs.mesh_in_place;
@@ -3933,9 +3944,15 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                     build->Wait(!worker_only_build);
                 });
             }
-            scheduler.Record(std::move(dispatch));
-            if (hoists) {
+            if (batches) {
+                // At the slot instead of ahead of it, so that later ones share its barriers.
                 scheduler.OpenHoistSlot();
+                scheduler.Hoist(std::move(dispatch), barriers);
+            } else {
+                scheduler.Record(std::move(dispatch));
+                if (hoists) {
+                    scheduler.OpenHoistSlot();
+                }
             }
         }
         pending_mesh_draws = std::move(draws_cell);

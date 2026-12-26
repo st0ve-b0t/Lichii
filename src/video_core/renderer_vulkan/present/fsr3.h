@@ -31,7 +31,7 @@ class Scheduler;
 class FSR3 {
 public:
     explicit FSR3(const Device& device, MemoryAllocator& memory_allocator,
-                  size_t image_count, VkExtent2D extent);
+                  size_t image_count, VkExtent2D extent, VkFormat format);
     ~FSR3();
 
     /// Run the full FSR 3 pipeline and return the upscaled image view.
@@ -60,6 +60,7 @@ private:
     MemoryAllocator& m_memory_allocator;
     const size_t m_image_count;
     const VkExtent2D m_extent;
+    const VkFormat m_format; ///< Of the filter's own images
 
     enum Stage {
         Easu,     // Edge-adaptive spatial upsampling + temporal accumulation

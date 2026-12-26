@@ -218,6 +218,7 @@ add_library(video_core STATIC
     renderer_vulkan/present/fsr.cpp
     renderer_vulkan/present/fsr.h
     renderer_vulkan/present/fsr3.cpp
+    renderer_vulkan/present/filter_format.h
     renderer_vulkan/present/fsr3.h
     renderer_vulkan/present/fxaa.cpp
     renderer_vulkan/present/fxaa.h

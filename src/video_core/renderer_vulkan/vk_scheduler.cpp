@@ -567,11 +567,40 @@ void Scheduler::OpenHoistSlot() {
     if (state.renderpass) {
         return;
     }
-    auto slot = std::make_shared<std::vector<HoistedCommand>>();
+    auto slot = std::make_shared<std::vector<SlotCommand>>();
     Record([slot](vk::CommandBuffer cmdbuf) {
-        for (const HoistedCommand& command : *slot) {
-            command(cmdbuf);
+        // As GraphicsPipeline::ConfigureDraw records them around a dispatch in its place: all that
+        // came before is visible to the dispatches, and what they write to the draws.
+        static constexpr VkMemoryBarrier BEFORE{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        };
+        static constexpr VkMemoryBarrier AFTER{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        };
+        bool sharing = false;
+        const auto share = [&](bool on) {
+            if (on == std::exchange(sharing, on)) {
+                return;
+            }
+            if (on) {
+                cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, BEFORE);
+            } else {
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, AFTER);
+            }
+        };
+        for (const SlotCommand& command : *slot) {
+            share(command.barriers == HoistBarriers::Shared);
+            command.run(cmdbuf);
         }
+        share(false);
     });
     // Assigned after Record: a full chunk makes Record dispatch, which drops the previous slot.
     hoist_slot = std::move(slot);
@@ -599,12 +628,12 @@ bool Scheduler::CanHoist(const Framebuffer* framebuffer) const {
            deferred_clear.framebuffer != framebuffer && ContinuesActivePass(framebuffer);
 }
 
-void Scheduler::Hoist(HoistedCommand&& command) {
+void Scheduler::Hoist(HoistedCommand&& command, HoistBarriers barriers) {
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Hoist");
     }
     ASSERT(hoist_slot != nullptr);
-    hoist_slot->push_back(std::move(command));
+    hoist_slot->push_back({std::move(command), barriers});
 }
 
 void Scheduler::DispatchWork() {

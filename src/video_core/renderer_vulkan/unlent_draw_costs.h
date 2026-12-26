@@ -63,6 +63,14 @@ namespace Vulkan {
     return value;
 }
 
+/// EDEN_NX2_MESH_BATCH=1, with EDEN_NX2_MESH_HOIST: the dispatches of emulated mesh draws that
+/// run before the same pass share one barrier before and one after them, instead of a pair each.
+/// Each barrier waits until the GPU is idle and, on RADV, writes back and drops its L2 cache.
+[[nodiscard]] inline VideoCommon::LiveSwitch& MeshBatchSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_MESH_BATCH"};
+    return value;
+}
+
 /// EDEN_NX2_UNLENT_FEWER_FENCES=1: an unlent draw whose pipeline has no separate set does not count
 /// itself for one. The count is a locked add right after the draw's uniforms went to
 /// write-combined memory, so it waits until they left the CPU.
@@ -148,6 +156,7 @@ struct UnlentDrawCosts {
     u64 inputs_repeated{}; ///< the same input again, left out with the switch on
     u64 mesh_emulations{}; ///< draws on the compute fallback (EDEN_NX2_UNLENT_MESH_EMULATION)
     u64 mesh_hoisted{};    ///< emulated mesh draws, lent or not, that left the pass open
+    u64 mesh_batched{};    ///< emulated mesh draws whose dispatches shared their barriers
     u64 mesh_in_place{};   ///< ...and those whose dispatches ran outside any pass, in their place
     u64 set_counts_left_out{}; ///< EDEN_NX2_UNLENT_FEWER_FENCES
     u64 dynamic_unchanged{}; ///< nothing to record, left early with the switch on
