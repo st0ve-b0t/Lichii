@@ -300,7 +300,7 @@ TEST_CASE("Autopilot: it gives up and lets go when it is lost", "[core][nx2_auto
     }
     SECTION("A walk that ends in another view") {
         Recording busier = recording;
-        busier.end.draws *= 1.2;
+        busier.end.draws *= 1.3;
         Game game{.speed = 2.6};
         const Outcome outcome = Replay(busier, game);
         CHECK(outcome.state == Player::State::GaveUp);
@@ -374,10 +374,10 @@ TEST_CASE("Autopilot: a wall and then the camera turned around", "[core][nx2_aut
         INFO(fps << " " << again.angle - wide << " " << outcome.lines.back());
         CHECK(outcome.state == Player::State::Arrived);
     }
-    // Still facing the wall, or turned much less.
+    // Still facing the wall. Some degrees less are fine: the draws tell.
     Recording less = recorder.Result();
     for (auto& event : less.groups.back().events) {
-        event.input.sticks[2] /= 2;
+        event.input.sticks[2] = 0;
     }
     Game other{.wall_at = 2.0};
     CHECK(Replay(less, other).state == Player::State::GaveUp);

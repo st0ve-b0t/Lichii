@@ -145,7 +145,7 @@ TEST_CASE("A front near its target looks on instead of sleeping", "[video_core][
     std::atomic<u64> waits{};
     std::thread front{[&] {
         std::mt19937 random{7};
-        const auto near = [&](const FrontSleep::For& wait) {
+        const auto is_near = [&](const FrontSleep::For& wait) {
             return positions.Reached({wait.target, false, wait.on_engine}, FrontSleep::Lead);
         };
         for (u64 target = 1; target < End; target += random() % 700) {
@@ -153,7 +153,7 @@ TEST_CASE("A front near its target looks on instead of sleeping", "[video_core][
             while (!positions.Reached(wait, 0)) {
                 positions.sleep.SleepUnlessNear(
                     wait, [&](const FrontSleep::For& now) { return positions.Reached(now, 0); },
-                    near, [] {});
+                    is_near, [] {});
             }
             ++waits;
         }
