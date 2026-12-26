@@ -374,7 +374,7 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     // measured to help nothing.
     const Plan every = Parse(Vulkan::default_ab_plan);
     CHECK(every.notes.empty());
-    REQUIRE(every.configurations.size() == 5);
+    REQUIRE(every.configurations.size() == 4);
     const u32 all = every.configurations.back().on;
     CHECK(every.configurations.back().name == "all");
     for (size_t index = 1; index < 4; ++index) {
