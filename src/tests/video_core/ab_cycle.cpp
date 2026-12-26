@@ -377,7 +377,7 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     REQUIRE(every.configurations.size() == 4);
     const u32 all = every.configurations.back().on;
     CHECK(every.configurations.back().name == "all");
-    for (size_t index = 1; index < 4; ++index) {
+    for (size_t index = 1; index < 3; ++index) {
         CHECK((all & every.configurations[index].on) == every.configurations[index].on);
     }
     for (const char* const name :
@@ -407,6 +407,13 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
         further |= on;
     }
     CHECK(next.configurations.back().on == further);
+    // What takes work off the host GPU: "batch" is every switch.
+    const Plan gpu = Parse(Vulkan::gpu_ab_plan);
+    CHECK(gpu.notes.empty());
+    REQUIRE(gpu.configurations.size() == 3);
+    CHECK(gpu.configurations[1].on == Bit("EDEN_NX2_MESH_HOIST"));
+    CHECK(gpu.configurations[2].on ==
+          (Bit("EDEN_NX2_MESH_HOIST") | Bit("EDEN_NX2_MESH_BATCH")));
     CHECK(Parse("pins-back: PIN_BACK_ONLY, readback: READBACK_EXACT + READBACK_SUBMIT")
               .configurations.size() == 3);
 }

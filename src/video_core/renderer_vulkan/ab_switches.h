@@ -93,6 +93,10 @@ inline constexpr std::array ab_switches{
     // dispatch and draw are recorded together. Slots left from before are never used.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_HOIST", &MeshHoistSwitch,
                                  [] { return g_unlent_draw_costs.mesh_hoisted; }},
+    // The same. A slot can hold dispatches of both kinds: each says which it is.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_BATCH", &MeshBatchSwitch,
+                                 [] { return g_unlent_draw_costs.mesh_batched; },
+                                 "EDEN_NX2_MESH_HOIST"},
     // Guest threads and the back, under the buffer cache's mutex. Guest threads go on while the
     // switches flip: every read decides for itself, and either way is right at any time
     // (ReadBackWaits).
@@ -180,6 +184,11 @@ inline constexpr const char* render_ab_plan =
 inline constexpr const char* render2_ab_plan =
     "images: UNLENT_IMAGES_BY_VIEW, input: BACK_VERTEX_INPUT, once: FRONT_WAKE_ONCE, "
     "all: UNLENT_IMAGES_BY_VIEW + BACK_VERTEX_INPUT + FRONT_WAKE_ONCE";
+
+/// EDEN_NX2_AB_CYCLE=gpu: what takes work off the host GPU. Nothing unless Mesh shaders is
+/// Compute Fallback. "batch" is both, as MESH_BATCH acts only with MESH_HOIST.
+inline constexpr const char* gpu_ab_plan =
+    "hoist: MESH_HOIST, batch: MESH_HOIST + MESH_BATCH";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {
