@@ -62,11 +62,11 @@ public:
         waiting.store(false, std::memory_order_relaxed);
     }
 
-    /// Sleep for a front that may be near its target already, `near(For)`: it looks for a while
+    /// Sleep for a front that may be near its target already, `is_near(For)`: it looks for a while
     /// before it sleeps. It isn't waiting meanwhile, so no one wakes it.
     template <typename Over, typename Near, typename Pause>
-    void SleepUnlessNear(For wait, Over&& over, Near&& near, Pause&& pause) {
-        if (FrontWakeOnceSwitch().On() && FrontWakeDueSwitch().On() && near(wait)) {
+    void SleepUnlessNear(For wait, Over&& over, Near&& is_near, Pause&& pause) {
+        if (FrontWakeOnceSwitch().On() && FrontWakeDueSwitch().On() && is_near(wait)) {
             const auto end = std::chrono::steady_clock::now() + AwakeTime;
             do {
                 for (u32 i = 0; i < 32; ++i) {
