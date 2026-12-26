@@ -78,10 +78,6 @@ inline constexpr std::array ab_switches{
     // oldest ones.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_IMAGES_BY_VIEW", &UnlentImagesByViewSwitch,
                                  [] { return g_unlent_draw_costs.image_hits_by_view; }},
-    // Back. Where a draw's texture handles are read, which its packet says.
-    VideoCommon::AbCycle::Switch{
-        "EDEN_NX2_BACK_HANDLES", &VideoCommon::BackDrawCosts::BackHandlesSwitch,
-        [] { return VideoCommon::BackDrawCosts::g_counts.handles_read_on_back; }},
     // Back. Each packet has the draw's vertex input or doesn't. What the back keeps follows from
     // the registers written since, noted either way, and GPURender forgets the input it recorded
     // when another is.
@@ -191,19 +187,14 @@ inline constexpr const char* default_ab_plan =
 inline constexpr const char* render_ab_plan =
     "wake: FRONT_WAKE_DUE, stream: BACK_STREAM_UNIFORMS, fences: UNLENT_FEWER_FENCES, "
     "reports: LEAN_REPORTS, walks: UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
-    "all: FRONT_WAKE_DUE + UNLENT_FEWER_FENCES + LEAN_REPORTS + "
+    "all: FRONT_WAKE_DUE + BACK_STREAM_UNIFORMS + UNLENT_FEWER_FENCES + LEAN_REPORTS + "
     "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
 
-/// EDEN_NX2_AB_CYCLE=render2: more work off GPURender. The baseline has the first round on, and what
-/// was measured to help before it, but not BACK_STREAM_UNIFORMS: it gave GPUBack 1.5 ms a frame,
-/// and everything together was slower with it than FRONT_WAKE_DUE alone.
+/// EDEN_NX2_AB_CYCLE=render2: more work off GPURender, on top of what the environment has on. The
+/// first round should be: FRONT_WAKE_ONCE does nothing without FRONT_WAKE_DUE.
 inline constexpr const char* render2_ab_plan =
-    "base: UNLENT_MESH_EMULATION + ZPASS_KEEPS + BACK_UNIFORM_KEEP + UPLOAD_RUNS + "
-    "FRONT_WAKE_DUE + UNLENT_FEWER_FENCES + LEAN_REPORTS + "
-    "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
-    "images: UNLENT_IMAGES_BY_VIEW, input: BACK_VERTEX_INPUT, handles: BACK_HANDLES, "
-    "once: FRONT_WAKE_ONCE, "
-    "all: UNLENT_IMAGES_BY_VIEW + BACK_VERTEX_INPUT + BACK_HANDLES + FRONT_WAKE_ONCE";
+    "images: UNLENT_IMAGES_BY_VIEW, input: BACK_VERTEX_INPUT, once: FRONT_WAKE_ONCE, "
+    "all: UNLENT_IMAGES_BY_VIEW + BACK_VERTEX_INPUT + FRONT_WAKE_ONCE";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

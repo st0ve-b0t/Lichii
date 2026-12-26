@@ -1435,11 +1435,8 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
         const bool has_owed = buffer_cache.Nx2HasOwed();
         // Always snapshot handle cbuf bytes on GPUBack into render_inline_ring so GPURender never
         // races with guest CPU writes to dynamic cbufs/SSBOs after back-side fence releases.
-        // Reading them here is as right: nothing the back has seen may change them before the draw.
         bool can_defer_handles = !handle_has_indirect_ssbo_ptr && handle_ssbo_stages_mask == 0 &&
-                                 buffer_cache.runtime.HasRenderUniformPool() &&
-                                 !VideoCommon::BackDrawCosts::BackHandlesSwitch().On();
-        VideoCommon::BackDrawCosts::g_counts.handles_read_on_back += can_defer_handles ? 0 : 1;
+                                 buffer_cache.runtime.HasRenderUniformPool();
         static constexpr u32 MaxInlineHandleCbufBytes = 4096;
         if (can_defer_handles) {
             for (u32 sm = handle_cbuf_stages_mask; sm != 0 && can_defer_handles; sm &= sm - 1) {
