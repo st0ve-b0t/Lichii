@@ -38,6 +38,7 @@ struct Game {
     double entered{100.0};
     double frame{};
     double x{};
+    double angle{}; ///< Of the camera, turned once a frame like the game does it
     double walked{};
     u64 presents{};
     u64 draws{};
@@ -63,7 +64,7 @@ struct Game {
         case Place::Loading:
             return 60;
         case Place::Forest:
-            return 2200 + static_cast<u64>(30.0 * x);
+            return 2200 + static_cast<u64>(30.0 * x + 8.0 * angle);
         }
         return 0;
     }
@@ -81,7 +82,7 @@ struct Game {
                 } else if (place == Place::Loading) {
                     value = 5.0;
                 } else if (place == Place::Forest) {
-                    value = 120.0 + 80.0 * std::sin((column + x * 4.0) * 0.5) * std::cos(y * 0.6) +
+                    value = 120.0 + 80.0 * std::sin((column + x * 4.0 + angle * 0.45) * 0.5) * std::cos(y * 0.6) +
                             static_cast<double>(noise() % 5);
                 }
                 picture.luma[y * Picture::Width + column] = static_cast<u8>(value);
@@ -133,6 +134,9 @@ struct Game {
         const bool stalled = place == Place::Loading && here > load * 0.3 && here < load * 0.6;
         frame += step;
         if (frame >= 1.0 / fps && !stalled) {
+            if (place == Place::Forest) {
+                angle += 120.0 * frame * input.sticks[2] / Full;
+            }
             frame = 0.0;
             ++presents;
             draws += DrawsAFrame();
@@ -335,6 +339,86 @@ TEST_CASE("Autopilot: something in the way makes every walk end alike", "[core][
     }
 }
 
+TEST_CASE("Autopilot: a wall and then the camera turned around", "[core][nx2_autopilot]") {
+    Recorder recorder;
+    Game game{.wall_at = 2.0};
+    auto state = Recorder::State::Recording;
+    const auto hold = [&](double seconds, const Input& input) {
+        for (double at = 0.0; at < seconds && state == Recorder::State::Recording; at += 0.004) {
+            state = recorder.See(game.Step(input), input);
+        }
+    };
+    hold(12.0, {});
+    hold(0.15, {.buttons = A});
+    hold(2.0, {});
+    hold(0.15, {.buttons = A});
+    hold(9.0, {});
+    hold(3.0, {.sticks = {0, Full, 0, 0}});
+    hold(2.0, {});
+    hold(1.5, {.sticks = {0, 0, Full, 0}});
+    hold(40.0, {});
+    REQUIRE(state == Recorder::State::Finished);
+    const double wide = game.angle;
+    for (const double fps : {25.0, 33.0, 40.0, 47.0, 60.0}) {
+        Game again{.fps = fps, .wall_at = 2.0};
+        const Outcome outcome = Replay(recorder.Result(), again);
+        INFO(fps << " " << again.angle - wide << " " << outcome.lines.back());
+        CHECK(outcome.state == Player::State::Arrived);
+    }
+    // Still facing the wall, or turned much less.
+    Recording less = recorder.Result();
+    for (auto& event : less.groups.back().events) {
+        event.input.sticks[2] /= 2;
+    }
+    Game other{.wall_at = 2.0};
+    CHECK(Replay(less, other).state == Player::State::GaveUp);
+}
+
+TEST_CASE("Autopilot: slow frames never make two presses of one", "[core][nx2_autopilot]") {
+    Picture before;
+    Picture after;
+    before.luma.fill(50);
+    after.luma.fill(150);
+    const Scene scene{.wait = 5, .held = 3, .alike = 3, .draws = 2000, .picture = before};
+    for (const double gap : {0.016, 0.2, 0.35, 0.5, 1.0, 1.7, 3.0}) {
+        for (const double length : {0.05, 0.1, 0.3, 0.6}) {
+            Recording one;
+            one.groups.push_back({.before = scene,
+                                  .events = {{.at = 0, .input = {.buttons = A}},
+                                             {.at = length, .input = {}}}});
+            one.end = scene;
+            one.end.picture = after;
+            Player player{one, [](const std::string&) {}};
+            double now = 0.0;
+            double next = 0.0;
+            double begun = -1.0;
+            u64 frames = 0;
+            int presses = 0;
+            bool down = false;
+            while (now < 200.0) {
+                now += 0.004;
+                if (now >= next) {
+                    ++frames;
+                    next = now + (begun < 0.0 ? 0.016 : gap);
+                }
+                // The game went on after the press, 4 slow frames later.
+                const bool gone = begun >= 0.0 && now > begun + 4.0 * gap;
+                static_cast<void>(player.See({.now = now,
+                                              .presents = frames,
+                                              .draws = frames * 2000,
+                                              .picture = gone ? after : before}));
+                const bool pressed = !player.Now().Neutral();
+                presses += pressed && !down ? 1 : 0;
+                begun = pressed && begun < 0.0 ? now : begun;
+                down = pressed;
+            }
+            INFO(gap << " " << length);
+            CHECK(presses == 1);
+            CHECK_FALSE(down);
+        }
+    }
+}
+
 TEST_CASE("Autopilot: nothing is held while no frame comes", "[core][nx2_autopilot]") {
     const Recording recording = Record();
     Game game;
@@ -344,7 +428,7 @@ TEST_CASE("Autopilot: nothing is held while no frame comes", "[core][nx2_autopil
     }
     Moment moment = game.Step(player.Now());
     moment.picture.reset();
-    for (int step = 0; step < 100; ++step) {
+    for (int step = 0; step < 200; ++step) {
         moment.now += 0.01;
         static_cast<void>(player.See(moment));
     }
@@ -431,6 +515,16 @@ TEST_CASE("Autopilot: the game never writes the player's saves", "[core][nx2_aut
     CHECK_FALSE(missing.Error().empty());
     CHECK(empty != real);
     CHECK(empty != run);
+
+    // Killed before the marker was written, or while an old copy was deleted.
+    std::filesystem::create_directories(folder.path / "killed.run");
+    Put(folder.path / "killed.save/.lichii-autopilot-copy", "");
+    Put(folder.path / "killed.save/user/save/half", "half");
+    SaveCopy killed{folder.path / "killed", true};
+    const auto anew = killed.Directory(real, Title);
+    CHECK(killed.Error().empty());
+    CHECK(Get(anew / slot / "0400486024DEC000/file0") == "further");
+    CHECK_FALSE(std::filesystem::exists(anew / "user/save/half"));
 
     // A folder of somebody else's stays.
     Put(folder.path / "other.run/precious", "keep");
