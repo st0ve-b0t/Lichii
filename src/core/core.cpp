@@ -25,6 +25,7 @@
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
 #include "common/nx2_activity.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/nx2_sampler.h"
 #include "common/adpf.h"
 #include "common/scope_exit.h"
@@ -39,6 +40,7 @@
 #include "core/core_timing.h"
 #include "core/cpu_manager.h"
 #include "core/debugger/debugger.h"
+#include "core/debugger/nx2_autopilot.h"
 #include "core/debugger/nx2_debug_tools.h"
 #include "core/debugger/nx2_report_text.h"
 #include "core/debugger/nx2_session_use.h"
@@ -589,6 +591,13 @@ struct System::Impl {
             return SystemResultStatus::ErrorSystemFiles;
         }
 
+        // The saves are a copy that the next run deletes, so nobody may start to play here.
+        if (static bool booted{}; Common::Autopilot::On() && std::exchange(booted, true)) {
+            LOG_ERROR(Core, "Autopilot | REFUSED: this Lichii was started for one autopilot run. "
+                            "Close it and start Lichii normally to play");
+            return SystemResultStatus::ErrorUnknown;
+        }
+
         VideoCommon::StutterTrace::BootMarker("boot_start");
         EnsureFilesystem();
         if (params.launch_type == Service::AM::LaunchType::FrontendInitiated) {
@@ -795,6 +804,7 @@ struct System::Impl {
         }
         VideoCore::Nx2Debug::BeginSession();
         debug_service = Nx2Debug::MaybeStartService(system, name, params.program_id);
+        autopilot = Autopilot::MaybeStartService(system, program_id);
         Nx2Sampler::StartFromEnvironment();
         return SystemResultStatus::Success;
     }
@@ -803,6 +813,7 @@ struct System::Impl {
         Nx2Debug::SessionUse::BeginTeardown();
         VideoCore::Nx2Debug::EndSession();
         debug_service.reset();
+        autopilot.reset();
         Common::CriticalPath::StopSession();
         SetShuttingDown(true);
         Common::ADPF::Shutdown();
@@ -1003,8 +1014,10 @@ struct System::Impl {
     bool exit_locked : 1 = false;
     bool exit_requested : 1 = false;
     bool nvdec_active : 1 = false;
-    /// EDEN_NX2_DEBUG_SERVER; the last member, so it stops before anything it reads goes away.
+    /// EDEN_NX2_DEBUG_SERVER and EDEN_NX2_AUTOPILOT; the last members, so they stop before anything
+    /// they read goes away.
     std::unique_ptr<Nx2Debug::Service> debug_service;
+    std::unique_ptr<Autopilot::Service> autopilot;
 
     void EnsureGeneralChannelInitialized(System& system) {
         if (!general_channel_event) {

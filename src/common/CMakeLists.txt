@@ -57,6 +57,7 @@ add_library(
     code_module.h
     nx2_activity.cpp
     nx2_activity.h
+    nx2_autopilot_state.h
     nx2_module_table.h
     nx2_sampler.cpp
     nx2_sampler.h
