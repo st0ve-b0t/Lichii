@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <deque>
 #include <map>
@@ -318,7 +319,14 @@ TEST_CASE("AbCycle: a flip sets every switch and ends the keeps", "[video_core]"
     VideoCommon::DeferredUniformKeep uniforms;
     VideoCommon::RecordedVertexInput vertex_input;
     const u32 every = (1U << Vulkan::ab_switches.size()) - 1;
-    for (u32 on = 0; on <= every; ++on) {
+    // None, each alone, all but each, and all: every subset would be millions.
+    std::vector<u32> sets{0};
+    for (size_t index = 0; index < Vulkan::ab_switches.size(); ++index) {
+        sets.push_back(1U << index);
+        sets.push_back(every & ~(1U << index));
+    }
+    sets.push_back(every);
+    for (const u32 on : sets) {
         uniforms.Copied(1, 2, 0x1000, 0x100);
         vertex_input.Record({}, 5);
         const u64 syncs = VideoCommon::Nx2FastDraw::SyncSerial();
@@ -366,10 +374,10 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     // measured to help nothing.
     const Plan every = Parse(Vulkan::default_ab_plan);
     CHECK(every.notes.empty());
-    REQUIRE(every.configurations.size() == 5);
+    REQUIRE(every.configurations.size() == 4);
     const u32 all = every.configurations.back().on;
     CHECK(every.configurations.back().name == "all");
-    for (size_t index = 1; index < 4; ++index) {
+    for (size_t index = 1; index < 3; ++index) {
         CHECK((all & every.configurations[index].on) == every.configurations[index].on);
     }
     for (const char* const name :
@@ -386,6 +394,26 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
         groups |= render.configurations[index].on;
     }
     CHECK(render.configurations.back().on == groups);
+    // The next round, on top of a launch that has the first one on: one switch each, then all.
+    const Plan next = Parse(Vulkan::render2_ab_plan, groups);
+    CHECK(next.notes.empty());
+    REQUIRE(next.configurations.size() == 5);
+    CHECK(next.configurations[0].on == groups);
+    u32 further = groups;
+    for (size_t index = 1; index < 4; ++index) {
+        const u32 on = next.configurations[index].on;
+        CHECK((on & groups) == groups);
+        CHECK(std::popcount(on ^ groups) == 1);
+        further |= on;
+    }
+    CHECK(next.configurations.back().on == further);
+    // What takes work off the host GPU: "batch" is every switch.
+    const Plan gpu = Parse(Vulkan::gpu_ab_plan);
+    CHECK(gpu.notes.empty());
+    REQUIRE(gpu.configurations.size() == 3);
+    CHECK(gpu.configurations[1].on == Bit("EDEN_NX2_MESH_HOIST"));
+    CHECK(gpu.configurations[2].on ==
+          (Bit("EDEN_NX2_MESH_HOIST") | Bit("EDEN_NX2_MESH_BATCH")));
     CHECK(Parse("pins-back: PIN_BACK_ONLY, readback: READBACK_EXACT + READBACK_SUBMIT")
               .configurations.size() == 3);
 }

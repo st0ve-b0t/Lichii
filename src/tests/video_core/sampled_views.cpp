@@ -9,6 +9,7 @@
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/image_view_info.h"
+#include "video_core/texture_cache/image_view_slots.h"
 #include "video_core/texture_cache/sampled_views.h"
 
 namespace {
@@ -160,4 +161,65 @@ TEST_CASE("Views kept from an earlier frame mark their images used, or are resol
     CHECK(touched.empty());
     cache.images[image].modification_tick = 2;
     CHECK(keep());
+}
+
+TEST_CASE("Resolved views stand while the draw's own views and table do",
+          "[video_core][texture_cache]") {
+    struct Table {
+        GPUVAddr current_gpu_addr{0x5000};
+        u32 current_limit{255};
+        u64 changes{3};
+    } table;
+    Cache cache;
+    VideoCommon::ImageViewSlots<ImageViewBase> slots;
+    REQUIRE(slots.insert(VideoCommon::NullImageViewParams{}) == VideoCommon::NULL_IMAGE_VIEW_ID);
+    const ImageId image = cache.AddImage();
+    const auto add = [&] {
+        const ImageViewInfo info{ImageViewType::e2D, PixelFormat::A8B8G8R8_UNORM};
+        return slots.insert(info, cache.images[image].info, image, u64{0x10000});
+    };
+    const ImageViewId first = add();
+    const ImageViewId second = add();
+    const ImageViewId other = add();
+    const std::vector<View> views{{first}, {second}, {first}};
+    VideoCommon::ResolvedViews resolved;
+    resolved.Keep(views, slots, table);
+    CHECK(resolved.Stand(views, slots, table));
+
+    // Another view goes, and the table is invalidated for it: its headers are read again.
+    slots.erase(other);
+    ++table.changes;
+    CHECK(resolved.Stand(views, slots, table));
+
+    SECTION("a view that is deleted, or whose slot a new view took") {
+        slots.erase(second);
+        CHECK_FALSE(resolved.Stand(views, slots, table));
+        // `other`'s slot is free too: take both.
+        const ImageViewId a = add();
+        const ImageViewId b = add();
+        REQUIRE((a == second || b == second));
+        CHECK_FALSE(resolved.Stand(views, slots, table));
+    }
+    SECTION("a view whose image changed its scale") {
+        slots.BumpGeneration(first);
+        CHECK_FALSE(resolved.Stand(views, slots, table));
+    }
+    SECTION("another table") {
+        table.current_gpu_addr += 32;
+        CHECK_FALSE(resolved.Stand(views, slots, table));
+        table.current_gpu_addr -= 32;
+        table.current_limit = 127;
+        CHECK_FALSE(resolved.Stand(views, slots, table));
+    }
+    SECTION("the null view may be an image that could not be made: a new read tries again") {
+        const std::vector<View> with_null{{first}, {VideoCommon::NULL_IMAGE_VIEW_ID}};
+        resolved.Keep(with_null, slots, table);
+        CHECK(resolved.Stand(with_null, slots, table));
+        ++table.changes;
+        CHECK_FALSE(resolved.Stand(with_null, slots, table));
+        // Kept anew without it, nothing of it stays.
+        resolved.Keep(views, slots, table);
+        ++table.changes;
+        CHECK(resolved.Stand(views, slots, table));
+    }
 }

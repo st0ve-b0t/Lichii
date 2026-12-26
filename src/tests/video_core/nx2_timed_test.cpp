@@ -54,7 +54,7 @@ TEST_CASE("Nx2TimedTest: says when it starts and when the time is up", "[video_c
     player.Play(1.0, 2200);
     REQUIRE(player.lines.back().starts_with("FINISHED"));
     player.Play(100.0, 2200);
-    REQUIRE(player.lines.size() == 3);
+    REQUIRE(player.lines.size() == 4); // FRAMES and FINISHED came together
 }
 
 TEST_CASE("Nx2TimedTest: the time stops while the picture is another", "[video_core]") {

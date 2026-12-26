@@ -24,6 +24,16 @@ namespace Vulkan {
     return UnlentImagesAcrossFramesSwitch().On();
 }
 
+/// EDEN_NX2_UNLENT_IMAGES_BY_VIEW=1: an unlent draw takes the image descriptors its pipeline
+/// resolved for the same handles, in this frame or an earlier one, as long as its own views and
+/// headers are the same. EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES gives them up when any view in the
+/// cache went away, and the collector deletes images nearly every frame. Pipelines also keep more
+/// of them.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentImagesByViewSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_IMAGES_BY_VIEW"};
+    return value;
+}
+
 /// EDEN_NX2_UNLENT_INPUT_DEDUP=1: an unlent draw that only moved its vertex buffers does not
 /// record the vertex input the command buffer already has.
 [[nodiscard]] inline VideoCommon::LiveSwitch& UnlentInputDedupSwitch() {
@@ -32,6 +42,14 @@ namespace Vulkan {
 }
 [[nodiscard]] inline bool UnlentInputDedup() {
     return UnlentInputDedupSwitch().On();
+}
+
+/// EDEN_NX2_BACK_VERTEX_INPUT=1: the back finds the vertex input of an unlent draw, and GPURender
+/// records it by address or, while the command buffer has it, leaves it out. Off, GPURender
+/// gathers and hashes about a hundred registers for every draw that wrote one of them.
+[[nodiscard]] inline VideoCommon::LiveSwitch& BackVertexInputSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_BACK_VERTEX_INPUT"};
+    return value;
 }
 
 /// EDEN_NX2_UNLENT_DYNAMIC_SKIP=1: an unlent draw with none of the flags UpdateDynamicStates reads
@@ -49,6 +67,14 @@ namespace Vulkan {
 /// MoltenVK, there only in passes an emulated mesh draw began.
 [[nodiscard]] inline VideoCommon::LiveSwitch& MeshHoistSwitch() {
     static VideoCommon::LiveSwitch value{"EDEN_NX2_MESH_HOIST"};
+    return value;
+}
+
+/// EDEN_NX2_MESH_BATCH=1, with EDEN_NX2_MESH_HOIST: the dispatches of emulated mesh draws that
+/// run before the same pass share one barrier before and one after them, instead of a pair each.
+/// Each barrier waits until the GPU is idle and, on RADV, writes back and drops its L2 cache.
+[[nodiscard]] inline VideoCommon::LiveSwitch& MeshBatchSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_MESH_BATCH"};
     return value;
 }
 
@@ -125,10 +151,13 @@ struct UnlentDrawCosts {
     u64 draws{};
     u64 image_hits{};
     u64 image_hits_across_frames{};
+    u64 image_hits_by_view{}; ///< ...and those only EDEN_NX2_UNLENT_IMAGES_BY_VIEW takes
     std::array<u64, static_cast<size_t>(ImageMiss::Count)> image_misses{};
     u64 inputs_recorded{};
     u64 inputs_repeated{}; ///< the same input again, left out with the switch on
+    u64 inputs_from_back{}; ///< recorded or left out, EDEN_NX2_BACK_VERTEX_INPUT
     u64 mesh_hoisted{};    ///< emulated mesh draws, lent or not, that left the pass open
+    u64 mesh_batched{};    ///< emulated mesh draws whose dispatches shared their barriers
     u64 mesh_in_place{};   ///< ...and those whose dispatches ran outside any pass, in their place
     u64 set_counts_left_out{}; ///< EDEN_NX2_UNLENT_FEWER_FENCES
     u64 dynamic_unchanged{}; ///< nothing to record, left early with the switch on

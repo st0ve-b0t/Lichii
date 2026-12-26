@@ -267,6 +267,7 @@ void Writes::PackInto(Maxwell3D& engine, bool events, Packet& packet) {
         packet.values = values;
         packet.has_values = true;
         key_words_written = true;
+        vertex_input_written = true;
         key_dirty = 0;
         dirty = {};
         dirty_words_mask = 0;
@@ -289,6 +290,10 @@ void Writes::PackInto(Maxwell3D& engine, bool events, Packet& packet) {
     key_words_written |= key_dirty != 0;
     key_dirty = 0;
     if (const u64 wm_all = std::exchange(dirty_words_mask, 0); wm_all != 0) {
+        for (u64 wm = wm_all & VertexInputMaskWords; wm != 0; wm &= wm - 1) {
+            const u32 word = CountrZero64(wm);
+            vertex_input_written |= (dirty[word] & VertexInputMask[word]) != 0;
+        }
         static_assert(sizeof(RegPair) == sizeof(u64) && offsetof(RegPair, index) == 0 &&
                       offsetof(RegPair, value) == 4);
         if ((wm_all & (wm_all - 1)) == 0) [[likely]] {

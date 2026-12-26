@@ -72,6 +72,16 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES",
                                  &UnlentImagesAcrossFramesSwitch,
                                  [] { return g_unlent_draw_costs.image_hits_across_frames; }},
+    // GPURender. Entries hold what either check needs, and both check them whole at each hit. Off
+    // again, the entries past the first two of a bucket are still found, and replaced as the
+    // oldest ones.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_IMAGES_BY_VIEW", &UnlentImagesByViewSwitch,
+                                 [] { return g_unlent_draw_costs.image_hits_by_view; }},
+    // Back. Each packet has the draw's vertex input or doesn't. What the back keeps follows from
+    // the registers written since, noted either way, and GPURender forgets the input it recorded
+    // when another is.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_BACK_VERTEX_INPUT", &BackVertexInputSwitch,
+                                 [] { return g_unlent_draw_costs.inputs_from_back; }},
     // GPURender. The recorded input is only kept up while it is on: SwitchKeeps::vertex_input.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_INPUT_DEDUP", &UnlentInputDedupSwitch,
                                  [] { return g_unlent_draw_costs.inputs_repeated; }},
@@ -83,6 +93,10 @@ inline constexpr std::array ab_switches{
     // dispatch and draw are recorded together. Slots left from before are never used.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_HOIST", &MeshHoistSwitch,
                                  [] { return g_unlent_draw_costs.mesh_hoisted; }},
+    // The same. A slot can hold dispatches of both kinds: each says which it is.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_MESH_BATCH", &MeshBatchSwitch,
+                                 [] { return g_unlent_draw_costs.mesh_batched; },
+                                 "EDEN_NX2_MESH_HOIST"},
     // Guest threads and the back, under the buffer cache's mutex. Guest threads go on while the
     // switches flip: every read decides for itself, and either way is right at any time
     // (ReadBackWaits).
@@ -107,6 +121,11 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_FRONT_WAKE_DUE", &VideoCommon::FrontWakeDueSwitch,
         [] { return VideoCommon::g_front_wakes_spared.load(std::memory_order_relaxed); }},
+    // The front, each time before it sleeps.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_FRONT_WAKE_ONCE", &VideoCommon::FrontWakeOnceSwitch,
+        [] { return VideoCommon::g_front_sleeps_spared.load(std::memory_order_relaxed); },
+        "EDEN_NX2_FRONT_WAKE_DUE"},
     // Back. Where each bind's bytes go, which it tells GPURender per bind. What it kept for
     // BACK_UNIFORM_KEEP goes stale meanwhile: SwitchKeeps::uniforms.
     VideoCommon::AbCycle::Switch{
@@ -159,6 +178,17 @@ inline constexpr const char* render_ab_plan =
     "reports: LEAN_REPORTS, walks: UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP, "
     "all: FRONT_WAKE_DUE + BACK_STREAM_UNIFORMS + UNLENT_FEWER_FENCES + LEAN_REPORTS + "
     "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
+
+/// EDEN_NX2_AB_CYCLE=render2: more work off GPURender, on top of what the environment has on. The
+/// first round should be: FRONT_WAKE_ONCE does nothing without FRONT_WAKE_DUE.
+inline constexpr const char* render2_ab_plan =
+    "images: UNLENT_IMAGES_BY_VIEW, input: BACK_VERTEX_INPUT, once: FRONT_WAKE_ONCE, "
+    "all: UNLENT_IMAGES_BY_VIEW + BACK_VERTEX_INPUT + FRONT_WAKE_ONCE";
+
+/// EDEN_NX2_AB_CYCLE=gpu: what takes work off the host GPU. Nothing unless Mesh shaders is
+/// Compute Fallback. "batch" is both, as MESH_BATCH acts only with MESH_HOIST.
+inline constexpr const char* gpu_ab_plan =
+    "hoist: MESH_HOIST, batch: MESH_HOIST + MESH_BATCH";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

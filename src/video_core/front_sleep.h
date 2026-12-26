@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 
 #include "common/common_types.h"
 #include "video_core/live_switch.h"
@@ -19,6 +20,16 @@ namespace VideoCommon {
 /// Wake-ups left out while the switch is on. Counted by the back and GPURender.
 inline std::atomic<u64> g_front_wakes_spared{};
 
+/// EDEN_NX2_FRONT_WAKE_ONCE=1, with EDEN_NX2_FRONT_WAKE_DUE: a front woken ahead of its target stays
+/// awake for the last steps instead of sleeping again after each, which had the back and GPURender
+/// wake it once a step (a system call each).
+[[nodiscard]] inline LiveSwitch& FrontWakeOnceSwitch() {
+    static LiveSwitch value{"EDEN_NX2_FRONT_WAKE_ONCE"};
+    return value;
+}
+/// Sleeps of the front that ended without one (EDEN_NX2_FRONT_WAKE_ONCE).
+inline std::atomic<u64> g_front_sleeps_spared{};
+
 /// Where the split's front sleeps until the ring reaches a position. One thread sleeps, any wakes.
 ///
 /// Sleep stores what it waits for and that it waits, then looks at the progress. A waker stores
@@ -29,6 +40,9 @@ public:
     /// How far before its target the front is woken, in ring words: from then on every step wakes
     /// it, as with the switch off, so that a core in a deep sleep state is up when it matters.
     static constexpr u64 Lead = 128;
+    /// How long it stays awake there at most: Lead is about 10 packets of a few microseconds, but
+    /// one of them can wait for the host GPU.
+    static constexpr std::chrono::microseconds AwakeTime{50};
 
     struct For {
         u64 target;
@@ -46,6 +60,25 @@ public:
             wake.wait(seen, std::memory_order_seq_cst);
         }
         waiting.store(false, std::memory_order_relaxed);
+    }
+
+    /// Sleep for a front that may be near its target already, `near(For)`: it looks for a while
+    /// before it sleeps. It isn't waiting meanwhile, so no one wakes it.
+    template <typename Over, typename Near, typename Pause>
+    void SleepUnlessNear(For wait, Over&& over, Near&& near, Pause&& pause) {
+        if (FrontWakeOnceSwitch().On() && FrontWakeDueSwitch().On() && near(wait)) {
+            const auto end = std::chrono::steady_clock::now() + AwakeTime;
+            do {
+                for (u32 i = 0; i < 32; ++i) {
+                    if (over(wait)) {
+                        g_front_sleeps_spared.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    pause();
+                }
+            } while (std::chrono::steady_clock::now() < end);
+        }
+        Sleep(wait, over);
     }
 
     /// After storing progress. `due(For)`: whether a front that waits for it should look again. It

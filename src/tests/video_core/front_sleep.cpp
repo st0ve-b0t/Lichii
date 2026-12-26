@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <random>
 #include <thread>
 
@@ -125,4 +126,50 @@ TEST_CASE("No wake-up is lost while the switch flips", "[video_core][front_sleep
     }
     back.join();
     render.join();
+}
+
+TEST_CASE("A front near its target looks on instead of sleeping", "[video_core][front_sleep]") {
+    auto& due = VideoCommon::FrontWakeDueSwitch();
+    auto& once = VideoCommon::FrontWakeOnceSwitch();
+    const bool due_before = due.On();
+    const bool once_before = once.On();
+    SCOPE_EXIT {
+        due.Set(due_before);
+        once.Set(once_before);
+    };
+    due.Set(true);
+    once.Set(true);
+    // Random steps, some of them long: no wait is missed, and nobody wakes a front that looks.
+    Positions positions;
+    constexpr u64 End = 200'000;
+    std::atomic<u64> waits{};
+    std::thread front{[&] {
+        std::mt19937 random{7};
+        const auto near = [&](const FrontSleep::For& wait) {
+            return positions.Reached({wait.target, false, wait.on_engine}, FrontSleep::Lead);
+        };
+        for (u64 target = 1; target < End; target += random() % 700) {
+            const FrontSleep::For wait{target, false, random() % 2 != 0};
+            while (!positions.Reached(wait, 0)) {
+                positions.sleep.SleepUnlessNear(
+                    wait, [&](const FrontSleep::For& now) { return positions.Reached(now, 0); },
+                    near, [] {});
+            }
+            ++waits;
+        }
+    }};
+    std::mt19937 random{3};
+    for (u64 at = 0; at < End;) {
+        at += random() % 30;
+        positions.consumed = at;
+        positions.Notify();
+        positions.played = at;
+        positions.Notify();
+        if (random() % 2000 == 0) {
+            std::this_thread::sleep_for(3 * FrontSleep::AwakeTime);
+        }
+    }
+    front.join();
+    CHECK(waits > 100);
+    CHECK_FALSE(positions.sleep.Waiting());
 }

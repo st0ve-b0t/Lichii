@@ -7,6 +7,8 @@
 #include <bit>
 #include <cstddef>
 #include <memory>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
@@ -82,6 +84,43 @@ private:
         std::shared_ptr<const State> state;
     };
     std::vector<Entry> entries;
+};
+
+/// The vertex inputs GPUBack built, by the registers they were built from. None is ever freed or
+/// changed, so GPURender and recorded commands use them by address. A game has a few hundred.
+template <typename State>
+class BuiltVertexInputs {
+public:
+    static constexpr size_t MaxInputs = 4096;
+
+    struct Input {
+        VertexInputKey key;
+        State state;
+        u32 streams{}; ///< the bindings its attributes read
+    };
+
+    /// The input of `key`, made by `build(input)` the first time; nullptr once there are too many.
+    template <typename Build>
+    [[nodiscard]] const Input* Get(const VertexInputKey& key, Build&& build) {
+        if (const auto it = inputs.find(key); it != inputs.end()) {
+            return it->second.get();
+        }
+        if (inputs.size() >= MaxInputs) {
+            return nullptr;
+        }
+        auto input = std::make_unique<Input>();
+        input->key = key;
+        build(*input);
+        return inputs.emplace(key, std::move(input)).first->second.get();
+    }
+
+private:
+    struct Hasher {
+        size_t operator()(const VertexInputKey& key) const noexcept {
+            return static_cast<size_t>(key.Hash());
+        }
+    };
+    std::unordered_map<VertexInputKey, std::unique_ptr<Input>, Hasher> inputs;
 };
 
 /// The vertex input a command buffer has: the key it was recorded from and the recording epoch

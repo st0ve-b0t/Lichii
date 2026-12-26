@@ -1991,8 +1991,10 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
             const void* const sampler_table = texture_cache.GraphicsSamplerTableKey();
             const u64 sampler_changes = texture_cache.GraphicsSamplerTableChanges();
             const void* const gpu_mem = texture_cache.GpuMemoryKey();
-            const bool across_frames = UnlentImagesAcrossFrames();
-            for (auto& slot : render_image_cache->buckets[cache_bucket]) {
+            const bool by_view = UnlentImagesByViewSwitch().On();
+            const bool across_frames = by_view || UnlentImagesAcrossFrames();
+            for (auto& entry : render_image_cache->buckets[cache_bucket]) {
+                RenderImageCacheEntry& slot = *entry;
                 if (!slot.valid || slot.hash != handle_hash ||
                     slot.via_header_index != via_header_index ||
                     slot.handles.size() != handle_count) {
@@ -2008,15 +2010,20 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                     miss = ImageMiss::Tables;
                     continue;
                 }
-                if (slot.removal_serial != removal_serial || slot.scale_epoch != scale_epoch ||
-                    slot.image_table != image_table || slot.image_changes != image_changes ||
-                    slot.sampler_table != sampler_table ||
+                const bool views_changed =
+                    slot.removal_serial != removal_serial || slot.image_changes != image_changes;
+                if ((views_changed && !by_view) || slot.scale_epoch != scale_epoch ||
+                    slot.image_table != image_table || slot.sampler_table != sampler_table ||
                     slot.sampler_changes != sampler_changes || slot.gpu_memory != gpu_mem) {
                     miss = ImageMiss::Tables;
                     continue;
                 }
                 if (handle_count != 0 &&
                     std::memcmp(slot.handles.data(), hdata, handle_count * sizeof(u32)) != 0) {
+                    continue;
+                }
+                if (views_changed && !texture_cache.ResolvedViewsStand(slot.views, slot.resolved)) {
+                    miss = ImageMiss::Tables;
                     continue;
                 }
                 if (!texture_cache.GraphicsImagesMatch(slot.image_snapshot) ||
@@ -2041,6 +2048,12 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                         continue;
                     }
                     slot.sampling_serial = sampling_serial;
+                }
+                if (views_changed) {
+                    slot.removal_serial = removal_serial;
+                    slot.image_changes = image_changes;
+                    slot.resolved.table_changes = image_changes;
+                    ++g_unlent_draw_costs.image_hits_by_view;
                 }
                 slot.use_tick = ++render_image_cache->tick;
                 render_image_cache->misses = 0;
@@ -2231,10 +2244,25 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                 render_image_cache->misses = 1;
             }
             auto& bucket = render_image_cache->buckets[cache_bucket];
-            RenderImageCacheEntry* target =
-                (!bucket[0].valid || (bucket[1].valid && bucket[0].use_tick <= bucket[1].use_tick))
-                    ? &bucket[0]
-                    : &bucket[1];
+            const size_t ways =
+                UnlentImagesByViewSwitch().On() ? RenderImageCache::MaxWays : RenderImageCache::Ways;
+            // One that failed a check above goes first, then an empty one, then the oldest.
+            auto unused = std::ranges::find_if(bucket, [&](const auto& entry) {
+                return UnlentImagesByViewSwitch().On() && entry->hash == handle_hash;
+            });
+            if (unused == bucket.end()) {
+                unused = std::ranges::find_if(bucket, [](const auto& entry) { return !entry->valid; });
+            }
+            RenderImageCacheEntry* target{};
+            if (unused != bucket.end()) {
+                target = unused->get();
+            } else if (bucket.size() < ways) {
+                target = bucket.emplace_back(std::make_unique<RenderImageCacheEntry>()).get();
+            } else {
+                target = std::ranges::min_element(bucket, {}, [](const auto& entry) {
+                             return entry->use_tick;
+                         })->get();
+            }
             target->valid = false;
             if (texture_cache.CaptureGraphicsImages(views, target->image_snapshot)) {
                 texture_cache.CaptureGraphicsSamplers(sampler_indices, samplers,
@@ -2254,6 +2282,7 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                     target->sampler_changes = texture_cache.GraphicsSamplerTableChanges();
                     target->gpu_memory = texture_cache.GpuMemoryKey();
                     target->views.assign(views.begin(), views.end());
+                    texture_cache.KeepResolvedViews(views, target->resolved);
                     target->entries.assign(captured_entries.begin(), captured_entries.end());
                     target->stage_ranges = captured_ranges;
                     target->rescaling = rescaling.Data();
@@ -3780,8 +3809,13 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         if (HoistsMeshDispatches()) {
             draws_cell = std::make_shared<MeshEmulationDraws>();
         }
-        auto dispatch = [this, draws_cell, descriptor_data, chunks = std::move(mesh_chunks),
-                         rescaling_data = rescaling.Data(),
+        const bool hoists{HoistsMeshDispatches() && !writes_storage};
+        // Its barriers can be shared with the other dispatches at the slot: each writes only
+        // buffers of its own draw (it writes no storage), but for the arena counter of the
+        // distribution passes, whose own barriers order them, and reads none of the others'.
+        const bool batches{hoists && MeshBatchSwitch().On()};
+        auto dispatch = [this, draws_cell, descriptor_data, batches,
+                         chunks = std::move(mesh_chunks), rescaling_data = rescaling.Data(),
                          is_rescaling = texture_cache.IsRescaling(),
                          uses_render_area = render_area.uses_render_area,
                          render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {
@@ -3826,10 +3860,12 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             // The scheduler orders earlier compute writes only before the next render pass
             // (COMPUTE -> ALL_GRAPHICS); these dispatches run before it, and the programs read
             // what the game's compute passes wrote (foliage instance lists, for one).
-            memory_barrier(VK_ACCESS_MEMORY_WRITE_BIT,
-                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            if (!batches) {
+                memory_barrier(VK_ACCESS_MEMORY_WRITE_BIT,
+                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
             boost::container::small_vector<DescriptorUpdateEntry, 16> entries;
             if (num_descriptor_entries != 0) {
                 entries.assign(descriptor_data, descriptor_data + num_descriptor_entries);
@@ -3918,11 +3954,16 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                     cmdbuf.DispatchIndirect(chunk_args.buffer, chunk_args.offset);
                 }
             }
-            memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
-                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+            if (!batches) {
+                memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+            }
         };
+        const auto barriers{batches ? Scheduler::HoistBarriers::Shared
+                                    : Scheduler::HoistBarriers::Own};
+        g_unlent_draw_costs.mesh_batched += batches ? 1 : 0;
         // Ending the render pass for every dispatch reopens it for every draw, which a tile
         // based GPU pays for with a load and a store of the targets. While the pass the previous
         // emulated mesh draw began is still the active one and this draw continues it, nothing
@@ -3930,11 +3971,10 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         // render, so it runs at the slot left before that pass and the pass stays open
         // (Scheduler::OpenHoistSlot). A program that writes buffers or images stays in its
         // place: an earlier draw of the pass could read them.
-        const bool hoists{HoistsMeshDispatches() && !writes_storage};
         scheduler.KeepHoistSlots(MeshHoistSwitch().On());
         if (hoists && IsBuilt() && !mesh_reads_target &&
             scheduler.CanHoist(framebuffer)) {
-            scheduler.Hoist(std::move(dispatch));
+            scheduler.Hoist(std::move(dispatch), barriers);
             ++g_unlent_draw_costs.mesh_hoisted;
         } else {
             ++g_unlent_draw_costs.mesh_in_place;
@@ -3948,9 +3988,15 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                     build->Wait(!worker_only_build);
                 });
             }
-            scheduler.Record(std::move(dispatch));
-            if (hoists) {
+            if (batches) {
+                // At the slot instead of ahead of it, so that later ones share its barriers.
                 scheduler.OpenHoistSlot();
+                scheduler.Hoist(std::move(dispatch), barriers);
+            } else {
+                scheduler.Record(std::move(dispatch));
+                if (hoists) {
+                    scheduler.OpenHoistSlot();
+                }
             }
         }
         pending_mesh_draws = std::move(draws_cell);

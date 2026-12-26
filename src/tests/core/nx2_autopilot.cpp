@@ -298,9 +298,11 @@ TEST_CASE("Autopilot: it gives up and lets go when it is lost", "[core][nx2_auto
         CHECK(outcome.released);
         CHECK(outcome.lines.back().starts_with("GAVE UP"));
     }
-    SECTION("A walk that ends elsewhere") {
+    SECTION("A walk that ends in another view") {
+        Recording busier = recording;
+        busier.end.draws *= 1.2;
         Game game{.speed = 2.6};
-        const Outcome outcome = Replay(recording, game);
+        const Outcome outcome = Replay(busier, game);
         CHECK(outcome.state == Player::State::GaveUp);
         CHECK(outcome.lines.back().find("not the recorded spot") != std::string::npos);
     }
@@ -326,6 +328,13 @@ TEST_CASE("Autopilot: it gives up and lets go when it is lost", "[core][nx2_auto
         }
         CHECK(player.Current() == Player::State::GaveUp);
     }
+}
+
+TEST_CASE("Autopilot: a walk may end a little beside the spot", "[core][nx2_autopilot]") {
+    Game game{.speed = 2.6};
+    const Outcome outcome = Replay(Record(), game);
+    CHECK(outcome.state == Player::State::Arrived);
+    CHECK(outcome.lines.back().starts_with("ARRIVED"));
 }
 
 TEST_CASE("Autopilot: something in the way makes every walk end alike", "[core][nx2_autopilot]") {
