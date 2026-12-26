@@ -39,6 +39,10 @@ struct Picture {
 /// The mean difference of the values, 0 to 255. Two frames of the same view differ by 1 or 2.
 [[nodiscard]] double Difference(const Picture& a, const Picture& b);
 
+/// The same where they fit best, one of them moved by up to 3 columns and a row. A camera turned with
+/// the stick ends a few degrees off when the frames come at other moments.
+[[nodiscard]] double TurnedDifference(const Picture& a, const Picture& b);
+
 /// Averages an image of 4 bytes a pixel (blue, green, red, unused).
 [[nodiscard]] Picture Shrink(std::span<const u8> bgra, u32 width, u32 height, bool invert_y);
 
@@ -111,6 +115,8 @@ struct Moment {
 /// Keeps what the last seconds looked like.
 class Watcher {
 public:
+    using Measure = double (*)(const Picture&, const Picture&);
+
     void See(const Moment& moment);
 
     [[nodiscard]] double Clock() const {
@@ -129,7 +135,8 @@ public:
     }
     [[nodiscard]] const Picture* Latest() const;
     /// How long everything seen up to now looked like `picture`, within `limit`, on the clock.
-    [[nodiscard]] double Held(const Picture& picture, double limit) const;
+    [[nodiscard]] double Held(const Picture& picture, double limit,
+                              Measure measure = &Difference) const;
     /// How long the draws have been about `draws`.
     [[nodiscard]] double Alike(double draws, double share) const;
     /// How much the pictures of the last `seconds` differ from the latest one at most, or nothing
@@ -238,6 +245,7 @@ private:
     double start_wall{-1.0};
     u32 repeats{};
     u32 repeats_all{};
+    u64 dropped{}; ///< Buttons let go in a stall while the recording still holds them
     bool walked{}; ///< So the picture need not be the same any more
 };
 
