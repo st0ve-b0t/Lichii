@@ -34,6 +34,7 @@ constexpr double LoosePicture = 18.0; ///< The same place, a little off
 constexpr double DrawShare = 0.3;
 constexpr double DrawSlack = 40.0;
 constexpr double EndDrawShare = 0.15; ///< At the spot: a wide view has people walking through it
+constexpr double WalkedDrawShare = 0.08; ///< The same view from a little beside the spot
 constexpr double MovingHeld = 0.5; ///< A picture that held for less moves by itself
 constexpr double MinDraws = 1000.0; ///< Fewer are a menu or a loading screen
 constexpr u32 MaxRepeats = 5;
@@ -528,12 +529,17 @@ void Player::CheckEnd() {
     if (picture == nullptr) {
         return;
     }
-    if (watcher.Alive() && watcher.Held(end.picture, limit, &TurnedDifference) >= 5.0 &&
-        watcher.Alike(end.draws, EndDrawShare) >= 5.0) {
+    // A walk never ends on exactly the same spot, so after one a still view with about as many draws
+    // will do. The log says how far off the picture is.
+    const bool same = watcher.Held(end.picture, limit, &TurnedDifference) >= 5.0 &&
+                      watcher.Alike(end.draws, EndDrawShare) >= 5.0;
+    const bool beside = walked && watcher.Held(*picture, NearPicture) >= 5.0 &&
+                        watcher.Alike(end.draws, WalkedDrawShare) >= 5.0;
+    if (watcher.Alive() && (same || beside)) {
         state = State::Arrived;
         log(fmt::format("ARRIVED after {:.0f} s: the picture differs by {:.1f} from the recorded "
-                        "one (up to {:.1f} is fine), {:.0f} draws a frame (recorded {:.0f}), {} "
-                        "inputs repeated",
+                        "one (up to {:.1f} is the same spot), {:.0f} draws a frame (recorded "
+                        "{:.0f}), {} inputs repeated",
                         wall - start_wall, TurnedDifference(*picture, end.picture), limit,
                         watcher.Draws(), end.draws, repeats_all));
         return;
