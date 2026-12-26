@@ -27,7 +27,7 @@ PLATFORMS = [
 ]
 TUNED = [
     {"platform": name, "pgo": True, "profile": "eglantine.profdata"}
-    for name in ("linux-x86_64-pgo", "linux-x86_64-pgo-lto", "linux-x86_64-pgo-zen4")
+    for name in ("linux-x86_64-pgo", "linux-x86_64-pgo-lto")
 ]
 GROUPS = {"windows and linux x86_64": ["linux-x86_64", "windows-x86_64"]}
 

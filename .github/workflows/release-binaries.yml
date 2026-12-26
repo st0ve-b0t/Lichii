@@ -147,7 +147,7 @@ jobs:
       - name: Choose the platforms
         id: matrix
         env:
-          PLATFORMS: ${{ inputs.platforms }}
+          PLATFORMS: linux-x86_64-pgo
           PGO_TRAIN: ${{ inputs.pgo_train }}
           LINUX_TUNED: ${{ inputs.linux_tuned }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
@@ -643,7 +643,15 @@ jobs:
           else
             c++ -v 2>&1 | grep -E '^gcc version|Selected GCC' || true
           fi
-          tools/configure/configure.sh "$RUNNER_TEMP/cmake-probes.cmake" build/release -G Ninja "${flags[@]}" || [ $? = 3 ]
+          # The time zone data's server (git.eden-emu.dev) often refuses a download for minutes.
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if tools/configure/configure.sh "$RUNNER_TEMP/cmake-probes.cmake" build/release -G Ninja "${flags[@]}" || [ $? = 3 ]; then
+              exit 0
+            fi
+            echo "Configure attempt $attempt failed; trying again in 90 s"
+            sleep 90
+          done
+          exit 1
 
       # A profile older than the source only warns: functions changed since training lose their
       # profile data and are optimized as in the ThinLTO build. clang-cl 22 reads LLVM's indexed
