@@ -17,7 +17,6 @@
 #include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/query_cache/query_base.h"
-#include "video_core/renderer_vulkan/present/filter_format.h"
 #include "video_core/renderer_vulkan/unlent_draw_costs.h"
 #include "video_core/vertex_input_cache.h"
 
@@ -125,11 +124,6 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_LEAN_REPORTS", &VideoCommon::LeanReportsSwitch,
         [] { return VideoCommon::g_lean_reports.load(std::memory_order_relaxed); }},
-    // The thread that draws the frame to be presented, at each layer: the filters' images are made
-    // anew when it changed.
-    VideoCommon::AbCycle::Switch{
-        "EDEN_NX2_PRESENT_10BIT", &Present10BitSwitch,
-        [] { return g_present_10bit_layers.load(std::memory_order_relaxed); }},
     // They only make it slower: for a plan that names them.
     delay_switch<VideoCommon::DelayProbe::Place::Back>,
     delay_switch<VideoCommon::DelayProbe::Place::Render>,
@@ -170,11 +164,10 @@ inline constexpr const char* render_ab_plan =
     "all: FRONT_WAKE_DUE + BACK_STREAM_UNIFORMS + UNLENT_FEWER_FENCES + LEAN_REPORTS + "
     "UNLENT_INPUT_DEDUP + UNLENT_DYNAMIC_SKIP";
 
-/// EDEN_NX2_AB_CYCLE=gpu: what takes work off the host GPU. The first two do nothing unless Mesh
-/// shaders is Compute Fallback, the last one nothing unless FXAA or FSR 3 is on.
+/// EDEN_NX2_AB_CYCLE=gpu: what takes work off the host GPU. Nothing unless Mesh shaders is
+/// Compute Fallback. "batch" is both, as MESH_BATCH acts only with MESH_HOIST.
 inline constexpr const char* gpu_ab_plan =
-    "hoist: MESH_HOIST, batch: MESH_HOIST + MESH_BATCH, filters: PRESENT_10BIT, "
-    "all: MESH_HOIST + MESH_BATCH + PRESENT_10BIT";
+    "hoist: MESH_HOIST, batch: MESH_HOIST + MESH_BATCH";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

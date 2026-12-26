@@ -23,9 +23,8 @@ using namespace FSR;
 using PushConstants = std::array<u32, 4 * 4>;
 
 FSR3::FSR3(const Device& device, MemoryAllocator& memory_allocator, size_t image_count,
-           VkExtent2D extent, VkFormat format)
-    : m_memory_allocator{memory_allocator}, m_image_count{image_count}, m_extent{extent},
-      m_format{format} {
+           VkExtent2D extent)
+    : m_memory_allocator{memory_allocator}, m_image_count{image_count}, m_extent{extent} {
     CreateImages(device);
     CreateRenderPasses(device);
     CreateSampler(device);
@@ -42,17 +41,17 @@ FSR3::~FSR3() = default;
 void FSR3::CreateImages(const Device& device) {
     m_frames.resize(m_image_count);
     m_dynamic_images[Easu] =
-        CreateWrappedImage(m_memory_allocator, m_extent, m_format);
+        CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
     m_dynamic_images[Rcas] =
-        CreateWrappedImage(m_memory_allocator, m_extent, m_format);
+        CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
     m_dynamic_image_views[Easu] =
-        CreateWrappedImageView(device, m_dynamic_images[Easu], m_format);
+        CreateWrappedImageView(device, m_dynamic_images[Easu], VK_FORMAT_R16G16B16A16_SFLOAT);
     m_dynamic_image_views[Rcas] =
-        CreateWrappedImageView(device, m_dynamic_images[Rcas], m_format);
+        CreateWrappedImageView(device, m_dynamic_images[Rcas], VK_FORMAT_R16G16B16A16_SFLOAT);
 }
 
 void FSR3::CreateRenderPasses(const Device& device) {
-    m_renderpass = CreateWrappedRenderPass(device, m_format);
+    m_renderpass = CreateWrappedRenderPass(device, VK_FORMAT_R16G16B16A16_SFLOAT);
     for (Frame& frame : m_frames) {
         frame.framebuffers[Easu] = CreateWrappedFramebuffer(device, m_renderpass,
                                                             m_dynamic_image_views[Easu], m_extent);
