@@ -319,7 +319,14 @@ TEST_CASE("AbCycle: a flip sets every switch and ends the keeps", "[video_core]"
     VideoCommon::DeferredUniformKeep uniforms;
     VideoCommon::RecordedVertexInput vertex_input;
     const u32 every = (1U << Vulkan::ab_switches.size()) - 1;
-    for (u32 on = 0; on <= every; ++on) {
+    // None, each alone, all but each, and all: every subset would be millions.
+    std::vector<u32> sets{0};
+    for (size_t index = 0; index < Vulkan::ab_switches.size(); ++index) {
+        sets.push_back(1U << index);
+        sets.push_back(every & ~(1U << index));
+    }
+    sets.push_back(every);
+    for (const u32 on : sets) {
         uniforms.Copied(1, 2, 0x1000, 0x100);
         vertex_input.Record({}, 5);
         const u64 syncs = VideoCommon::Nx2FastDraw::SyncSerial();

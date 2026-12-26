@@ -875,8 +875,8 @@ bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 dra
                     const f32 shade = static_cast<f32>(frame % 16) / 16.0f;
                     ClearSmallTarget(commands, TextureOffset + cleared * TextureStep, TextureSize,
                                      TextureSize, {shade, 1.0f - shade, 0.5f, 1.0f});
-                    ClearSmallTarget(commands, GameScratchOffset, frame % 2 == 0 ? 64 : 32,
-                                     frame % 2 == 0 ? 16 : 48, {shade, 0.0f, 0.0f, 1.0f});
+                    ClearSmallTarget(commands, GameScratchOffset, 64, 8 * (1 + frame % 60),
+                                     {shade, 0.0f, 0.0f, 1.0f});
                 }
                 const Commands bind = BindTarget(target);
                 commands.words.insert(commands.words.end(), bind.words.begin(), bind.words.end());
