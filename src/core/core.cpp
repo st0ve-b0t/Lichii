@@ -21,6 +21,7 @@
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
 #include "common/nx2_activity.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/nx2_sampler.h"
 #include "common/adpf.h"
 #include "common/scope_exit.h"
@@ -513,6 +514,13 @@ struct System::Impl {
     SystemResultStatus Load(System& system, Frontend::EmuWindow& emu_window, const std::string& filepath, Service::AM::FrontendAppletParameters& params) {
         if (profile_manager->IsScratch()) {
             return SystemResultStatus::ErrorSystemFiles;
+        }
+
+        // The saves are a copy that the next run deletes, so nobody may start to play here.
+        if (static bool booted{}; Common::Autopilot::On() && std::exchange(booted, true)) {
+            LOG_ERROR(Core, "Autopilot | REFUSED: this Lichii was started for one autopilot run. "
+                            "Close it and start Lichii normally to play");
+            return SystemResultStatus::ErrorUnknown;
         }
 
         VideoCommon::StutterTrace::BootMarker("boot_start");

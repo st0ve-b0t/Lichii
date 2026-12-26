@@ -238,6 +238,7 @@ private:
     double start_wall{-1.0};
     u32 repeats{};
     u32 repeats_all{};
+    u64 dropped{}; ///< Buttons let go in a stall while the recording still holds them
     bool walked{}; ///< So the picture need not be the same any more
 };
 

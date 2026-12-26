@@ -36,6 +36,7 @@ constexpr double DrawSlack = 40.0;
 constexpr double MovingHeld = 0.5; ///< A picture that held for less moves by itself
 constexpr double MinDraws = 1000.0; ///< Fewer are a menu or a loading screen
 constexpr u32 MaxRepeats = 5;
+constexpr double StallSeconds = 1.5; ///< Without a frame, that lets everything go
 
 bool AboutAsMany(double a, double b, double share) {
     return std::abs(a - b) <= (std::max)(share * b, DrawSlack);
@@ -484,6 +485,7 @@ void Player::Play() {
         return;
     }
     input = {};
+    dropped = 0;
     walked |= group.Moves() && group.events.back().at >= 0.3;
     next = *playing + 1;
     playing.reset();
@@ -538,9 +540,14 @@ Player::State Player::See(const Moment& moment) {
     }
     if (playing) {
         Play();
-        if (!watcher.Alive()) {
+        if (watcher.Silent() > StallSeconds) {
+            dropped |= input.buttons;
             input = {};
         }
+        // A press that was let go in a stall stays let go until the recording presses again: the
+        // game would take it for a second one.
+        dropped &= input.buttons | (watcher.Silent() > StallSeconds ? dropped : 0);
+        input.buttons &= ~dropped;
         return state;
     }
     if (next > 0 && SwallowedBy(next - 1)) {
@@ -578,7 +585,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-/// Only directories with this file in them are ever deleted.
+/// Only directories with this file in them, and empty ones, are ever deleted.
 constexpr const char* Marker = ".lichii-autopilot-copy";
 
 fs::path Beside(const fs::path& file, const char* suffix) {
@@ -589,9 +596,17 @@ fs::path Beside(const fs::path& file, const char* suffix) {
 
 void MakeOwn(const fs::path& directory) {
     if (fs::exists(fs::symlink_status(directory))) {
-        if (fs::is_symlink(fs::symlink_status(directory)) || !fs::exists(directory / Marker)) {
+        if (fs::is_symlink(fs::symlink_status(directory)) ||
+            (!fs::exists(directory / Marker) &&
+             !(fs::is_directory(directory) && fs::is_empty(directory)))) {
             throw std::runtime_error{
                 fmt::format("{} is in the way, and not from here", directory.string())};
+        }
+        // The marker goes last: killed in between, the rest is still known to be from here.
+        for (const auto& entry : fs::directory_iterator{directory}) {
+            if (entry.path().filename() != Marker) {
+                fs::remove_all(entry.path());
+            }
         }
         fs::remove_all(directory);
     }

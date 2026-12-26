@@ -116,6 +116,15 @@ struct Service::Impl {
             } catch (const std::exception& error) {
                 Say(fmt::format("GAVE UP: {}", error.what()));
             }
+            // Whoever started this closes the game now. If nobody does, it must not go on: what
+            // the player does from here would be lost with the copy of the saves.
+            for (int wait = 0; wait < 150 && !stop.stop_requested(); ++wait) {
+                std::this_thread::sleep_for(100ms);
+            }
+            if (!stop.stop_requested()) {
+                Say("CLOSING: this game runs on a copy of the saves, so nobody should play on");
+                system.Exit();
+            }
         }};
     }
 
