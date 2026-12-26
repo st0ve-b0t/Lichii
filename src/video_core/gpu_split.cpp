@@ -1758,11 +1758,18 @@ void GpuSplit::SleepForBack(u64 target, bool wait_for_idle, bool on_engine) {
     }
     // The back and GPURender look for a sleeping front after publishing progress or going quiet
     // (NotifyFront), and the front looks again once it is known to sleep.
-    front_sleep.Sleep({target, wait_for_idle, on_engine}, [this](const FrontSleep::For& wait) {
-        return !back_running.load(std::memory_order_seq_cst) ||
-               (Reached(wait.target, wait.on_engine, std::memory_order_seq_cst) &&
-                (!wait.idle || back_quiet.load(std::memory_order_seq_cst)));
-    });
+    front_sleep.SleepUnlessNear(
+        {target, wait_for_idle, on_engine},
+        [this](const FrontSleep::For& wait) {
+            return !back_running.load(std::memory_order_seq_cst) ||
+                   (Reached(wait.target, wait.on_engine, std::memory_order_seq_cst) &&
+                    (!wait.idle || back_quiet.load(std::memory_order_seq_cst)));
+        },
+        [this](const FrontSleep::For& wait) {
+            return Reached(wait.target - std::min(wait.target, FrontSleep::Lead), wait.on_engine,
+                           std::memory_order_acquire);
+        },
+        [] { Pause(); });
 }
 
 void GpuSplit::FlushStateSlow() {

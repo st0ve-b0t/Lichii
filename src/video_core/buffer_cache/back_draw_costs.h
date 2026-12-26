@@ -59,6 +59,15 @@ namespace BackDrawCosts {
     return value;
 }
 
+/// EDEN_NX2_BACK_HANDLES=1: the back reads an unlent draw's texture handles, as it does where they
+/// come through a storage buffer. Off, it copies the constant buffer words around them and
+/// GPURender reads them from the copy. The back also knows them again for a next draw of the
+/// pipeline that finds nothing written since.
+[[nodiscard]] inline LiveSwitch& BackHandlesSwitch() {
+    static LiveSwitch value{"EDEN_NX2_BACK_HANDLES"};
+    return value;
+}
+
 /// Written and read by the thread that owns the buffer cache (the back).
 struct Counts {
     u64 draws{};
@@ -69,6 +78,7 @@ struct Counts {
     u64 uniform_bytes_copied{};
     u64 uniforms_kept{}; ///< with the switch off: copied, but unchanged
     u64 uniform_bytes_kept{};
+    u64 handles_read_on_back{}; ///< draws, EDEN_NX2_BACK_HANDLES or what the back always reads
     u64 uniforms_streamed{}; ///< EDEN_NX2_BACK_STREAM_UNIFORMS
     u64 uniforms_rebound{};  ///< ...where the last copy was bound again
     u64 uploads{};         ///< that found guest-written pages

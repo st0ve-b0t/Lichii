@@ -156,6 +156,32 @@ inline constexpr std::array<u64, NumRegs / 64> KeyMask = [] {
 
 using KeyMaskArray = std::array<u64, NumRegs / 64>;
 
+/// The words a dynamic vertex input is built from (VertexInputKey): every attribute's format, every
+/// stream's stride and divisor (not its address), and which streams are instanced.
+inline constexpr KeyMaskArray VertexInputMask = [] {
+    KeyMaskArray mask{};
+    const auto set = [&mask](u32 index) { mask[index / 64] |= u64{1} << (index % 64); };
+    constexpr u32 stream_words = sizeof(Maxwell3D::Regs::VertexStream) / sizeof(u32);
+    for (u32 i = 0; i < Maxwell3D::Regs::NumVertexAttributes; ++i) {
+        set(MAXWELL3D_REG_INDEX(vertex_attrib_format) + i);
+    }
+    for (u32 i = 0; i < Maxwell3D::Regs::NumVertexArrays; ++i) {
+        const u32 stream = MAXWELL3D_REG_INDEX(vertex_streams) + i * stream_words;
+        set(stream);
+        set(stream + offsetof(Maxwell3D::Regs::VertexStream, frequency) / sizeof(u32));
+        set(MAXWELL3D_REG_INDEX(vertex_stream_instances) + i);
+    }
+    return mask;
+}();
+/// The entries of VertexInputMask that aren't zero.
+inline constexpr u64 VertexInputMaskWords = [] {
+    u64 words{};
+    for (size_t word = 0; word < VertexInputMask.size(); ++word) {
+        words |= u64{VertexInputMask[word] != 0} << word;
+    }
+    return words;
+}();
+
 /// The back's side for one 3D engine (Maxwell3D::render_view_writes).
 class Writes {
 public:
@@ -237,6 +263,15 @@ public:
         key_words_written = false;
     }
 
+    /// EDEN_NX2_BACK_VERTEX_INPUT: whether a word of VertexInputMask was sent in a Pack since
+    /// VertexInputSeen.
+    [[nodiscard]] bool VertexInputWritten() const noexcept {
+        return vertex_input_written;
+    }
+    void VertexInputSeen() noexcept {
+        vertex_input_written = false;
+    }
+
     /// Written only by Apply, on GPURender (inline without it).
     [[nodiscard]] Maxwell3D& View() {
         return *view;
@@ -256,6 +291,7 @@ private:
     std::vector<u32> hle_sent;
     bool seeded{};
     bool key_words_written{true};
+    bool vertex_input_written{true};
 };
 
 void NoteWrite(Writes& writes, u32 index) noexcept;

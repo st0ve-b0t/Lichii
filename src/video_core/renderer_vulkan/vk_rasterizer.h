@@ -430,6 +430,21 @@ private:
     /// GPURender: the vertex input its last unlent draw recorded (EDEN_NX2_UNLENT_INPUT_DEDUP).
     VideoCommon::RecordedVertexInput recorded_input;
 
+    /// EDEN_NX2_BACK_VERTEX_INPUT. The back's inputs, and the one its last unlent draw had.
+    using BuiltVertexInputs = VideoCommon::BuiltVertexInputs<VertexInputState>;
+    BuiltVertexInputs back_inputs;
+    const BuiltVertexInputs::Input* back_input{};
+    const Tegra::Engines::Maxwell3D* back_input_engine{};
+    /// The back, after the draw's registers were packed: its input, or nullptr for GPURender to
+    /// build it.
+    [[nodiscard]] const BuiltVertexInputs::Input* BackVertexInput(const GraphicsPipeline& pipeline);
+    /// GPURender: the input of the draw it plays, and the one it recorded last from the back's
+    /// with the recording epoch it did so in (nullptr after any other).
+    const BuiltVertexInputs::Input* unlent_input{};
+    const BuiltVertexInputs::Input* recorded_back_input{};
+    u64 recorded_back_input_epoch{};
+    void RecordBackVertexInput(const BuiltVertexInputs::Input& input);
+
     /// Clears a 3D color target whose slices the framebuffer can't reach. Returns true when handled.
     bool ClearVolumeSlices(const Tegra::Engines::Maxwell3D::Regs& regs,
                            const Framebuffer* framebuffer, u32 first_slice, u32 slice_count);

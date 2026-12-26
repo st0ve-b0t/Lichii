@@ -1435,8 +1435,11 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
         const bool has_owed = buffer_cache.Nx2HasOwed();
         // Always snapshot handle cbuf bytes on GPUBack into render_inline_ring so GPURender never
         // races with guest CPU writes to dynamic cbufs/SSBOs after back-side fence releases.
+        // Reading them here is as right: nothing the back has seen may change them before the draw.
         bool can_defer_handles = !handle_has_indirect_ssbo_ptr && handle_ssbo_stages_mask == 0 &&
-                                 buffer_cache.runtime.HasRenderUniformPool();
+                                 buffer_cache.runtime.HasRenderUniformPool() &&
+                                 !VideoCommon::BackDrawCosts::BackHandlesSwitch().On();
+        VideoCommon::BackDrawCosts::g_counts.handles_read_on_back += can_defer_handles ? 0 : 1;
         static constexpr u32 MaxInlineHandleCbufBytes = 4096;
         if (can_defer_handles) {
             for (u32 sm = handle_cbuf_stages_mask; sm != 0 && can_defer_handles; sm &= sm - 1) {
@@ -1990,8 +1993,10 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
             const void* const sampler_table = texture_cache.GraphicsSamplerTableKey();
             const u64 sampler_changes = texture_cache.GraphicsSamplerTableChanges();
             const void* const gpu_mem = texture_cache.GpuMemoryKey();
-            const bool across_frames = UnlentImagesAcrossFrames();
-            for (auto& slot : render_image_cache->buckets[cache_bucket]) {
+            const bool by_view = UnlentImagesByViewSwitch().On();
+            const bool across_frames = by_view || UnlentImagesAcrossFrames();
+            for (auto& entry : render_image_cache->buckets[cache_bucket]) {
+                RenderImageCacheEntry& slot = *entry;
                 if (!slot.valid || slot.hash != handle_hash ||
                     slot.via_header_index != via_header_index ||
                     slot.handles.size() != handle_count) {
@@ -2007,15 +2012,20 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                     miss = ImageMiss::Tables;
                     continue;
                 }
-                if (slot.removal_serial != removal_serial || slot.scale_epoch != scale_epoch ||
-                    slot.image_table != image_table || slot.image_changes != image_changes ||
-                    slot.sampler_table != sampler_table ||
+                const bool views_changed =
+                    slot.removal_serial != removal_serial || slot.image_changes != image_changes;
+                if ((views_changed && !by_view) || slot.scale_epoch != scale_epoch ||
+                    slot.image_table != image_table || slot.sampler_table != sampler_table ||
                     slot.sampler_changes != sampler_changes || slot.gpu_memory != gpu_mem) {
                     miss = ImageMiss::Tables;
                     continue;
                 }
                 if (handle_count != 0 &&
                     std::memcmp(slot.handles.data(), hdata, handle_count * sizeof(u32)) != 0) {
+                    continue;
+                }
+                if (views_changed && !texture_cache.ResolvedViewsStand(slot.views, slot.resolved)) {
+                    miss = ImageMiss::Tables;
                     continue;
                 }
                 if (!texture_cache.GraphicsImagesMatch(slot.image_snapshot) ||
@@ -2040,6 +2050,12 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                         continue;
                     }
                     slot.sampling_serial = sampling_serial;
+                }
+                if (views_changed) {
+                    slot.removal_serial = removal_serial;
+                    slot.image_changes = image_changes;
+                    slot.resolved.table_changes = image_changes;
+                    ++g_unlent_draw_costs.image_hits_by_view;
                 }
                 slot.use_tick = ++render_image_cache->tick;
                 render_image_cache->misses = 0;
@@ -2231,10 +2247,25 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                 render_image_cache->misses = 1;
             }
             auto& bucket = render_image_cache->buckets[cache_bucket];
-            RenderImageCacheEntry* target =
-                (!bucket[0].valid || (bucket[1].valid && bucket[0].use_tick <= bucket[1].use_tick))
-                    ? &bucket[0]
-                    : &bucket[1];
+            const size_t ways =
+                UnlentImagesByViewSwitch().On() ? RenderImageCache::MaxWays : RenderImageCache::Ways;
+            // One that failed a check above goes first, then an empty one, then the oldest.
+            auto unused = std::ranges::find_if(bucket, [&](const auto& entry) {
+                return UnlentImagesByViewSwitch().On() && entry->hash == handle_hash;
+            });
+            if (unused == bucket.end()) {
+                unused = std::ranges::find_if(bucket, [](const auto& entry) { return !entry->valid; });
+            }
+            RenderImageCacheEntry* target{};
+            if (unused != bucket.end()) {
+                target = unused->get();
+            } else if (bucket.size() < ways) {
+                target = bucket.emplace_back(std::make_unique<RenderImageCacheEntry>()).get();
+            } else {
+                target = std::ranges::min_element(bucket, {}, [](const auto& entry) {
+                             return entry->use_tick;
+                         })->get();
+            }
             target->valid = false;
             if (texture_cache.CaptureGraphicsImages(views, target->image_snapshot)) {
                 texture_cache.CaptureGraphicsSamplers(sampler_indices, samplers,
@@ -2254,6 +2285,7 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                     target->sampler_changes = texture_cache.GraphicsSamplerTableChanges();
                     target->gpu_memory = texture_cache.GpuMemoryKey();
                     target->views.assign(views.begin(), views.end());
+                    texture_cache.KeepResolvedViews(views, target->resolved);
                     target->entries.assign(captured_entries.begin(), captured_entries.end());
                     target->stage_ranges = captured_ranges;
                     target->rescaling = rescaling.Data();

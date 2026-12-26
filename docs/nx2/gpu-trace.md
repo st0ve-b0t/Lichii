@@ -94,7 +94,7 @@ within each round and prints the difference in ms a frame with its 95% interval,
 for the GPU threads. The results are written after each launch's round, also when it is stopped. Both
 use data folders of their own under `<dir>/home`.
 
-`eden-cli --gpu-trace-sample-game <trace> [frames] [draws] [mesh]` writes a synthetic trace in guest order
+`eden-cli --gpu-trace-sample-game <trace> [frames] [draws] [mesh|textures]` writes a synthetic trace in guest order
 (three buffers in turns, syncpoint waits and present fences) to try all this without a game.
 
 What a timed replay doesn't tell: how the game itself reacts (it renders the recorded frames however

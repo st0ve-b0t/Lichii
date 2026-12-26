@@ -26,8 +26,11 @@ bool WriteUploadSampleTrace(const std::filesystem::path& path);
 
 /// A trace in guest order that works like a game: the guest waits for the frame two before the one
 /// it builds, each of three buffers holds a frame's commands, data and target, and presents wait
-/// for their frame's syncpoint. For the paces and the bench mode of the replay.
+/// for their frame's syncpoint. For the paces and the bench mode of the replay. With
+/// `with_textures` most quads are textured: from textures that stay, that get new texels or
+/// another header every frame, that were just cleared as a target, and one that isn't valid. The
+/// texture cache deletes an image every frame.
 bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 draws,
-                          bool with_mesh = false);
+                          bool with_mesh = false, bool with_textures = false);
 
 } // namespace VideoCommon::GpuTrace

@@ -139,7 +139,7 @@ void ForEachPart(std::string_view text, char separator, Function&& function) {
 
 Plan ParsePlan(std::string_view text, std::span<const Switch> switches,
                std::span<const LaunchOnly> launch_only, u32 base) {
-    Plan plan;
+    Plan plan{.launch = base};
     plan.configurations.push_back({base == 0 ? "off" : "baseline", base});
     ForEachPart(text, ',', [&](std::string_view part) {
         if (part.empty()) {
@@ -182,6 +182,15 @@ Plan ParsePlan(std::string_view text, std::span<const Switch> switches,
                                                  configuration.name, ShortName(needs),
                                                  ShortName(switches[index].name)));
             }
+        }
+        if (configuration.name == "base") {
+            if (plan.configurations.size() > 1) {
+                plan.notes.push_back("\"base\" left out: it has to come first");
+                return;
+            }
+            base = configuration.on;
+            plan.configurations.front() = {"baseline", base};
+            return;
         }
         const auto same = std::ranges::find(plan.configurations, configuration.on,
                                             &Configuration::on);
@@ -594,7 +603,7 @@ Cycle::Cycle(Plan plan_, std::span<const Switch> switches_, const Options& optio
 
 Cycle::~Cycle() {
     for (size_t index = 0; index < switches.size(); ++index) {
-        switches[index].get().Set(((plan.configurations[0].on >> index) & 1) != 0);
+        switches[index].get().Set(((plan.launch >> index) & 1) != 0);
     }
 }
 

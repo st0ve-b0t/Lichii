@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <memory>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -100,4 +101,32 @@ TEST_CASE("A recorded vertex input holds for the same registers in the same comm
     // A lent draw recorded its own.
     recorded.Forget();
     CHECK_FALSE(recorded.Holds(key, 7));
+}
+
+TEST_CASE("Built vertex inputs keep their address", "[video_core][vertex_input_cache]") {
+    struct State {
+        u32 built_from;
+    };
+    using Inputs = VideoCommon::BuiltVertexInputs<State>;
+    Inputs inputs;
+    std::vector<const Inputs::Input*> made;
+    const auto key_of = [](u32 index) {
+        VideoCommon::VertexInputKey key{.num_attributes = 32, .num_bindings = 32};
+        key.strides[index % 32] = index + 1;
+        return key;
+    };
+    for (u32 index = 0; index < Inputs::MaxInputs; ++index) {
+        made.push_back(inputs.Get(key_of(index), [&](auto& input) { input.state.built_from = index; }));
+        REQUIRE(made.back() != nullptr);
+    }
+    // Those before are found, not built again. There is no room for another.
+    const auto never = [](auto&) { FAIL("built again"); };
+    bool same = true;
+    for (u32 index = 0; index < Inputs::MaxInputs; ++index) {
+        const auto* const input = inputs.Get(key_of(index), never);
+        same &= input == made[index] && input->state.built_from == index &&
+                input->key == key_of(index);
+    }
+    CHECK(same);
+    CHECK(inputs.Get(key_of(Inputs::MaxInputs), never) == nullptr);
 }

@@ -788,9 +788,10 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                                        "look better than they are");
         }
         ab_cycle.emplace(VideoCommon::AbCycle::ParsePlan(
-                             std::string_view{plan} == "1"        ? default_ab_plan
-                             : std::string_view{plan} == "render" ? render_ab_plan
-                                                                  : plan,
+                             std::string_view{plan} == "1"         ? default_ab_plan
+                             : std::string_view{plan} == "render"  ? render_ab_plan
+                             : std::string_view{plan} == "render2" ? render2_ab_plan
+                                                                   : plan,
                              ab_switches,
                              ab_launch_only, base),
                          ab_switches, VideoCommon::AbCycle::ReadOptions(),
@@ -2186,6 +2187,7 @@ struct RasterizerVulkan::UnlentDraw {
     GraphicsPipeline::BackHalf half;
     DrawParams params;
     bool fast_delta{};
+    const BuiltVertexInputs::Input* vertex_input{};
     u64 position{};
     std::unique_ptr<OcarinaDrawFacts> ocarina;
 
@@ -2456,6 +2458,7 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         maxwell3d->render_view_writes->PackInto(*maxwell3d, true, draw.view);
         draw.params = params;
         draw.fast_delta = fast_delta;
+        draw.vertex_input = BackVertexInputSwitch().On() ? BackVertexInput(*pipeline) : nullptr;
         if (fast_delta) {
             maxwell3d->render_view_writes->KeyWordsSeen();
             unlent_lookup = {maxwell3d, pipeline_cache.GraphicsLookups(), draw_state.topology};
@@ -2621,6 +2624,10 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         }
         UpdateOcarinaJitter();
         auto& view_flags = view.dirty.flags;
+        unlent_input = draw.vertex_input;
+        SCOPE_EXIT {
+            unlent_input = nullptr;
+        };
         const bool input_kept = draw.fast_delta && pipeline.HasDynamicVertexInput() &&
                                 !view_flags[Dirty::VertexInput] &&
                                 !view_flags[VideoCommon::Dirty::VertexBuffers];
@@ -7498,6 +7505,7 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
     if (emulated_mesh) {
         state_tracker.InvalidateInputState();
         recorded_input.Forget();
+        recorded_back_input = nullptr;
     }
     const auto topology = DrawEngine().draw_manager.draw_state.topology;
     const bool topology_changed = !emulated_mesh && state_tracker.ChangePrimitiveTopology(topology);
@@ -7673,15 +7681,18 @@ void RasterizerVulkan::ReportUnlentDrawCosts() {
                  "Unlent draw costs per second: {:.0f} draws | images: {:.0f} kept ({:.0f} from an "
                  "earlier frame), resolved for {:.0f} new handles, {:.0f} earlier frame, {:.0f} "
                  "tables or views changed, {:.0f} headers changed, {:.0f} uploads, {:.0f} "
-                 "uncacheable | vertex input: {:.0f} recorded, {:.0f} repeats {} | dynamic state: "
+                 "uncacheable, {:.0f} kept by their own views | vertex input: {:.0f} recorded, {:.0f} "
+                 "repeats {}, {:.0f} from the back | dynamic state: "
                  "{:.0f} unchanged {} | emulated mesh draws: {:.0f} left the pass open, {:.0f} ran "
                  "in place",
                  rate(costs.draws), rate(costs.image_hits), rate(costs.image_hits_across_frames),
                  missed(ImageMiss::Handles), missed(ImageMiss::Frame), missed(ImageMiss::Tables),
                  missed(ImageMiss::Headers), missed(ImageMiss::Upload),
-                 missed(ImageMiss::Uncacheable), rate(costs.inputs_recorded),
+                 missed(ImageMiss::Uncacheable), rate(costs.image_hits_by_view),
+                 rate(costs.inputs_recorded),
                  rate(costs.inputs_repeated),
-                 UnlentInputDedup() ? "left out" : "recorded again", rate(costs.dynamic_unchanged),
+                 UnlentInputDedup() ? "left out" : "recorded again", rate(costs.inputs_from_back),
+                 rate(costs.dynamic_unchanged),
                  UnlentDynamicSkip() ? "left early" : "walked", rate(costs.mesh_hoisted),
                  rate(costs.mesh_in_place));
     }
@@ -8463,6 +8474,10 @@ void RasterizerVulkan::UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& 
 }
 
 void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) {
+    if (unlent_input != nullptr) {
+        RecordBackVertexInput(*unlent_input);
+        return;
+    }
     auto& dirty{DrawEngine().dirty.flags};
     bool record = dirty[Dirty::VertexInput] || dirty[VideoCommon::Dirty::VertexBuffers];
     if (!record) {
@@ -8537,6 +8552,7 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
     } else if (dynamic_commands == nullptr) {
         recorded_input.Forget();
     }
+    recorded_back_input = nullptr;
     input_strides = key.strides;
     input_stride_streams = 0;
     for (u32 index = 0; index < max_attributes; ++index) {
@@ -8572,6 +8588,79 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
 
     RecordDynamic([input = std::move(state)](vk::CommandBuffer cmdbuf) {
         cmdbuf.SetVertexInputEXT(input->bindings, input->attributes);
+    });
+}
+
+const RasterizerVulkan::BuiltVertexInputs::Input* RasterizerVulkan::BackVertexInput(
+    const GraphicsPipeline& pipeline) {
+    // UpdateDynamicStates asks for the input of no other pipeline.
+    if (!device.IsExtVertexInputDynamicStateSupported() || !pipeline.HasDynamicVertexInput() ||
+        pipeline.IsEmulatedMesh()) {
+        return nullptr;
+    }
+    auto& writes = *maxwell3d->render_view_writes;
+    if (back_input == nullptr || back_input_engine != maxwell3d || writes.VertexInputWritten()) {
+        const u32 max_attributes = static_cast<u32>(std::min<size_t>(
+            Maxwell::NumVertexAttributes, device.GetMaxVertexInputAttributes()));
+        const u32 max_bindings = static_cast<u32>(
+            std::min<size_t>(Maxwell::NumVertexArrays, device.GetMaxVertexInputBindings()));
+        const auto& regs = maxwell3d->regs;
+        back_input = back_inputs.Get(
+            VertexInputKeyOf(regs, max_attributes, max_bindings), [&](auto& input) {
+                BuildVertexInput(regs, max_attributes, max_bindings, input.state);
+                for (const auto& attribute : input.state.attributes) {
+                    input.streams |= 1U << attribute.binding;
+                }
+            });
+        back_input_engine = maxwell3d;
+        writes.VertexInputSeen();
+    }
+    return back_input;
+}
+
+void RasterizerVulkan::RecordBackVertexInput(const BuiltVertexInputs::Input& input) {
+    auto& flags{DrawEngine().dirty.flags};
+    const u64 epoch = scheduler.RecordingEpoch();
+    const bool verify = verify_vertex_input || fast_draw_verify || RenderVerifyEvery() != 0;
+    if (verify && input.key != VertexInputKeyOf(DrawEngine().regs, input.key.num_attributes,
+                                                input.key.num_bindings)) [[unlikely]] {
+        VideoCommon::GpuSplit::Get().NoteVertexInputDiffers();
+    }
+    ++g_unlent_draw_costs.inputs_from_back;
+    // The flag says more than that registers changed: a pipeline with a vertex input of its own was
+    // bound, or the command buffer is new.
+    if (!flags[Dirty::VertexInput] && recorded_back_input == &input &&
+        recorded_back_input_epoch == epoch) {
+        return;
+    }
+    static const auto input_flags = [] {
+        Tegra::Engines::Maxwell3D::DirtyState::Flags mask{};
+        mask.set(Dirty::VertexInput);
+        for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
+            mask.set(Dirty::VertexAttribute0 + index);
+        }
+        for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
+            mask.set(Dirty::VertexBinding0 + index);
+        }
+        return ~mask;
+    }();
+    flags &= input_flags;
+    recorded_back_input = &input;
+    recorded_back_input_epoch = epoch;
+    // For a draw without one of the back's: what UpdateVertexInput left behind.
+    recorded_input.Forget();
+    input_strides = input.key.strides;
+    input_stride_streams = input.streams;
+    if (RenderVerifyEvery() != 0) {
+        recorded_input_key = input.key;
+        recorded_input_tick = scheduler.CurrentTick();
+    }
+    if (fast_draw_verify) {
+        recorded_vertex_input = input.state;
+        vertex_input_recorded = true;
+    }
+    RecordDynamic([state = &input.state](vk::CommandBuffer cmdbuf) {
+        cmdbuf.SetVertexInputEXT(state->bindings, state->attributes);
     });
 }
 

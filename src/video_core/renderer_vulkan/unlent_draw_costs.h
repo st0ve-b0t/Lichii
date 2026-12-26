@@ -24,6 +24,16 @@ namespace Vulkan {
     return UnlentImagesAcrossFramesSwitch().On();
 }
 
+/// EDEN_NX2_UNLENT_IMAGES_BY_VIEW=1: an unlent draw takes the image descriptors its pipeline
+/// resolved for the same handles, in this frame or an earlier one, as long as its own views and
+/// headers are the same. EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES gives them up when any view in the
+/// cache went away, and the collector deletes images nearly every frame. Pipelines also keep more
+/// of them.
+[[nodiscard]] inline VideoCommon::LiveSwitch& UnlentImagesByViewSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_UNLENT_IMAGES_BY_VIEW"};
+    return value;
+}
+
 /// EDEN_NX2_UNLENT_INPUT_DEDUP=1: an unlent draw that only moved its vertex buffers does not
 /// record the vertex input the command buffer already has.
 [[nodiscard]] inline VideoCommon::LiveSwitch& UnlentInputDedupSwitch() {
@@ -32,6 +42,14 @@ namespace Vulkan {
 }
 [[nodiscard]] inline bool UnlentInputDedup() {
     return UnlentInputDedupSwitch().On();
+}
+
+/// EDEN_NX2_BACK_VERTEX_INPUT=1: the back finds the vertex input of an unlent draw, and GPURender
+/// records it by address or, while the command buffer has it, leaves it out. Off, GPURender
+/// gathers and hashes about a hundred registers for every draw that wrote one of them.
+[[nodiscard]] inline VideoCommon::LiveSwitch& BackVertexInputSwitch() {
+    static VideoCommon::LiveSwitch value{"EDEN_NX2_BACK_VERTEX_INPUT"};
+    return value;
 }
 
 /// EDEN_NX2_UNLENT_DYNAMIC_SKIP=1: an unlent draw with none of the flags UpdateDynamicStates reads
@@ -143,9 +161,11 @@ struct UnlentDrawCosts {
     u64 draws{};
     u64 image_hits{};
     u64 image_hits_across_frames{};
+    u64 image_hits_by_view{}; ///< ...and those only EDEN_NX2_UNLENT_IMAGES_BY_VIEW takes
     std::array<u64, static_cast<size_t>(ImageMiss::Count)> image_misses{};
     u64 inputs_recorded{};
     u64 inputs_repeated{}; ///< the same input again, left out with the switch on
+    u64 inputs_from_back{}; ///< recorded or left out, EDEN_NX2_BACK_VERTEX_INPUT
     u64 mesh_emulations{}; ///< draws on the compute fallback (EDEN_NX2_UNLENT_MESH_EMULATION)
     u64 mesh_hoisted{};    ///< emulated mesh draws, lent or not, that left the pass open
     u64 mesh_in_place{};   ///< ...and those whose dispatches ran outside any pass, in their place

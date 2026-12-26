@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstring>
 #include <initializer_list>
+#include <numeric>
 #include <span>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "video_core/gpu_trace/trace_file.h"
 #include "video_core/pte_kind.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/textures/texture.h"
 
 namespace VideoCommon::GpuTrace {
 namespace {
@@ -164,6 +166,7 @@ constexpr u64 ProgramOffset = 0x100000;
 constexpr u64 VertexProgramOffset = ProgramOffset;
 constexpr u64 PixelProgramOffset = ProgramOffset + 0x1000;
 constexpr u64 MeshProgramOffset = ProgramOffset + 0x2000;
+constexpr u64 TextureProgramOffset = ProgramOffset + 0x3000;
 constexpr u64 VertexOffset = 0x110000;
 constexpr u64 IndexOffset = 0x111000;
 constexpr u64 UniformOffset = 0x120000;
@@ -205,6 +208,15 @@ constexpr std::array PixelProgram{
     Instruction{0x00017a02, Uniform(0x14), 0x00000f00, 0}, // MOV R1, c[3][0x14]
     Instruction{0x00027a02, Uniform(0x18), 0x00000f00, 0}, // MOV R2, c[3][0x18]
     Instruction{0x00037a02, Uniform(0x1c), 0x00000f00, 0}, // MOV R3, c[3][0x1c]
+    Exit,
+};
+
+/// Render target 0 = the texture of handle c[3][0x20] at c[3][0x24, 0x28].
+constexpr std::array TextureProgram{
+    Instruction{0x00007a02, Uniform(0x24), 0x00000f00, 0}, // MOV R0, c[3][0x24]
+    Instruction{0x00017a02, Uniform(0x28), 0x00000f00, 0}, // MOV R1, c[3][0x28]
+    // TEX.LZ R0, R2, R0, R1, 0x20, c[3], 2D
+    Instruction{0x00007b60, 0x30000801 | (UniformBank << 22), 0x009e0f02, 0x00014200},
     Exit,
 };
 
@@ -356,7 +368,7 @@ Commands DrawSetup() {
 /// Draws a quad at pixel rectangle (x, y, width, height) in `color`, written to the constant
 /// buffer just before the draw.
 void Quad(Commands& commands, u32 x, u32 y, u32 width, u32 height, std::array<f32, 4> color,
-          bool indexed, u32 first, bool mesh = false) {
+          bool indexed, u32 first, bool mesh = false, u32 texture_handle = 0) {
     const f32 scale_x = 2.0f * static_cast<f32>(width) / FloatWidth;
     const f32 scale_y = 2.0f * static_cast<f32>(height) / FloatHeight;
     const f32 offset_x = 2.0f * static_cast<f32>(x) / FloatWidth - 1.0f;
@@ -367,6 +379,14 @@ void Quad(Commands& commands, u32 x, u32 y, u32 width, u32 height, std::array<f3
                      std::bit_cast<u32>(offset_x), std::bit_cast<u32>(offset_y),
                      std::bit_cast<u32>(color[0]), std::bit_cast<u32>(color[1]),
                      std::bit_cast<u32>(color[2]), std::bit_cast<u32>(color[3])});
+    if (texture_handle != 0) {
+        const auto texel = [](u32 at) {
+            return std::bit_cast<u32>((static_cast<f32>(at % 8) + 0.5f) / 8.0f);
+        };
+        commands.Method(MAXWELL3D_REG_INDEX(const_buffer.offset), {0x20});
+        commands.Method(MAXWELL3D_REG_INDEX(const_buffer.buffer),
+                        {texture_handle, texel(x), texel(y)});
+    }
     if (mesh) {
         commands.Method(MAXWELL3D_REG_INDEX(vertex_buffer.first), {0, 1}); // One workgroup
     } else if (indexed) {
@@ -381,8 +401,10 @@ void Quad(Commands& commands, u32 x, u32 y, u32 width, u32 height, std::array<f3
 
 /// Draws [first, last) of one frame's overlapping quads with state changes and clears between
 /// them. The seed carries the frame's quads from one part to the next. With `with_mesh` a mesh
-/// program draws eight of every sixteen, to the same picture.
-Commands DrawFrame(u32 frame, u32 first, u32 last, u32& seed, bool with_mesh = false) {
+/// program draws eight of every sixteen, to the same picture. With `textures` (numbers of texture
+/// headers) twelve of every sixteen take their color from one of them.
+Commands DrawFrame(u32 frame, u32 first, u32 last, u32& seed, bool with_mesh = false,
+                   std::span<const u32> textures = {}) {
     Commands commands = frame == 0 && first == 0 ? DrawSetup() : Commands{};
     if (first == 0) {
         commands.Method(MAXWELL3D_REG_INDEX(depth_test_enable), {0});
@@ -398,10 +420,19 @@ Commands DrawFrame(u32 frame, u32 first, u32 last, u32& seed, bool with_mesh = f
     const Rect dark{184, 88, 248, 136};
     const Rect light{8, 8, 72, 56};
     bool mesh = false;
+    bool textured = false;
+    const auto use_texture = [&](bool use) {
+        textured = use;
+        BindProgram(commands, Maxwell3D::Regs::ShaderType::Pixel,
+                    use ? TextureProgramOffset : PixelProgramOffset);
+    };
     for (u32 draw = first; draw < last; ++draw) {
         if (with_mesh && mesh != (draw % 16 >= 8)) {
             mesh = !mesh;
             UseMesh(commands, mesh);
+        }
+        if (!textures.empty() && textured != (draw % 16 < 12)) {
+            use_texture(!textured);
         }
         switch (draw) {
         case 80:
@@ -439,7 +470,13 @@ Commands DrawFrame(u32 frame, u32 first, u32 last, u32& seed, bool with_mesh = f
             static_cast<f32>(rgb & 0xff) / 255.0f, static_cast<f32>((rgb >> 8) & 0xff) / 255.0f,
             static_cast<f32>((rgb >> 16) & 0xff) / 255.0f, draw >= 150 && draw < 200 ? 0.5f : 1.0f};
         const bool indexed = draw % 3 == 0;
-        Quad(commands, x, y, width, height, color, indexed, indexed ? (draw % 2) * 6 : 0, mesh);
+        // The first eight again and again, the others once in a while; sampler 0.
+        const size_t choice = draw % 4 != 0 ? draw % 8 : draw / 4;
+        Quad(commands, x, y, width, height, color, indexed, indexed ? (draw % 2) * 6 : 0, mesh,
+             textured ? textures[choice % textures.size()] : 0);
+    }
+    if (textured) {
+        use_texture(false);
     }
     if (mesh) {
         UseMesh(commands, false);
@@ -462,6 +499,70 @@ constexpr u64 GameTargetStep = 0x40000;
 /// From this frame on, vertices and indices are in memory mapped then, behind the rest.
 constexpr u32 GameMapFrame = 12;
 constexpr u64 GameLateSize = 0x10000;
+
+/// Textures of the game sample, eight by eight texels: Still ones never change. Each buffer has
+/// one that gets new texels every frame, one whose header names another still one every frame, and
+/// one the frame clears as a render target first. The header after those is not valid.
+constexpr u32 StillTextures = 96;
+constexpr u32 TextureSize = 8;
+constexpr u64 TextureOffset = 0x800000;
+constexpr u64 TextureStep = 0x1000;
+constexpr u64 TextureHeaderOffset = 0x900000;
+constexpr u64 TextureSamplerOffset = 0x910000;
+/// Targets of another size every frame at one address: the texture cache deletes images.
+constexpr u64 ScratchTargetOffset = 0x920000;
+constexpr u32 TextureHeaders = StillTextures + 3 * GameBuffers + 1;
+
+constexpr u32 NewTexelsHeader(u32 buffer) {
+    return StillTextures + 3 * buffer;
+}
+
+Tegra::Texture::TICEntry TextureHeader(u32 texture) {
+    using namespace Tegra::Texture;
+    const u64 address = GpuBase + TextureOffset + texture * TextureStep;
+    TICEntry header{.raw = {}};
+    header.format.Assign(TextureFormat::A8B8G8R8);
+    header.r_type.Assign(ComponentType::UNORM);
+    header.g_type.Assign(ComponentType::UNORM);
+    header.b_type.Assign(ComponentType::UNORM);
+    header.a_type.Assign(ComponentType::UNORM);
+    header.x_source.Assign(SwizzleSource::R);
+    header.y_source.Assign(SwizzleSource::G);
+    header.z_source.Assign(SwizzleSource::B);
+    header.w_source.Assign(SwizzleSource::A);
+    header.address_low = static_cast<u32>(address);
+    header.address_high.Assign(static_cast<u32>(address >> 32));
+    header.header_version.Assign(TICHeaderVersion::BlockLinear);
+    header.texture_type.Assign(TextureType::Texture2D);
+    header.width_minus_one.Assign(TextureSize - 1);
+    header.height_minus_1.Assign(TextureSize - 1);
+    header.normalized_coords.Assign(1);
+    return header;
+}
+
+std::vector<u32> TextureTexels(u32 seed) {
+    std::vector<u32> pixels(TextureSize * TextureSize);
+    for (u32 index = 0; index < pixels.size(); ++index) {
+        pixels[index] = ((seed * 2 + 1) * 0x9e3779b9u + index * 0x030507u) | 0xff000000;
+    }
+    std::vector<u32> tiled(
+        Tegra::Texture::CalculateSize(true, 4, TextureSize, TextureSize, 1, 0, 0) / sizeof(u32));
+    Tegra::Texture::SwizzleTexture(
+        std::span<u8>{reinterpret_cast<u8*>(tiled.data()), tiled.size() * sizeof(u32)},
+        AsBytes(pixels), 4, TextureSize, TextureSize, 1, 0, 0, 1, true);
+    return tiled;
+}
+
+/// Clears a render target of one-GOB blocks.
+void ClearSmallTarget(Commands& commands, u64 offset, u32 width, u32 height,
+                      std::array<f32, 4> color) {
+    const u64 address = GpuBase + offset;
+    commands.Method(MAXWELL3D_REG_INDEX(rt),
+                    {static_cast<u32>(address >> 32), static_cast<u32>(address), width, height,
+                     static_cast<u32>(Tegra::RenderTargetFormat::A8B8G8R8_UNORM), 0, 1, 0, 0});
+    commands.Method(MAXWELL3D_REG_INDEX(surface_clip), {width << 16, height << 16});
+    commands.Clear(color, nullptr);
+}
 
 /// A guest mark and a Writes record of the ranges.
 void GuestWrites(Writer& writer, u64 time_ns,
@@ -537,7 +638,7 @@ bool WriteDrawSampleTrace(const std::filesystem::path& path, bool with_mesh) {
 }
 
 bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 draws,
-                          bool with_mesh) {
+                          bool with_mesh, bool with_textures) {
     Writer writer{path};
     if (!writer.IsOpen()) {
         return false;
@@ -550,6 +651,26 @@ bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 dra
                 {{VertexProgramOffset, Program(VertexProgram, false)},
                  {PixelProgramOffset, Program(PixelProgram, true)},
                  {MeshProgramOffset, Program(MeshProgram, false)}});
+    std::array<u32, TextureHeaders> textures;
+    std::iota(textures.begin(), textures.end(), 0);
+    if (with_textures) {
+        std::vector<Tegra::Texture::TICEntry> headers(TextureHeaders);
+        std::vector<std::vector<u32>> texels;
+        for (u32 texture = 0; texture < TextureHeaders - 1; ++texture) {
+            headers[texture] = TextureHeader(texture);
+            texels.push_back(TextureTexels(texture));
+            GuestWrites(writer, 0,
+                        {{TextureOffset + texture * TextureStep, AsBytes(texels.back())}});
+        }
+        Tegra::Texture::TSCEntry sampler{.raw = {}};
+        sampler.mag_filter.Assign(Tegra::Texture::TextureFilter::Nearest);
+        sampler.min_filter.Assign(Tegra::Texture::TextureFilter::Nearest);
+        sampler.mipmap_filter.Assign(Tegra::Texture::TextureMipmapFilter::None);
+        GuestWrites(writer, 0,
+                    {{TextureProgramOffset, Program(TextureProgram, true)},
+                     {TextureHeaderOffset, AsBytes(headers)},
+                     {TextureSamplerOffset, AsBytes(std::array{sampler})}});
+    }
     for (u32 frame = 0; frame < frames; ++frame) {
         const u32 buffer = frame % GameBuffers;
         const u64 target = TargetOffset + buffer * GameTargetStep;
@@ -579,11 +700,41 @@ bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 dra
         }
         GuestWrites(writer, start,
                     {{vertex_data, AsBytes(vertices)}, {index_data, AsBytes(Indices)}});
+        const u32 new_texels = NewTexelsHeader(buffer);
+        const u32 new_header = new_texels + 1;
+        const u32 cleared = new_texels + 2;
+        if (with_textures) {
+            const std::vector<u32> texels = TextureTexels(TextureHeaders + frame);
+            const std::array header{TextureHeader(frame % StillTextures)};
+            GuestWrites(writer, start,
+                        {{TextureOffset + new_texels * TextureStep, AsBytes(texels)},
+                         {TextureHeaderOffset + new_header * sizeof(header[0]), AsBytes(header)}});
+            // Among those most draws take, and the invalid one (the others stay as they are).
+            textures[1] = new_texels;
+            textures[2] = new_header;
+            textures[3] = cleared;
+            textures[9] = TextureHeaders - 1;
+        }
         u32 seed = 0x9e3779b9u * (frame + 1);
         for (u32 part = 0; part < Parts; ++part) {
             Commands commands;
             if (part == 0) {
                 commands = frame == 0 ? DrawSetup() : Commands{};
+                if (with_textures) {
+                    const u64 headers = GpuBase + TextureHeaderOffset;
+                    const u64 samplers = GpuBase + TextureSamplerOffset;
+                    commands.Method(MAXWELL3D_REG_INDEX(tex_header),
+                                    {static_cast<u32>(headers >> 32), static_cast<u32>(headers),
+                                     TextureHeaders - 1});
+                    commands.Method(MAXWELL3D_REG_INDEX(tex_sampler),
+                                    {static_cast<u32>(samplers >> 32), static_cast<u32>(samplers),
+                                     0});
+                    const f32 shade = static_cast<f32>(frame % 16) / 16.0f;
+                    ClearSmallTarget(commands, TextureOffset + cleared * TextureStep, TextureSize,
+                                     TextureSize, {shade, 1.0f - shade, 0.5f, 1.0f});
+                    ClearSmallTarget(commands, ScratchTargetOffset, frame % 2 == 0 ? 64 : 32,
+                                     frame % 2 == 0 ? 16 : 48, {shade, 0.0f, 0.0f, 1.0f});
+                }
                 const Commands bind = BindTarget(target);
                 commands.words.insert(commands.words.end(), bind.words.begin(), bind.words.end());
                 const u64 stream = GpuBase + vertex_data;
@@ -597,7 +748,9 @@ bool WriteGameSampleTrace(const std::filesystem::path& path, u32 frames, u32 dra
             }
             const Commands drawn = DrawFrame(1 + frame % 8,
                                              draws * part / Parts, draws * (part + 1) / Parts, seed,
-                                             with_mesh);
+                                             with_mesh,
+                                             with_textures ? std::span<const u32>{textures}
+                                                           : std::span<const u32>{});
             commands.words.insert(commands.words.end(), drawn.words.begin(), drawn.words.end());
             if (part == Parts - 1) {
                 commands.Method(MAXWELL3D_REG_INDEX(sync_info), {GameSyncpoint});

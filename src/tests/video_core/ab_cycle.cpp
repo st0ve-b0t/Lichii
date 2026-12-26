@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <deque>
 #include <map>
@@ -386,6 +387,30 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
         groups |= render.configurations[index].on;
     }
     CHECK(render.configurations.back().on == groups);
+
+    // The next round: all of the first one is on in the baseline too, but not at launch.
+    const Plan next = Parse(Vulkan::render2_ab_plan);
+    CHECK(next.notes.empty());
+    REQUIRE(next.configurations.size() == 6);
+    CHECK(next.launch == 0);
+    CHECK(next.configurations[0].name == "baseline");
+    CHECK((next.configurations[0].on & groups) ==
+          (groups & ~Bit("EDEN_NX2_BACK_STREAM_UNIFORMS")));
+    u32 further = 0;
+    for (size_t index = 1; index < 5; ++index) {
+        const u32 on = next.configurations[index].on;
+        CHECK((on & next.configurations[0].on) == next.configurations[0].on);
+        CHECK(std::popcount(on ^ next.configurations[0].on) == 1);
+        further |= on;
+    }
+    CHECK(next.configurations.back().on == further);
+
+    // A base after a configuration would leave that one without it.
+    const Plan late = Parse("ZPASS_KEEPS, base: UPLOAD_RUNS", uniform);
+    CHECK(late.notes.size() == 1);
+    REQUIRE(late.configurations.size() == 2);
+    CHECK(late.configurations[0].on == uniform);
+    CHECK(late.launch == uniform);
     CHECK(Parse("pins-back: PIN_BACK_ONLY, readback: READBACK_EXACT + READBACK_SUBMIT")
               .configurations.size() == 3);
 }

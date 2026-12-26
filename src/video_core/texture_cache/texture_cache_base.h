@@ -438,6 +438,15 @@ public:
                                              });
     }
 
+    /// What says later whether the graphics header table would resolve to the same views again.
+    void KeepResolvedViews(std::span<const ImageViewInOut> views, ResolvedViews& out) const {
+        out.Keep(views, slot_image_views, channel_state->graphics_image_table);
+    }
+    [[nodiscard]] bool ResolvedViewsStand(std::span<const ImageViewInOut> views,
+                                          const ResolvedViews& resolved) const noexcept {
+        return resolved.Stand(views, slot_image_views, channel_state->graphics_image_table);
+    }
+
     /// EDEN_NX2_TEXTURE_MEMO_VERIFY: PrepareImage adds the images it is asked to prepare to `log`
     /// (nullptr stops it) and, with `dry`, does nothing else.
     void LogPrepares(std::vector<ImageId>* log, bool dry) noexcept {

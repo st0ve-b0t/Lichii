@@ -243,6 +243,33 @@ TEST_CASE("Render view keeps the pipeline key while only draw parameters change"
     CHECK(writes.KeyWordsWritten(f.maxwell3d));
 }
 
+TEST_CASE("Render view notes writes to what a vertex input is built from", "[nx2_render_view]") {
+    ViewFixture f;
+    View::Writes writes{f.maxwell3d};
+    CHECK(writes.VertexInputWritten());
+    (void)writes.Pack(f.maxwell3d, true);
+    CHECK(writes.VertexInputWritten());
+    writes.VertexInputSeen();
+    // A draw that moved its vertex buffers has the same input.
+    const u32 stream = MAXWELL3D_REG_INDEX(vertex_streams) + 4 * 5;
+    writes.Note(stream + 1);
+    writes.Note(stream + 2);
+    writes.Note(ViewportScaleX);
+    (void)writes.Pack(f.maxwell3d, true);
+    CHECK_FALSE(writes.VertexInputWritten());
+    for (const u32 index : {static_cast<u32>(MAXWELL3D_REG_INDEX(vertex_attrib_format)) + 31, stream,
+                            stream + 3,
+                            static_cast<u32>(MAXWELL3D_REG_INDEX(vertex_stream_instances)) + 31}) {
+        writes.Note(index);
+        // It stays noted over the packets of draws that need no input.
+        (void)writes.Pack(f.maxwell3d, true);
+        (void)writes.Pack(f.maxwell3d, true);
+        CHECK(writes.VertexInputWritten());
+        writes.VertexInputSeen();
+        CHECK_FALSE(writes.VertexInputWritten());
+    }
+}
+
 TEST_CASE("Render view packets carry each noted word once, at its final value",
           "[nx2_render_view]") {
     ViewFixture f;

@@ -28,8 +28,10 @@
 // to a quarter longer or shorter.
 //   EDEN_NX2_AB_CYCLE=1             the default list (Vulkan::default_ab_plan)
 //   EDEN_NX2_AB_CYCLE=render        what takes work off GPURender (Vulkan::render_ab_plan)
+//   EDEN_NX2_AB_CYCLE=render2       the next round of that, on top of what the first ones brought
 //   EDEN_NX2_AB_CYCLE=A,B+C,x:D+E   configurations by switch name (EDEN_NX2_ may be left out),
-//                                   "+" joins switches, "x:" names a configuration
+//                                   "+" joins switches, "x:" names a configuration; "base:A+B"
+//                                   in front has A and B on in every slice, the baseline's too
 //   EDEN_NX2_AB_CYCLE_DELAY         seconds before it looks for a steady scene (20)
 //   EDEN_NX2_AB_CYCLE_SLICE         seconds a slice on average (2, half a second not measured)
 //   EDEN_NX2_AB_CYCLE_MINUTES       when it says that the test is done (9); it goes on after that
@@ -61,9 +63,10 @@ struct Configuration {
 struct Plan {
     std::vector<Configuration> configurations; ///< the baseline first
     std::vector<std::string> notes;            ///< what was left out or added, and why
+    u32 launch{}; ///< the switches on at launch: those of the baseline without the plan's "base:"
 };
 
-/// `base`: the switches on in every configuration.
+/// `base`: the switches on at launch, which are on in every configuration.
 [[nodiscard]] Plan ParsePlan(std::string_view text, std::span<const Switch> switches,
                              std::span<const LaunchOnly> launch_only, u32 base);
 

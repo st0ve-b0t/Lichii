@@ -787,7 +787,8 @@ private:
     u64 kept_scale_epoch{};
     bool kept_images_valid{};
 
-    /// 8-bucket x 2-way (16-slot) cache of resolved image/sampler descriptors for ConfigureRender.
+    /// 8-bucket cache of resolved image/sampler descriptors for ConfigureRender: 2 entries a
+    /// bucket, up to 8 with EDEN_NX2_UNLENT_IMAGES_BY_VIEW.
     struct RenderImageCacheEntry {
         u64 hash{};
         boost::container::small_vector<u32, 32> handles;
@@ -804,6 +805,7 @@ private:
         const void* gpu_memory{};
         TextureCache::ImageSnapshot image_snapshot;
         TextureCache::SamplerSnapshot sampler_snapshot;
+        VideoCommon::ResolvedViews resolved;
         boost::container::small_vector<VideoCommon::ImageViewInOut, 32> views;
         boost::container::small_vector<DescriptorUpdateEntry, 32> entries;
         std::array<std::pair<u16, u16>, NUM_STAGES> stage_ranges{};
@@ -814,7 +816,10 @@ private:
     struct RenderImageCache {
         static constexpr size_t Buckets = 8;
         static constexpr size_t Ways = 2;
-        std::array<std::array<RenderImageCacheEntry, Ways>, Buckets> buckets{};
+        static constexpr size_t MaxWays = 8;
+        std::array<boost::container::small_vector<std::unique_ptr<RenderImageCacheEntry>, Ways>,
+                   Buckets>
+            buckets{};
         u32 tick{};
         u16 misses{};
     };
