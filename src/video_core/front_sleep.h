@@ -30,6 +30,18 @@ inline std::atomic<u64> g_front_wakes_spared{};
 /// Sleeps of the front that ended without one (EDEN_NX2_FRONT_WAKE_ONCE).
 inline std::atomic<u64> g_front_sleeps_spared{};
 
+/// EDEN_NX2_VALVE_YIELD=1: the drain a waiting acquire makes once per 1 ms only to keep things
+/// moving (Puller::CanResumeAcquire) ends early once a release reached any waiting channel, and the
+/// front runs that channel. The back still submits where the drain would have made it.
+[[nodiscard]] inline LiveSwitch& ValveYieldSwitch() {
+    static LiveSwitch value{"EDEN_NX2_VALVE_YIELD"};
+    return value;
+}
+inline std::atomic<u64> g_valve_yields{};
+/// How many drains of one acquire may end early in a row: the next one is whole, for what only
+/// that lands (reads of the caches, held fences, the report of waits over 2 s).
+inline constexpr u32 MaxValveYields = 3;
+
 /// Where the split's front sleeps until the ring reaches a position. One thread sleeps, any wakes.
 ///
 /// Sleep stores what it waits for and that it waits, then looks at the progress. A waker stores
@@ -97,6 +109,23 @@ public:
         return true;
     }
 
+    /// Sleep that a release to a waiting channel ends as well (InterruptSleeper): `over` must look
+    /// at Nx2SemaphoreWaiters::AnyReady.
+    template <typename Over>
+    void SleepInterruptibly(For wait, Over&& over) {
+        interruptible.store(this, std::memory_order_seq_cst);
+        Sleep(wait, over);
+        interruptible.store(nullptr, std::memory_order_relaxed);
+    }
+
+    /// Any thread, after a release made a waiting channel ready (seq_cst). Either `over` saw that,
+    /// or this sees the sleeper and changes the word it sleeps on.
+    static void InterruptSleeper() {
+        if (FrontSleep* const sleeper = interruptible.load(std::memory_order_seq_cst)) {
+            sleeper->WakeAll();
+        }
+    }
+
     /// The back ended: whatever the front waits for.
     void WakeAll() {
         wake.fetch_add(1, std::memory_order_seq_cst);
@@ -119,6 +148,9 @@ private:
     [[nodiscard]] static constexpr For Unpack(u64 packed) {
         return {packed >> 2, (packed & 2) != 0, (packed & 1) != 0};
     }
+
+    /// Only the split's own, which lives as long as the process, or a test's.
+    static inline std::atomic<FrontSleep*> interruptible{};
 
     std::atomic<bool> waiting{};
     std::atomic<u32> wake{};

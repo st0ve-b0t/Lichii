@@ -162,6 +162,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     // work behind them: with 1 ms sleeps the present waited ~17 ms a frame in
                     // Kokiri village, with 50 us ~1 ms.
                     CriticalPath::PendingWait();
+                    const VideoCommon::ReleaseTimes::DoingScope doing{
+                        VideoCommon::ReleaseTimes::Doing::Idle};
                     Profile::Scope scope{Profile::Zone::PendingSleep};
                     split.SettleIdleBack();
                     const auto now = std::chrono::steady_clock::now();

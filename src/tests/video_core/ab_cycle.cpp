@@ -422,6 +422,11 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(draw.configurations.back().on ==
           (groups | Bit("EDEN_NX2_BANK_GUARD") | Bit("EDEN_NX2_HANDLE_PLANS") |
            Bit("EDEN_NX2_BACK_PREFETCH")));
+    // What lets a channel whose semaphore landed go on sooner: one switch.
+    const Plan resume = Parse(Vulkan::resume_ab_plan, groups);
+    CHECK(resume.notes.empty());
+    REQUIRE(resume.configurations.size() == 2);
+    CHECK(resume.configurations[1].on == (groups | Bit("EDEN_NX2_VALVE_YIELD")));
     // What takes work off the host GPU: "batch" is every switch.
     const Plan gpu = Parse(Vulkan::gpu_ab_plan);
     CHECK(gpu.notes.empty());
