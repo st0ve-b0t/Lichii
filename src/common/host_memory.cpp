@@ -1164,6 +1164,14 @@ public:
         }
 #if defined(__linux__)
         madvise(virtual_base, virtual_size, MADV_HUGEPAGE);
+        // An experiment for one launch: EDEN_NX2_HUGE_GUEST=1.
+        const char* const huge = std::getenv("EDEN_NX2_HUGE_GUEST");
+        huge_guest_pages = huge != nullptr && huge[0] == '1';
+        if (huge_guest_pages) {
+            const int advised = madvise(backing_base, backing_size, MADV_HUGEPAGE);
+            LOG_INFO(HW_Memory, "Huge pages for guest memory asked for: {}",
+                     advised == 0 ? "accepted" : strerror(errno));
+        }
 #endif
         free_manager.SetAddressSpace(virtual_base, virtual_size);
 
@@ -1241,6 +1249,12 @@ public:
         int flags = (fd >= 0 ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
         void* ret = mmap(virtual_base + virtual_offset, length, prot_flags, flags, fd, host_offset);
         ASSERT_MSG(ret != MAP_FAILED, "mmap: {} {}", strerror(errno), fd);
+#if defined(__linux__)
+        // The new mapping doesn't inherit what the reserved range was told.
+        if (huge_guest_pages && length >= HugePageSize) {
+            madvise(virtual_base + virtual_offset, length, MADV_HUGEPAGE);
+        }
+#endif
     }
 
     void Unmap(size_t virtual_offset, size_t length) {
@@ -1438,6 +1452,7 @@ private:
 
     int fd{-1}; // memfd file descriptor, -1 is the error value of memfd_create
     FreeRegionManager free_manager{};
+    bool huge_guest_pages{};
     size_t host_page_size{PageAlignment};
     u32* page_states{};
     size_t page_states_size{};
