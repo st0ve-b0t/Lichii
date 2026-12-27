@@ -414,6 +414,11 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(gpu.configurations[1].on == Bit("EDEN_NX2_MESH_HOIST"));
     CHECK(gpu.configurations[2].on ==
           (Bit("EDEN_NX2_MESH_HOIST") | Bit("EDEN_NX2_MESH_BATCH")));
+    const Plan joined = Parse(Vulkan::groups_ab_plan, groups);
+    CHECK(joined.notes.empty());
+    REQUIRE(joined.configurations.size() == 2);
+    CHECK(joined.configurations[0].on == groups);
+    CHECK(joined.configurations[1].on == (groups | Bit("EDEN_NX2_DRAW_GROUPS")));
     CHECK(Parse("pins-back: PIN_BACK_ONLY, readback: READBACK_EXACT + READBACK_SUBMIT")
               .configurations.size() == 3);
 }

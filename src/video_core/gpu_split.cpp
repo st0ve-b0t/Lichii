@@ -2211,6 +2211,9 @@ GpuSplit::FrontWaitTrace::~FrontWaitTrace() {
 }
 
 void GpuSplit::StoreConsumed(u64 pos) {
+    if (render_follower) {
+        render_follower->SendJoined();
+    }
     CriticalPath::PositionWatch::Move move{front_watch, ConsumedReached()};
     consumed.store(pos, std::memory_order_seq_cst);
     move.Done();
@@ -2484,10 +2487,10 @@ void GpuSplit::RenderLoop() {
     LOG_INFO(HW_GPU,
              "GPU render follower: {} packets ({} lent), {} overlapping entries, {} joins ({:.1f}% "
              "of packets), {} parked, ring depth up to {}, {} room waits, {} wraps; must be 0: {} "
-             "out of order, {} parks holding a cache lock, {} played short at stop{}{}",
+             "out of order, {} parks holding a cache lock, {} played short at stop; {} joined{}{}",
              packets, follower.Lent(), render_overlap_entries, render_joins, joined, render_parks,
              follower.MaxDepth(), follower.RoomWaits(), follower.Wraps(), follower.OutOfOrder(),
-             render_lock_parks, played_short ? 1 : 0,
+             render_lock_parks, played_short ? 1 : 0, follower.JoinedPlays(),
              render_owns ? fmt::format(", {} owner on E, {} owner on R",
                                        owner_on_e.load(std::memory_order_relaxed),
                                        owner_on_r.load(std::memory_order_relaxed))

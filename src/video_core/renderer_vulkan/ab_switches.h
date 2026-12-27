@@ -139,6 +139,10 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_LEAN_REPORTS", &VideoCommon::LeanReportsSwitch,
         [] { return VideoCommon::g_lean_reports.load(std::memory_order_relaxed); }},
+    // Back. Each post decides for itself, and GPURender reads from the packet whether it was joined.
+    // Packets held back are sent by the next post either way.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_DRAW_GROUPS", &VideoCommon::DrawGroupsSwitch,
+                                 [] { return VideoCommon::g_draw_group_joins; }},
     // They only make it slower: for a plan that names them.
     delay_switch<VideoCommon::DelayProbe::Place::Back>,
     delay_switch<VideoCommon::DelayProbe::Place::Render>,
@@ -184,6 +188,9 @@ inline constexpr const char* render_ab_plan =
 inline constexpr const char* render2_ab_plan =
     "images: UNLENT_IMAGES_BY_VIEW, input: BACK_VERTEX_INPUT, once: FRONT_WAKE_ONCE, "
     "all: UNLENT_IMAGES_BY_VIEW + BACK_VERTEX_INPUT + FRONT_WAKE_ONCE";
+
+/// EDEN_NX2_AB_CYCLE=groups: the work between two draws handed to GPURender with the second one.
+inline constexpr const char* groups_ab_plan = "groups: DRAW_GROUPS";
 
 /// EDEN_NX2_AB_CYCLE=gpu: what takes work off the host GPU. Nothing unless Mesh shaders is
 /// Compute Fallback. "batch" is both, as MESH_BATCH acts only with MESH_HOIST.
