@@ -22,6 +22,7 @@
 #include "common/common_types.h"
 #include "common/critical_path.h"
 #include "common/thread.h"
+#include "video_core/nx2_release_times.h"
 
 namespace Tegra {
 
@@ -654,6 +655,7 @@ public:
         free_slot->seen =
             word != nullptr ? Common::AtomicRef<u32>{*word}.load(std::memory_order_relaxed) : 0;
         free_slot->latched.store(false, std::memory_order_relaxed);
+        free_slot->latched_ns = 0;
         free_slot->owner.store(owner, std::memory_order_relaxed);
         count.fetch_add(1, std::memory_order_release);
         return true;
@@ -666,6 +668,10 @@ public:
         std::scoped_lock lk{mutex};
         for (Slot& slot : slots) {
             if (slot.owner.load(std::memory_order_relaxed) == owner) {
+                if (slot.latched_ns != 0) {
+                    VideoCommon::ReleaseTimes::Recorder::Get().NoteResumed(
+                        VideoCommon::ReleaseTimes::Now() - slot.latched_ns);
+                }
                 slot.owner.store(nullptr, std::memory_order_relaxed);
                 count.fetch_sub(1, std::memory_order_relaxed);
             }
@@ -732,6 +738,10 @@ public:
                         // Before the latch, which the polling front sees at once.
                         Common::CriticalPath::Signal(Common::CriticalPath::Channel::Semaphore,
                                                      device_address);
+                        // Not the direct ones: they waited for nothing.
+                        if (entry != ~u64{0} && VideoCommon::ReleaseTimes::Enabled()) {
+                            slot.latched_ns = VideoCommon::ReleaseTimes::Now();
+                        }
                     }
                     slot.latched.store(true, std::memory_order_release);
                     latched = true;
@@ -753,6 +763,7 @@ private:
         u32* word{}; ///< The semaphore in host memory, or null
         u32 seen{};  ///< *word when last looked at (WordStored)
         std::atomic<bool> latched{};
+        s64 latched_ns{}; ///< EDEN_NX2_RELEASE_TIMES
     };
 
     static bool Matches(const Slot& slot, u32 current) {

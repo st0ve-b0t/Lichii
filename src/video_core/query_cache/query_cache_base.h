@@ -200,6 +200,10 @@ public:
     // Async downloads
     void CommitAsyncFlushes();
 
+    /// EDEN_NX2_LATE_CLEANUP: frees what CleanUpQueries left for after the releases. On the thread
+    /// that runs the fences' operations.
+    void UnregisterMarked();
+
     bool HasUncommittedFlushes() const;
 
     /// Whether a new fence has queries to flush or host writes to sync for this cache.
@@ -338,7 +342,8 @@ protected:
     bool IsQueryDirty(QueryLocation location);
     bool SemiFlushQueryDirty(QueryLocation location);
     void RequestGuestHostSync();
-    void UnregisterPending();
+    void UnregisterPending(size_t limit = ~size_t{0});
+    void CleanUpQueries();
     /// Before a report's bytes go to guest memory: a download for a guest read still on its way
     /// would write the GPU's older copy over them later (as MemoryManager::Write).
     void FinishReads(DAddr address, size_t size);

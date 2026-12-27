@@ -139,6 +139,11 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_LEAN_REPORTS", &VideoCommon::LeanReportsSwitch,
         [] { return VideoCommon::g_lean_reports.load(std::memory_order_relaxed); }},
+    // The fencing thread. The cleanup's operation asks when it runs, and marks what it leaves for
+    // the fence manager, which frees it whatever the switch says by then.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_LATE_CLEANUP", &VideoCommon::LateCleanupSwitch,
+        [] { return VideoCommon::g_late_cleanups.load(std::memory_order_relaxed); }},
     // They only make it slower: for a plan that names them.
     delay_switch<VideoCommon::DelayProbe::Place::Back>,
     delay_switch<VideoCommon::DelayProbe::Place::Render>,
@@ -189,6 +194,10 @@ inline constexpr const char* render2_ab_plan =
 /// Compute Fallback. "batch" is both, as MESH_BATCH acts only with MESH_HOIST.
 inline constexpr const char* gpu_ab_plan =
     "hoist: MESH_HOIST, batch: MESH_HOIST + MESH_BATCH";
+
+/// EDEN_NX2_AB_CYCLE=short: a shorter way from the host GPU being done to the releases that waited
+/// for it, on top of what the environment has on.
+inline constexpr const char* short_ab_plan = "cleanup: LATE_CLEANUP";
 
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {

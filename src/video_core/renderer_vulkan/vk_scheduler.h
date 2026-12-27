@@ -96,6 +96,10 @@ public:
     /// once); otherwise it goes with the next one. The back submits deferred work before it
     /// sleeps and when another thread asks (WaitSubmitted). True when the flush was deferred.
     bool DeferFlush();
+
+    /// EDEN_NX2_RELEASE_TIMES: when the host GPU finished the submission of `tick`, which it has
+    /// passed, in ns of its own clock; 0 if not known.
+    [[nodiscard]] s64 GpuDoneNs(u64 tick) const;
     /// Submits deferred work (the split's back, from its idle hook).
     void FlushDeferred();
     /// Whether the last submit is old enough, the GPU has completed it, and work is waiting
@@ -1035,6 +1039,9 @@ private:
     u64 chunks_sent{}; ///< Under queue_mutex
     std::function<void()> on_submit;
     std::unique_ptr<GpuDelay> gpu_delay; ///< The worker's
+    static constexpr u32 ReleaseTimeSlots = 1024;
+    vk::QueryPool release_time_pool; ///< EDEN_NX2_RELEASE_TIMES: a timestamp per submission
+    std::array<std::atomic<u64>, ReleaseTimeSlots> release_time_ticks{};
 
     State state;
     u64 recording_epoch = 0;

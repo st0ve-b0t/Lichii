@@ -683,7 +683,11 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         timed_test.emplace(
             seconds,
             [](const std::string& line) { LOG_INFO(Render_Vulkan, "Timed test | {}", line); },
-            &Common::CriticalPath::SetMeasuring, &Common::CriticalPath::Settled);
+            [](bool measuring) {
+                Common::CriticalPath::SetMeasuring(measuring);
+                VideoCommon::ReleaseTimes::Recorder::Get().SetMeasuring(measuring);
+            },
+            &Common::CriticalPath::Settled);
     }
     if (const char* const plan = VideoCommon::AbCycle::Asked()) {
         u32 base = 0;
@@ -700,6 +704,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                              : std::string_view{plan} == "render"  ? render_ab_plan
                              : std::string_view{plan} == "render2" ? render2_ab_plan
                              : std::string_view{plan} == "gpu"     ? gpu_ab_plan
+                             : std::string_view{plan} == "short"   ? short_ab_plan
                                                                    : plan,
                              ab_switches,
                              ab_launch_only, base),

@@ -34,6 +34,7 @@
 #include "video_core/nx2_delay_probe.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_release_times.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace VideoCommon {
@@ -65,6 +66,9 @@ public:
 
     /// Notify the fence manager about a new frame
     void TickFrame() {
+        if (ReleaseTimes::Enabled()) {
+            ReleaseTimes::Recorder::Get().NoteFrame();
+        }
         std::unique_lock lock(ring_guard);
         delayed_destruction_ring.Tick();
     }
@@ -171,6 +175,7 @@ private:
                     }
                     func();
                     inline_hold.Release();
+                    CleanUpAfterReleases();
                     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
                     if (inline_ops.capacity() != 0) {
                         inline_ops.clear();
@@ -185,6 +190,11 @@ private:
             }
         }
         TFence new_fence = CreateFence(!should_flush);
+        if constexpr (requires { new_fence->recorded_ns; }) {
+            if (delay_fence && ReleaseTimes::Enabled()) {
+                new_fence->recorded_ns = ReleaseTimes::Now();
+            }
+        }
         if constexpr (can_async_check) {
             guard.lock();
         }
@@ -616,6 +626,7 @@ private:
             if (!batch.front().fence->IsStubbed()) {
                 WaitFence(batch.front().fence);
             }
+            const s64 seen_ns = ReleaseTimes::Enabled() ? ReleaseTimes::Now() : 0;
             const Common::CriticalPath::WorkScope releasing{
                 Common::CriticalPath::Site::FenceRelease};
             {
@@ -675,10 +686,23 @@ private:
                     operation();
                 }
                 released.hold.Release();
+                if constexpr (requires { released.fence->recorded_ns; }) {
+                    // Those taken along with the first are done as well, for longer.
+                    if (seen_ns != 0 && released.fence->recorded_ns != 0 &&
+                        !released.fence->IsStubbed()) {
+                        const u64 tick = released.fence->WaitTick();
+                        ReleaseTimes::Recorder::Get().NoteLanded(
+                            {released.fence->recorded_ns,
+                             ReleaseTimes::Recorder::Get().SubmittedAt(tick),
+                             released.fence->GpuDoneNs(), seen_ns, ReleaseTimes::Now()});
+                    }
+                }
                 part(batch_parts.operations);
                 batch_parts.operation_count += waited ? released.operations.size() : 0;
                 released.operations.clear();
             }
+            CleanUpAfterReleases();
+            part(batch_parts.operations);
             if (timed && waited) {
                 batch_parts.Note(batch.size());
             }
@@ -701,6 +725,14 @@ private:
                 }
             }
             batch.clear();
+        }
+    }
+
+    /// EDEN_NX2_LATE_CLEANUP: frees the query slots the operations run so far marked. By whoever
+    /// runs operations, of which there is one at a time.
+    void CleanUpAfterReleases() {
+        if constexpr (requires { query_cache.UnregisterMarked(); }) {
+            query_cache.UnregisterMarked();
         }
     }
 
