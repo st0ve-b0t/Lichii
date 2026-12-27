@@ -16,6 +16,7 @@
 #include "common/loading_signal.h"
 #include "common/frame_stats.h"
 #include "common/logging.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/scope_exit.h"
 #include "shader_recompiler/vtx/stage.h"
 #include "video_core/nvn/state_layouts.h"
@@ -3617,6 +3618,7 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
     movie_network_input.reset();
     movie_network_skip = 0;
     ++counters.draws;
+    Common::Autopilot::NoteDraw();
     CostSplitWork cost_split{costsplit ? CostSplitBeginDraw() : nullptr, false};
     if (!TargetsUsable()) {
         ++counters.draws_skipped;
