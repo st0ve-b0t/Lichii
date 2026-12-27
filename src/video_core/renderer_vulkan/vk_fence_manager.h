@@ -33,6 +33,14 @@ public:
 
     void Wait();
 
+    [[nodiscard]] u64 WaitTick() const {
+        return wait_tick;
+    }
+    /// EDEN_NX2_RELEASE_TIMES: when the host GPU was done, by its clock (0: not known).
+    [[nodiscard]] s64 GpuDoneNs() const;
+
+    s64 recorded_ns{}; ///< EDEN_NX2_RELEASE_TIMES, for a delayed release
+
 private:
     Scheduler& scheduler;
     u64 wait_tick = 0;

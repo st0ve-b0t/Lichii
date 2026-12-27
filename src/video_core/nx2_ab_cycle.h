@@ -32,6 +32,7 @@
 //   EDEN_NX2_AB_CYCLE=groups        posts to GPURender joined with the next draw's
 //                                   (Vulkan::groups_ab_plan)
 //   EDEN_NX2_AB_CYCLE=gpu           what takes work off the host GPU (Vulkan::gpu_ab_plan)
+//   EDEN_NX2_AB_CYCLE=short         what lands releases sooner (Vulkan::short_ab_plan)
 //   EDEN_NX2_AB_CYCLE=A,B+C,x:D+E   configurations by switch name (EDEN_NX2_ may be left out),
 //                                   "+" joins switches, "x:" names a configuration
 //   EDEN_NX2_AB_CYCLE_DELAY         seconds before it looks for a steady scene (20)

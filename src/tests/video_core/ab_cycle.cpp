@@ -407,6 +407,11 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
         further |= on;
     }
     CHECK(next.configurations.back().on == further);
+    // What lands releases sooner: one switch.
+    const Plan shorter = Parse(Vulkan::short_ab_plan);
+    CHECK(shorter.notes.empty());
+    REQUIRE(shorter.configurations.size() == 2);
+    CHECK(shorter.configurations[1].on == Bit("EDEN_NX2_LATE_CLEANUP"));
     // What takes work off the host GPU: "batch" is every switch.
     const Plan gpu = Parse(Vulkan::gpu_ab_plan);
     CHECK(gpu.notes.empty());

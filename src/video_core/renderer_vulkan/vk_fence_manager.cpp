@@ -38,6 +38,10 @@ bool InnerFence::IsSignaled() const {
     return scheduler.IsFree(wait_tick);
 }
 
+s64 InnerFence::GpuDoneNs() const {
+    return scheduler.GpuDoneNs(wait_tick);
+}
+
 void InnerFence::Wait() {
     if (is_stubbed) {
         return;

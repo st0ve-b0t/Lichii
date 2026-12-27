@@ -33,6 +33,14 @@ DECLARE_ENUM_FLAG_OPERATORS(QueryFlagBits)
 /// Reports made that way.
 inline std::atomic<u64> g_lean_reports{};
 
+/// EDEN_NX2_LATE_CLEANUP=1: a fence frees the query slots of its reports after its release landed
+/// instead of right before.
+[[nodiscard]] inline LiveSwitch& LateCleanupSwitch() {
+    static LiveSwitch live{"EDEN_NX2_LATE_CLEANUP"};
+    return live;
+}
+inline std::atomic<u64> g_late_cleanups{};
+
 /// What writes a report to guest memory once its value is known.
 struct QueryReport {
     u64 timestamp;
