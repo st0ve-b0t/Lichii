@@ -206,6 +206,7 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     std::mutex unregister_guard; ///< Guards pending_unregister
     std::vector<QueryCacheBase<Traits>::QueryLocation> pending_unregister;
     std::vector<QueryCacheBase<Traits>::QueryLocation> unregistering;
+    size_t unregister_marked{}; ///< The first ones of pending_unregister, for UnregisterMarked
 
     void Unregister(QueryCacheBase<Traits>::QueryLocation location) {
         std::scoped_lock lock{unregister_guard};
@@ -606,8 +607,55 @@ void QueryCacheBase<Traits>::AddPayloadSync(DAddr address, u64 value, u64 size) 
     impl->streamers[static_cast<size_t>(QueryType::Payload)]->AddSyncValue(address, value, size);
 }
 
+/// A fence's operation, between its reports and its release. Freeing hundreds of queries takes tens
+/// of microseconds and the cache's lock, and nothing the guest sees depends on it: with
+/// EDEN_NX2_LATE_CLEANUP it only marks how many it would have freed, and the fence manager frees
+/// them once the release landed. Not the release's own query: the GPU thread may still have to read
+/// it (SyncWrites), which it did for the marked ones before it queued this.
 template <typename Traits>
-void QueryCacheBase<Traits>::UnregisterPending() {
+void QueryCacheBase<Traits>::CleanUpQueries() {
+    if (!LateCleanupSwitch().On()) {
+        UnregisterPending();
+        return;
+    }
+    g_late_cleanups.fetch_add(1, std::memory_order_relaxed);
+    {
+        // They stay in the cache until after the release: a flush must not write them again over
+        // what the guest stores by then (SemiFlushQueryDirty).
+        std::scoped_lock lock{impl->unregister_guard};
+        auto& pending = impl->pending_unregister;
+        for (size_t i = impl->unregister_marked; i < pending.size(); ++i) {
+            if (auto* const query = impl->ObtainQuery(pending[i])) {
+                query->flags |= QueryFlagBits::IsGuestSynced;
+            }
+        }
+        impl->unregister_marked = pending.size();
+    }
+    // A flush that looked at one before (with this lock) is over before the release lands.
+    std::scoped_lock lock{cache_mutex};
+}
+
+template <typename Traits>
+void QueryCacheBase<Traits>::UnregisterMarked() {
+    // In parts, so that the thread that registers reports gets the locks in between: a batch of
+    // fences marks more than one of them did.
+    static constexpr size_t part = 256;
+    while (true) {
+        size_t marked;
+        {
+            std::scoped_lock lock{impl->unregister_guard};
+            marked = impl->unregister_marked;
+        }
+        if (marked == 0) {
+            return;
+        }
+        UnregisterPending(std::min(marked, part));
+    }
+}
+
+/// `limit`: only the oldest ones.
+template <typename Traits>
+void QueryCacheBase<Traits>::UnregisterPending(size_t limit) {
     const auto gen_caching_indexing = [](VAddr cur_addr) {
         return std::make_pair<u64, u32>(cur_addr >> Core::DEVICE_PAGEBITS,
                                         static_cast<u32>(cur_addr & Core::DEVICE_PAGEMASK));
@@ -617,7 +665,16 @@ void QueryCacheBase<Traits>::UnregisterPending() {
     // batch under its own lock once, instead of a streamer lock per query inside the cache's.
     {
         std::scoped_lock lock{impl->unregister_guard};
-        impl->unregistering.swap(impl->pending_unregister);
+        auto& pending = impl->pending_unregister;
+        if (limit >= pending.size()) {
+            impl->unregistering.swap(pending);
+            impl->unregister_marked = 0;
+        } else {
+            const auto end = pending.begin() + static_cast<std::ptrdiff_t>(limit);
+            impl->unregistering.assign(pending.begin(), end);
+            pending.erase(pending.begin(), end);
+            impl->unregister_marked -= std::min(impl->unregister_marked, limit);
+        }
     }
     auto& freed = impl->unregister_scratch;
     for (auto& ids : freed) {
@@ -792,7 +849,7 @@ void QueryCacheBase<Traits>::CommitAsyncFlushes() {
         });
         impl->flushes_pending.push_back(mask);
     }
-    std::function<void()> func([this] { UnregisterPending(); });
+    std::function<void()> func([this] { CleanUpQueries(); });
     impl->rasterizer.SyncOperation(std::move(func));
     if (mask == 0) {
         return;

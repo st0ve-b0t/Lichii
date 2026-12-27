@@ -10,6 +10,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "video_core/nx2_release_times.h"
 #include "video_core/query_cache/bank_base.h"
 #include "video_core/query_cache/query_cache.h"
 #include "video_core/query_cache/query_stream.h"
@@ -152,4 +153,19 @@ TEST_CASE("Payload syncs by value keep stream order with query syncs",
     CHECK(runtime.synced[2].address == 0x1000);
     CHECK(runtime.synced[2].value == 4);
     CHECK(runtime.synced[2].size == 8);
+}
+
+TEST_CASE("Release times: the GPU's clock is placed by the fastest wake of a second",
+          "[video_core]") {
+    using VideoCommon::ReleaseTimes::Sample;
+    // The GPU's clock runs 1000 behind; the wakes took 50 and 10.
+    const auto parts = VideoCommon::ReleaseTimes::Split({
+        Sample{.recorded = 100, .submitted = 150, .gpu = -500, .seen = 550, .landed = 600},
+        Sample{.recorded = 700, .submitted = 750, .gpu = -100, .seen = 910, .landed = 950},
+        Sample{.recorded = 960, .submitted = 0, .gpu = 0, .seen = 990, .landed = 999},
+    });
+    REQUIRE(parts.untimed == 1);
+    REQUIRE(parts.parts[0] == std::vector<s64>{50, 50});
+    REQUIRE(parts.parts[1] == std::vector<s64>{360, 160});
+    REQUIRE(parts.parts[2] == std::vector<s64>{90, 40});
 }

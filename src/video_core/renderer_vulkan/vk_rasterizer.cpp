@@ -687,6 +687,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
             [](bool on) {
                 Common::CriticalPath::SetMeasuring(on);
                 VideoCommon::DrawGroups::g_measuring.store(on, std::memory_order_relaxed);
+                VideoCommon::ReleaseTimes::Recorder::Get().SetMeasuring(on);
             },
             &Common::CriticalPath::Settled);
     }
@@ -706,6 +707,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                              : std::string_view{plan} == "render2" ? render2_ab_plan
                              : std::string_view{plan} == "groups"  ? groups_ab_plan
                              : std::string_view{plan} == "gpu"     ? gpu_ab_plan
+                             : std::string_view{plan} == "short"   ? short_ab_plan
                                                                    : plan,
                              ab_switches,
                              ab_launch_only, base),

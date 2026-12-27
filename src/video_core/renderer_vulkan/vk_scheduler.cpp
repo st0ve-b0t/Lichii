@@ -34,6 +34,7 @@
 #include "video_core/gpu_pass_table.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_release_times.h"
 #include "video_core/nx2_release_trace.h"
 #include "video_core/renderer_vulkan/color_compression.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
@@ -259,6 +260,17 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     trace_timestamp_bits =
         physical.GetQueueFamilyProperties()[device.GetGraphicsFamily()].timestampValidBits;
     trace_timestamp_period = physical.GetProperties().limits.timestampPeriod;
+    if (VideoCommon::ReleaseTimes::Enabled() && trace_timestamp_bits != 0 &&
+        trace_timestamp_period > 0) {
+        release_time_pool = device.GetLogical().CreateQueryPool({
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = ReleaseTimeSlots,
+            .pipelineStatistics = 0,
+        });
+    }
     if (trace_timestamp_bits != 0 && trace_timestamp_bits <= 64 && trace_timestamp_period > 0) {
         try {
             trace_query_pool = device.GetLogical().CreateQueryPool({
@@ -387,6 +399,21 @@ void Scheduler::CountSkippedFlush() {
     if (VideoCommon::Nx2Profile::Enabled()) {
         g_profile_skipped_flushes.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+s64 Scheduler::GpuDoneNs(u64 tick) const {
+    const u32 slot = static_cast<u32>(tick % ReleaseTimeSlots);
+    if (!release_time_pool ||
+        release_time_ticks[slot].load(std::memory_order_acquire) != tick) {
+        return 0;
+    }
+    u64 ticks{};
+    if (device.GetLogical().GetQueryResults(*release_time_pool, slot, 1, sizeof(ticks), &ticks,
+                                            sizeof(ticks),
+                                            VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        return 0;
+    }
+    return static_cast<s64>(static_cast<double>(ticks) * trace_timestamp_period);
 }
 
 bool Scheduler::DeferFlush() {
@@ -1796,6 +1823,9 @@ void Scheduler::SubmitToQueue(vk::CommandBuffer cmdbuf, VkCommandBuffer upload_c
     }();
     CriticalPath::Signal(CriticalPath::Channel::QueueLock);
     VideoCommon::ReleaseTrace::NoteSubmitted(tick);
+    if (VideoCommon::ReleaseTimes::Enabled()) {
+        VideoCommon::ReleaseTimes::Recorder::Get().NoteSubmitted(tick);
+    }
     if (profile) {
         const u64 call_end = VideoCommon::Nx2Profile::Now();
         const u64 cpu_end = Common::CurrentThreadCpuTimeNs().value_or(0);
@@ -1878,6 +1908,18 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         }
         if (gpu_delay) {
             gpu_delay->Record(cmdbuf, signal_value, master_semaphore->KnownGpuTick());
+        }
+        if (release_time_pool) {
+            // The slot's last user is long done; if not, this one goes without.
+            const u32 slot = static_cast<u32>(signal_value % ReleaseTimeSlots);
+            if (master_semaphore->KnownGpuTick() + ReleaseTimeSlots / 2 > signal_value) {
+                cmdbuf.ResetQueryPool(*release_time_pool, slot, 1);
+                cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *release_time_pool,
+                                      slot);
+                release_time_ticks[slot].store(signal_value, std::memory_order_release);
+            } else {
+                release_time_ticks[slot].store(0, std::memory_order_release);
+            }
         }
         cmdbuf.End();
         if (profile) {

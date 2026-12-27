@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <latch>
 #include <memory>
@@ -38,6 +39,13 @@ struct Cache {
     void AccumulateFlushes() {}
     void CommitAsyncFlushes() {}
     void PopAsyncFlushes() {}
+    /// After the releases (EDEN_NX2_LATE_CLEANUP).
+    void UnregisterMarked() {
+        if (on_cleanup) {
+            on_cleanup();
+        }
+    }
+    std::function<void()> on_cleanup;
 };
 
 struct Fence : VideoCommon::FenceBase {
@@ -311,6 +319,45 @@ TEST_CASE("A delayed release lands no sooner than the delay, in order",
                   Probe::DelayNs[static_cast<size_t>(Probe::Place::Releases)]});
         CHECK(order == std::vector{1, 2});
     }
+    REQUIRE_FALSE(submission.timed_out.load());
+}
+
+TEST_CASE("Releases land in order before the cleanup, which misses none",
+          "[video_core][split_fence_wait]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    Cache texture, buffer, query;
+    Submission submission;
+    // As the query cache: a fence's operation marks its reports, the cleanup frees them. All on
+    // the fencing thread, read once it stopped.
+    int marked = 0;
+    int landed = 0;
+    int freed = 0;
+    bool in_order = true;
+    query.on_cleanup = [&] {
+        // The release behind each mark is in memory.
+        in_order &= landed == marked;
+        freed = marked;
+    };
+    constexpr int fences = 200;
+    {
+        FenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+        for (int i = 1; i <= fences; ++i) {
+            manager.SyncOperation([&, i] { marked = i; });
+            manager.SignalFence(
+                [&, i] {
+                    in_order &= marked == i && landed == i - 1;
+                    landed = i;
+                },
+                1);
+        }
+        manager.WaitPendingFences(true);
+    }
+    CHECK(in_order);
+    CHECK(landed == fences);
+    CHECK(freed == fences);
     REQUIRE_FALSE(submission.timed_out.load());
 }
 
