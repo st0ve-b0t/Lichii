@@ -170,7 +170,8 @@ bool Context::Impl::ImportSplitRuns(Pool& pool, std::string& error) {
             error = fmt::format("guest page at +{:#x} has no host mapping", offset);
             return false;
         }
-        if (!runs.empty() && host == hosts.back() + runs.back().size) {
+        if (!runs.empty() && host == hosts.back() + runs.back().size &&
+            length <= importer->MaxSize() - runs.back().size) {
             runs.back().size += length;
         } else {
             if (runs.size() == MAX_RUNS) {
@@ -697,6 +698,10 @@ void Context::Impl::BackPoolLocked(Pool& pool_ref) {
             auto t = Clock::now();
             u8* host = const_cast<u8*>(GuestPointer(desc.guest_address, desc.size));
             ns_pointer = since(t);
+            if (host && HostImportEnabled() && desc.size > importer->MaxSize()) {
+                // Too large for one import: in pieces, like a pool that the host splits.
+                host = nullptr;
+            }
             pool->host = host;
             std::string import_error = "not attempted";
             VkResult import_result = VK_NOT_READY;

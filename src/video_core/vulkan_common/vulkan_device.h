@@ -425,6 +425,11 @@ public:
         return properties.mesh_shader;
     }
 
+    /// Whether VK_EXT_external_memory_dma_buf and VK_KHR_external_memory_fd are on.
+    bool IsExtExternalMemoryDmaBufSupported() const {
+        return loaded_extensions.contains(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    }
+
     bool IsExtExternalMemoryHostSupported() const {
         return loaded_extensions.contains(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     }

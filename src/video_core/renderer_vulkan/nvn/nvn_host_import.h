@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <limits>
 #include <string>
 
 #include "common/common_types.h"
@@ -54,6 +55,10 @@ struct ImportedChunk {
 class HostImporter {
 public:
     HostImporter(const Device& device, VmaAllocator allocator);
+    ~HostImporter();
+
+    HostImporter(const HostImporter&) = delete;
+    HostImporter& operator=(const HostImporter&) = delete;
 
     [[nodiscard]] bool Available() const noexcept {
         return get_properties != nullptr;
@@ -71,6 +76,15 @@ public:
     [[nodiscard]] bool ProbeSharedMapping(VkBufferUsageFlags usage, std::string& error,
                                           VkResult& out_result) const;
 
+    /// Linux: imports from now on go through udmabufs of guest memory's file. amdgpu takes host
+    /// pointers to anonymous memory only, and guest memory is a shared file mapping.
+    [[nodiscard]] bool UseGuestFile(const Common::HostMemory& memory, std::string& error);
+
+    /// The largest single import.
+    [[nodiscard]] u64 MaxSize() const noexcept {
+        return max_size;
+    }
+
     static void MakeResident(const u8* ptr, VkDeviceSize size);
 
     struct ImportTiming {
@@ -87,10 +101,30 @@ public:
                                  std::string& error) const;
 
 private:
+    [[nodiscard]] VkExternalMemoryHandleTypeFlagBits HandleType() const noexcept {
+        return udmabuf >= 0 ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                            : VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    }
+
+    /// Memory types that can import the range. With udmabuf, dma_buf becomes a new descriptor
+    /// that the caller has to pass to Allocate or close.
+    VkResult QueryRange(void* ptr, VkDeviceSize size, u32& type_bits, int& dma_buf,
+                        std::string& error) const;
+
+    /// Takes dma_buf, whether it succeeds or not.
+    VkResult Allocate(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage, u32 type_index,
+                      int dma_buf, VkDeviceMemory& out) const;
+
     const Device& device;
     VmaAllocator allocator;
     PFN_vkGetMemoryHostPointerPropertiesEXT get_properties{};
+    PFN_vkGetMemoryFdPropertiesKHR get_fd_properties{};
     u64 min_alignment{};
+    u64 max_size{(std::numeric_limits<u64>::max)()};
+    int udmabuf{-1};
+    int guest_file{-1};
+    const u8* guest_base{};
+    u64 guest_size{};
 };
 
 }

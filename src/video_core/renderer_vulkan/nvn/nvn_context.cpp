@@ -1159,11 +1159,26 @@ void Context::Impl::Dispatch(Command& command) {
                 if (!impl.importer->ProbeSharedMapping(impl.pool_usage, probe_error,
                                                        probe_result) &&
                     probe_result == VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR) {
-                    impl.host_import_disabled.store(true, std::memory_order_release);
-                    LOG_INFO(Render_Vulkan,
-                             "[nvn] host import rejected for shared guest RAM ({}, {}); "
-                             "disabling host import and backing CPU pools on demand",
-                             probe_error, static_cast<int>(probe_result));
+                    VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
+                    Common::HostMemory* const backing =
+                        memory ? memory->HostMemoryBacking() : nullptr;
+                    const char* const off = std::getenv("EDEN_NX2_NVN_NO_UDMABUF");
+                    std::string file_error = "not tried";
+                    if (backing != nullptr && (off == nullptr || off[0] == '0') &&
+                        impl.importer->UseGuestFile(*backing, file_error)) {
+                        LOG_INFO(Render_Vulkan,
+                                 "[nvn] host import rejected for shared guest RAM ({}, {}); "
+                                 "importing udmabufs of it instead, at most {} MiB each",
+                                 probe_error, static_cast<int>(probe_result),
+                                 impl.importer->MaxSize() >> 20);
+                    } else {
+                        impl.host_import_disabled.store(true, std::memory_order_release);
+                        LOG_INFO(Render_Vulkan,
+                                 "[nvn] host import rejected for shared guest RAM ({}, {}; "
+                                 "udmabuf: {}); disabling host import and backing CPU pools on "
+                                 "demand",
+                                 probe_error, static_cast<int>(probe_result), file_error);
+                    }
                 }
             }
             impl.draw_resources->OpenCache(c.title_id, c.build_id);

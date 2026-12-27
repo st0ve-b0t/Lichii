@@ -1066,6 +1066,10 @@ std::atomic<int> g_guest_file{-1}; ///< The newest guest memory's
 
 class HostMemory::Impl {
 public:
+    int File() const noexcept {
+        return fd;
+    }
+
     explicit Impl(size_t backing_size_, size_t virtual_size_)
         : backing_size{backing_size_}
         , virtual_size{virtual_size_}
@@ -1126,7 +1130,12 @@ public:
             unlink(template_path);
         }
 #else
+#if defined(LICHII_ENABLE_VTX_HLE) && defined(MFD_ALLOW_SEALING)
+        // udmabuf (nvn_host_import.cpp) only takes files that can't shrink.
+        fd = memfd_create("HostMemory", MFD_ALLOW_SEALING);
+#else
         fd = memfd_create("HostMemory", 0);
+#endif
 #endif
         bool use_anon = false;
 #ifdef HAS_NCE
@@ -1144,6 +1153,11 @@ public:
                 LOG_WARNING(Common_Memory, "ftruncate: {} (likely out-of-emory)", strerror(errno));
                 use_anon = true;
             }
+#if defined(LICHII_ENABLE_VTX_HLE) && defined(MFD_ALLOW_SEALING) && defined(F_SEAL_SHRINK)
+            if (!use_anon && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+                LOG_WARNING(Common_Memory, "F_SEAL_SHRINK: {}", strerror(errno));
+            }
+#endif
         }
         if (use_anon) {
 #ifdef HAS_NCE
@@ -1830,6 +1844,14 @@ void HostMemory::UnpinHostRange(const void* host, size_t length) {
             granules[i].fetch_and(static_cast<u8>(~GranulePinned), std::memory_order_release);
         }
     }
+#endif
+}
+
+int HostMemory::BackingFile() const noexcept {
+#ifdef __linux__
+    return impl ? impl->File() : -1;
+#else
+    return -1;
 #endif
 }
 #endif

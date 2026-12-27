@@ -270,8 +270,17 @@ struct Service::Impl {
         };
         HID::EmulatedController* controller{};
         double without{-1.0};
+        // EDEN_NX2_AUTOPILOT_PICTURE_AT=<seconds>: a picture on the way, for a spot that isn't the
+        // recorded one. It holds the playback up, so it has to come after the last input.
+        const char* const picture_at = std::getenv("EDEN_NX2_AUTOPILOT_PICTURE_AT");
+        double picture_due = picture_at != nullptr ? std::atof(picture_at) : 0.0;
         while (!stop.stop_requested()) {
             const Moment moment = Look(camera);
+            if (picture_due > 0.0 && moment.now >= picture_due) {
+                picture_due = 0.0;
+                SavePicture();
+                continue;
+            }
             if (auto* const now = Controller(); now != controller) {
                 if (controller != nullptr) {
                     controller->SetInputInjector({});

@@ -3,9 +3,16 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
+#include <fstream>
+#include <utility>
 
 #ifdef __linux__
+#include <fcntl.h>
+#include <linux/udmabuf.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -13,11 +20,38 @@
 
 #include <fmt/format.h>
 
+#include "common/host_memory.h"
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vma.h"
 
 namespace Vulkan::Nvn {
+
+namespace {
+
+void CloseFile(int fd) {
+#ifdef __linux__
+    if (fd >= 0) {
+        close(fd);
+    }
+#else
+    static_cast<void>(fd);
+#endif
+}
+
+/// Closes a dma-buf that no memory took over.
+class DmaBufGuard {
+public:
+    ~DmaBufGuard() {
+        CloseFile(fd);
+    }
+    int Release() {
+        return std::exchange(fd, -1);
+    }
+    int fd{-1};
+};
+
+}
 
 void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size) {
     constexpr VkDeviceSize PageSize = 4096;
@@ -78,6 +112,154 @@ HostImporter::HostImporter(const Device& device_, VmaAllocator allocator_)
     }
 }
 
+HostImporter::~HostImporter() {
+    CloseFile(udmabuf);
+}
+
+bool HostImporter::UseGuestFile(const Common::HostMemory& memory, std::string& error) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    constexpr u64 PageSize = 4096;
+    if (udmabuf >= 0) {
+        return true;
+    }
+    if (!device.IsExtExternalMemoryDmaBufSupported()) {
+        error = "VK_EXT_external_memory_dma_buf is not available";
+        return false;
+    }
+    const auto& dld = device.GetDispatchLoader();
+    get_fd_properties = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+        dld.vkGetDeviceProcAddr(*device.GetLogical(), "vkGetMemoryFdPropertiesKHR"));
+    guest_file = memory.BackingFile();
+    guest_base = memory.BackingBasePointer();
+    guest_size = memory.BackingSize();
+    if (!get_fd_properties || guest_file < 0) {
+        error = "guest memory has no file to share";
+        return false;
+    }
+    udmabuf = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (udmabuf < 0) {
+        error = fmt::format("/dev/udmabuf: {}", std::strerror(errno));
+        return false;
+    }
+    u64 limit_mb = 64;
+    if (std::ifstream limit{"/sys/module/udmabuf/parameters/size_limit_mb"}; limit) {
+        u64 value{};
+        if (limit >> value && value != 0) {
+            limit_mb = value;
+        }
+    }
+    const auto old_alignment = std::exchange(min_alignment, (std::max)(min_alignment, PageSize));
+    max_size = limit_mb << 20;
+    // One page of guest memory tells whether the driver takes these.
+    u32 type_bits{};
+    DmaBufGuard probe;
+    if (QueryRange(const_cast<u8*>(guest_base), min_alignment, type_bits, probe.fd, error) ==
+            VK_SUCCESS &&
+        type_bits != 0) {
+        return true;
+    }
+    if (error.empty()) {
+        error = "no memory type takes a udmabuf";
+    }
+    CloseFile(std::exchange(udmabuf, -1));
+    min_alignment = old_alignment;
+    max_size = (std::numeric_limits<u64>::max)();
+#else
+    static_cast<void>(memory);
+    error = "only Linux has udmabufs";
+#endif
+    return false;
+}
+
+VkResult HostImporter::QueryRange(void* ptr, VkDeviceSize size, u32& type_bits, int& dma_buf,
+                                  std::string& error) const {
+    const VkDevice logical = *device.GetLogical();
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (udmabuf >= 0) {
+        const u64 offset =
+            reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(guest_base);
+        if (offset >= guest_size || size > guest_size - offset) {
+            error = "the range is not in guest memory's file";
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        const udmabuf_create create{
+            .memfd = static_cast<u32>(guest_file),
+            .flags = UDMABUF_FLAGS_CLOEXEC,
+            .offset = offset,
+            .size = size,
+        };
+        dma_buf = ioctl(udmabuf, UDMABUF_CREATE, &create);
+        if (dma_buf < 0) {
+            error = fmt::format("UDMABUF_CREATE: {}", std::strerror(errno));
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        VkMemoryFdPropertiesKHR properties{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+            .pNext = nullptr,
+            .memoryTypeBits = 0,
+        };
+        const VkResult result = get_fd_properties(
+            logical, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma_buf, &properties);
+        if (result != VK_SUCCESS) {
+            error = "vkGetMemoryFdPropertiesKHR failed";
+        }
+        type_bits = properties.memoryTypeBits;
+        return result;
+    }
+#endif
+    static_cast<void>(size);
+    static_cast<void>(dma_buf);
+    VkMemoryHostPointerPropertiesEXT properties{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+        .pNext = nullptr,
+        .memoryTypeBits = 0,
+    };
+    const VkResult result = get_properties(
+        logical, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &properties);
+    if (result != VK_SUCCESS) {
+        error = "vkGetMemoryHostPointerPropertiesEXT failed";
+    }
+    type_bits = properties.memoryTypeBits;
+    return result;
+}
+
+VkResult HostImporter::Allocate(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage,
+                                u32 type_index, int dma_buf, VkDeviceMemory& out) const {
+    const VkMemoryAllocateFlagsInfo address_flags{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .pNext = nullptr,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+        .deviceMask = 0,
+    };
+    const void* const next =
+        (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0 ? &address_flags : nullptr;
+    const VkImportMemoryHostPointerInfoEXT pointer_info{
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .pNext = next,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .pHostPointer = ptr,
+    };
+    const VkImportMemoryFdInfoKHR file_info{
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .pNext = next,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        .fd = dma_buf,
+    };
+    const VkMemoryAllocateInfo allocate_info{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = dma_buf >= 0 ? static_cast<const void*>(&file_info) : &pointer_info,
+        .allocationSize = size,
+        .memoryTypeIndex = type_index,
+    };
+    const VkResult result = device.GetDispatchLoader().vkAllocateMemory(
+        *device.GetLogical(), &allocate_info, nullptr, &out);
+    if (result != VK_SUCCESS) {
+        // Vulkan only owns the descriptor once the import worked.
+        CloseFile(dma_buf);
+    }
+    return result;
+}
+
 bool HostImporter::IsAligned(const void* ptr, u64 size) const noexcept {
     if (!Available() || size == 0) {
         return false;
@@ -96,26 +278,25 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags u
                             min_alignment);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (size > max_size) {
+        error = fmt::format("{:#x} bytes, but one import takes {:#x}", size, max_size);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     const auto& dld = device.GetDispatchLoader();
     const VkDevice logical = *device.GetLogical();
     MakeResident(static_cast<const u8*>(ptr), size);
 
-    VkMemoryHostPointerPropertiesEXT pointer_properties{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
-        .pNext = nullptr,
-        .memoryTypeBits = 0,
-    };
-    VkResult result = get_properties(
-        logical, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &pointer_properties);
+    u32 importable_types{};
+    DmaBufGuard dma_buf;
+    VkResult result = QueryRange(ptr, size, importable_types, dma_buf.fd, error);
     if (result != VK_SUCCESS) {
-        error = "vkGetMemoryHostPointerPropertiesEXT failed";
         return result;
     }
 
     const VkExternalMemoryBufferCreateInfo external_info{
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .handleTypes = static_cast<VkExternalMemoryHandleTypeFlags>(HandleType()),
     };
     const VkBufferCreateInfo buffer_ci{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -138,7 +319,7 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags u
     const VkMemoryRequirements requirements =
         device.GetLogical().GetBufferMemoryRequirements(raw_buffer);
     const auto memory_properties = device.GetPhysical().GetMemoryProperties().memoryProperties;
-    const u32 candidates = requirements.memoryTypeBits & pointer_properties.memoryTypeBits;
+    const u32 candidates = requirements.memoryTypeBits & importable_types;
     u32 type_index = ~0u;
     for (u32 i = 0; i < memory_properties.memoryTypeCount; ++i) {
         if (!(candidates & (1u << i))) {
@@ -152,9 +333,9 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags u
         }
     }
     if (type_index == ~0u) {
-        error = fmt::format("no host-coherent memory type (host pointer types {:#x}, buffer types "
+        error = fmt::format("no host-coherent memory type (importable types {:#x}, buffer types "
                             "{:#x})",
-                            pointer_properties.memoryTypeBits, requirements.memoryTypeBits);
+                            importable_types, requirements.memoryTypeBits);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (requirements.size > size) {
@@ -163,26 +344,8 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags u
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    const VkMemoryAllocateFlagsInfo address_flags{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-        .pNext = nullptr,
-        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
-        .deviceMask = 0,
-    };
-    const VkImportMemoryHostPointerInfoEXT import_info{
-        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-        .pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0 ? &address_flags : nullptr,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-        .pHostPointer = ptr,
-    };
-    const VkMemoryAllocateInfo allocate_info{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &import_info,
-        .allocationSize = size,
-        .memoryTypeIndex = type_index,
-    };
     VkDeviceMemory raw_memory{};
-    result = dld.vkAllocateMemory(logical, &allocate_info, nullptr, &raw_memory);
+    result = Allocate(ptr, size, usage, type_index, dma_buf.Release(), raw_memory);
     if (result != VK_SUCCESS) {
         error = "vkAllocateMemory (import) failed";
         return result;
@@ -216,6 +379,10 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
                             min_alignment);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (size > max_size) {
+        error = fmt::format("{:#x} bytes, but one import takes {:#x}", size, max_size);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     const auto& dld = device.GetDispatchLoader();
     const VkDevice logical = *device.GetLogical();
     auto begin = Clock::now();
@@ -223,25 +390,20 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
     if (timing) {
         timing->resident_ns = ns_since(begin);
     }
-    VkMemoryHostPointerPropertiesEXT pointer_properties{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
-        .pNext = nullptr,
-        .memoryTypeBits = 0,
-    };
     begin = Clock::now();
-    VkResult result = get_properties(
-        logical, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &pointer_properties);
+    u32 importable_types{};
+    DmaBufGuard dma_buf;
+    VkResult result = QueryRange(ptr, size, importable_types, dma_buf.fd, error);
     if (timing) {
         timing->props_ns = ns_since(begin);
     }
     if (result != VK_SUCCESS) {
-        error = "vkGetMemoryHostPointerPropertiesEXT failed";
         return result;
     }
     const VkExternalMemoryBufferCreateInfo external_info{
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .handleTypes = static_cast<VkExternalMemoryHandleTypeFlags>(HandleType()),
     };
     const VkBufferCreateInfo probe_ci{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -263,7 +425,7 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
     const VkMemoryRequirements requirements =
         device.GetLogical().GetBufferMemoryRequirements(raw_probe);
     const auto memory_properties = device.GetPhysical().GetMemoryProperties().memoryProperties;
-    const u32 candidates = requirements.memoryTypeBits & pointer_properties.memoryTypeBits;
+    const u32 candidates = requirements.memoryTypeBits & importable_types;
     u32 type_index = ~0u;
     for (u32 i = 0; i < memory_properties.memoryTypeCount; ++i) {
         const VkMemoryPropertyFlags flags = memory_properties.memoryTypes[i].propertyFlags;
@@ -277,27 +439,9 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         error = "no host-coherent memory type for the imported chunk";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    const VkMemoryAllocateFlagsInfo address_flags{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-        .pNext = nullptr,
-        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
-        .deviceMask = 0,
-    };
-    const VkImportMemoryHostPointerInfoEXT import_info{
-        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-        .pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0 ? &address_flags : nullptr,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-        .pHostPointer = ptr,
-    };
-    const VkMemoryAllocateInfo allocate_info{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &import_info,
-        .allocationSize = size,
-        .memoryTypeIndex = type_index,
-    };
     VkDeviceMemory raw_memory{};
     begin = Clock::now();
-    result = dld.vkAllocateMemory(logical, &allocate_info, nullptr, &raw_memory);
+    result = Allocate(ptr, size, usage, type_index, dma_buf.Release(), raw_memory);
     if (timing) {
         timing->alloc_ns = ns_since(begin);
     }
@@ -321,7 +465,7 @@ VkResult HostImporter::CreateBufferInChunk(const ImportedChunk& chunk, VkDeviceS
     const VkExternalMemoryBufferCreateInfo external_info{
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .handleTypes = static_cast<VkExternalMemoryHandleTypeFlags>(HandleType()),
     };
     const VkBufferCreateInfo buffer_ci{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
