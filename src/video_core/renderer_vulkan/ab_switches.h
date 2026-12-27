@@ -68,6 +68,17 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_UPLOAD_RUNS", &VideoCommon::BackDrawCosts::UploadRunsSwitch,
         [] { return VideoCommon::BackDrawCosts::g_counts.upload_runs; }},
+    // Back. The entries are kept up either way, and say themselves when they were last checked.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_BANK_GUARD", &VideoCommon::BackDrawCosts::BankGuardSwitch,
+                                 [] { return VideoCommon::BackDrawCosts::g_counts.banks_guarded; }},
+    // Back. The plans are always there and keep nothing from draw to draw.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_HANDLE_PLANS", &VideoCommon::BackDrawCosts::HandlePlansSwitch,
+        [] { return VideoCommon::BackDrawCosts::g_counts.handles_planned; }},
+    // Back. Only hints to the CPU.
+    VideoCommon::AbCycle::Switch{
+        "EDEN_NX2_BACK_PREFETCH", &VideoCommon::BackDrawCosts::BackPrefetchSwitch,
+        [] { return VideoCommon::BackDrawCosts::g_counts.draws_prefetched; }},
     // GPURender. Pipelines fill their entries with it on or off, and check them whole at each hit.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES",
                                  &UnlentImagesAcrossFramesSwitch,
@@ -158,7 +169,7 @@ inline constexpr std::array ab_switches{
     delay_switch<VideoCommon::DelayProbe::Place::Reads>,
     delay_switch<VideoCommon::DelayProbe::Place::Gpu>,
 };
-static_assert(ab_switches.size() <= 32);
+static_assert(ab_switches.size() <= 64);
 
 inline constexpr std::array ab_launch_only{
     VideoCommon::AbCycle::LaunchOnly{"EDEN_NX2_SUBMIT_THREAD",
@@ -206,6 +217,12 @@ inline constexpr const char* gpu_ab_plan =
 /// for it, on top of what the environment has on.
 inline constexpr const char* short_ab_plan = "cleanup: LATE_CLEANUP";
 
+/// EDEN_NX2_AB_CYCLE=draw: what makes the back's half of a draw cheaper, on top of what the
+/// environment has on.
+inline constexpr const char* draw_ab_plan =
+    "banks: BANK_GUARD, plans: HANDLE_PLANS, prefetch: BACK_PREFETCH, "
+    "all: BANK_GUARD + HANDLE_PLANS + BACK_PREFETCH";
+
 /// What the switches keep from draw to draw.
 struct SwitchKeeps {
     VideoCommon::DeferredUniformKeep& uniforms;
@@ -215,7 +232,7 @@ struct SwitchKeeps {
 /// Turns on the switches in `on` (by index) and the others off, and drops what they keep. To be
 /// called between draws where GPUBack is parked and GPURender played every packet sent to it
 /// (GpuSplit::LendRender): a packet built for one setting must not be played with another.
-inline void FlipSwitches(std::span<const VideoCommon::AbCycle::Switch> switches, u32 on,
+inline void FlipSwitches(std::span<const VideoCommon::AbCycle::Switch> switches, u64 on,
                          SwitchKeeps keeps) {
     for (size_t index = 0; index < switches.size(); ++index) {
         switches[index].get().Set(((on >> index) & 1) != 0);

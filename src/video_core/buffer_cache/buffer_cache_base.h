@@ -662,6 +662,9 @@ public:
 
     void BindHostGeometryBuffers(bool is_indexed);
 
+    /// Asks the CPU for the uniform data the stages (a mask) will copy (EDEN_NX2_BACK_PREFETCH).
+    void PrefetchGraphicsUniforms(u32 stages) const;
+
     void BindHostStageBuffers(size_t stage);
 
     void BindHostComputeBuffers();
@@ -1076,6 +1079,7 @@ public:
         u64 size{};
         u64 hash{};
         u64 creation_id{};
+        BankCheck check{};
     };
     Common::unordered_map<DAddr, NativeBankHash> native_indirect_hashes;
     u64 next_buffer_creation_id{1};

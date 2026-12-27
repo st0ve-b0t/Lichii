@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include "common/container/unordered_map.h"
 #include <tuple>
@@ -12,6 +15,7 @@
 
 #include "common/common_types.h"
 #include "common/range_sets.h"
+#include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
 #include "core/device_memory.h"
@@ -801,4 +805,131 @@ TEST_CASE("MemoryTracker: Deferred page caching untracks in order and tracks at 
 
     deferred.ApplyAll();
     REQUIRE(rasterizer.UpdateCalls() == calls + 3);
+}
+
+TEST_CASE("MemoryTracker: A guarded region has every page protected and none written",
+          "[video_core]") {
+    RasterizerInterface rasterizer;
+    std::unique_ptr<MemoryTracker> tracker(std::make_unique<MemoryTracker>(rasterizer));
+    CHECK_FALSE(tracker->IsRegionGuarded(c, PAGE));
+    constexpr u64 Pages = 192;
+    u32 seed = 1;
+    const auto random = [&seed](u32 below) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 12) % below;
+    };
+    u32 guarded_seen = 0;
+    for (u32 round = 0; round < 20000; ++round) {
+        const u64 page = random(Pages);
+        const u64 count = 1 + random(static_cast<u32>((std::min<u64>)(Pages - page, 40)));
+        const DAddr address = c + page * PAGE;
+        switch (random(8)) {
+        case 0:
+            tracker->MarkRegionAsCpuModified(address, count == 1 ? 16 : count * PAGE);
+            break;
+        case 1:
+            tracker->MarkRegionAsWrittenTracked(address, count == 1 ? 16 : count * PAGE);
+            break;
+        case 2:
+            tracker->CachedCpuWrite(address, count * PAGE);
+            break;
+        case 3:
+            tracker->FlushCachedWrites();
+            break;
+        default:
+            tracker->ForEachUploadRange(address, count * PAGE, [](u64, u64) {});
+            break;
+        }
+        const u64 looked = random(Pages - 17);
+        const DAddr begin = c + looked * PAGE + random(PAGE);
+        const u64 size = 1 + random(16 * PAGE);
+        if (tracker->IsRegionGuarded(begin, size)) {
+            ++guarded_seen;
+            bool is_protected = true;
+            for (DAddr at = begin & ~(PAGE - 1); at < begin + size; at += PAGE) {
+                is_protected &= rasterizer.Count(at) == 1;
+            }
+            REQUIRE(is_protected);
+            REQUIRE_FALSE(tracker->IsRegionCpuModified(begin, size));
+        }
+    }
+    CHECK(guarded_seen > 100);
+    // One write anywhere in it ends it, seen by the tracker's own rules or not flushed yet.
+    tracker->ForEachUploadRange(c, Pages * PAGE, [](u64, u64) {});
+    CHECK(tracker->IsRegionGuarded(c + 100, 0x10000));
+    tracker->CachedCpuWrite(c + 0x10000, 1);
+    CHECK_FALSE(tracker->IsRegionGuarded(c + 100, 0x10000));
+    CHECK(tracker->IsRegionGuarded(c, 0x10000));
+    // Not over two managers.
+    CHECK_FALSE(tracker->IsRegionGuarded(c + HIGH_PAGE_SIZE - PAGE, 2 * PAGE));
+}
+
+TEST_CASE("A bank left to the tracker has the bytes a hash every frame would give",
+          "[video_core]") {
+    RasterizerInterface rasterizer;
+    std::unique_ptr<MemoryTracker> tracker(std::make_unique<MemoryTracker>(rasterizer));
+    // One word stands for a page.
+    constexpr u64 BankPages = 16;
+    constexpr u64 Banks = 12;
+    std::array<u32, Banks * BankPages> guest{};
+    std::array<u32, Banks * BankPages> host{};
+    struct Entry {
+        std::vector<u32> bytes; ///< what the hash stands for
+        VideoCommon::BankCheck check{};
+    };
+    std::array<Entry, Banks> entries;
+    std::mt19937 random{3};
+    const auto below = [&random](u64 count) { return random() % count; };
+    const auto upload = [&](u64 page, u64 count) {
+        tracker->ForEachUploadRange(c + page * PAGE, count * PAGE, [&](u64 address, u64 size) {
+            const u64 first = (address - c) / PAGE;
+            std::copy_n(guest.begin() + first, size / PAGE, host.begin() + first);
+        });
+    };
+    u32 skipped = 0;
+    u32 hashed = 0;
+    for (u64 frame = 1; frame < 20000; ++frame) {
+        for (u64 write = below(3); write != 0; --write) {
+            // The last banks are never written after a while, as most are in a game.
+            const u64 page = below((frame < 100 ? Banks : 4) * BankPages);
+            guest[page] = static_cast<u32>(random());
+            const DAddr address = c + page * PAGE + below(PAGE - 4);
+            if (below(3) == 0) {
+                tracker->MarkRegionAsWrittenTracked(address, 4); // the GPU's engines
+            } else if (rasterizer.Count(address) != 0) {
+                tracker->MarkRegionAsCpuModified(address, 4); // trapped
+            } // else the page is known as written already
+        }
+        if (below(4) == 0) {
+            const u64 page = below(guest.size()); // Another path uploads some of the pages
+            upload(page, 1 + below(guest.size() - page));
+        }
+        for (u64 bank = 0; bank < Banks; ++bank) {
+            const u64 page = bank * BankPages;
+            const DAddr address = c + page * PAGE;
+            Entry& entry = entries[bank];
+            const std::vector<u32> now(guest.begin() + page, guest.begin() + page + BankPages);
+            const bool matches = !entry.bytes.empty() &&
+                                 !tracker->IsRegionCpuModified(address, BankPages * PAGE);
+            const bool guarded = matches && tracker->IsRegionGuarded(address, BankPages * PAGE);
+            if (matches && entry.check.Skips(frame, guarded)) {
+                ++skipped;
+                REQUIRE(std::equal(now.begin(), now.end(), host.begin() + page));
+                continue;
+            }
+            ++hashed;
+            const bool changed = !matches || entry.bytes != now;
+            VideoCommon::BankCheck check{};
+            if (matches) {
+                entry.check.Hashed(address, frame, changed, guarded);
+                check = entry.check;
+            }
+            if (changed) {
+                std::copy(now.begin(), now.end(), host.begin() + page);
+                entry = {now, check};
+            }
+            upload(page, BankPages);
+        }
+    }
+    CHECK(skipped > hashed);
 }

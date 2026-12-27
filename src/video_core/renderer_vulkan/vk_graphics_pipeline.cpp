@@ -980,6 +980,10 @@ GraphicsPipeline::GraphicsPipeline(
         for (const auto& desc : info.texture_descriptors) {
             add(desc);
         }
+        handle_plans[stage].reserve(info.handle_programs.size());
+        for (const auto& program : info.handle_programs) {
+            handle_plans[stage].push_back(VideoCommon::MakeHandlePlan(program));
+        }
         stage_texture_ptr_base[stage] = static_cast<u32>(texture_is_storage_ptr.size());
         for (const auto& desc : info.texture_descriptors) {
             for (u32 index = 0; index < desc.count; ++index) {
@@ -1223,6 +1227,17 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
                                      const VideoCommon::Nx2FastDraw::Delta* delta) {
     namespace Profile = VideoCommon::Nx2Profile;
     buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes);
+    if (VideoCommon::BackDrawCosts::BackPrefetchSwitch().On()) {
+        // GPURender read these lines last. What a draw fills of them, by the usual counts: 6
+        // uniforms, 12 descriptors and 1.5 KiB of copies.
+        namespace Costs = VideoCommon::BackDrawCosts;
+        Costs::PrefetchToWrite(half.stream_uniforms.data(),
+                               6 * sizeof(VideoCommon::DeferredStreamUniform));
+        Costs::PrefetchToWrite(half.entries.data(), 12 * sizeof(DescriptorUpdateEntry));
+        buffer_cache.runtime.PrefetchRenderInline(1536);
+        buffer_cache.PrefetchGraphicsUniforms(stages_present_mask);
+        ++Costs::g_counts.draws_prefetched;
+    }
     const u64 host_serial = gpu_memory->HostPointerSerial();
     const u64 map_serial = gpu_memory->MapSerial();
     const u64 deletions = buffer_cache.BufferDeletions();
@@ -1564,6 +1579,7 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
         Profile::Scope scope{Profile::Zone::ReadHandles};
         // CanUnlend() guarantees no texel buffers, so num_image_elements equals total
         // texture + image descriptor handles across all stages.
+        const bool use_plans = VideoCommon::BackDrawCosts::HandlePlansSwitch().On();
         half.handles.resize(num_image_elements, boost::container::default_init);
         u32* handle_out = half.handles.data();
         const auto read_u32{[&](GPUVAddr addr) -> u32 {
@@ -1646,6 +1662,22 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
             }};
             const auto read_raw{[&](const auto& desc, u32 index) -> u32 {
                 if (desc.handle_program != ~0U) {
+                    if (index == 0 && use_plans) {
+                        if (const auto& plan = handle_plans[stage][desc.handle_program];
+                            plan.num_steps != 0) {
+                            ++VideoCommon::BackDrawCosts::g_counts.handles_planned;
+                            return VideoCommon::RunHandlePlan(
+                                plan,
+                                [&](u32 cbuf, u32 offset) {
+                                    return VideoCommon::ReadCbufValue<u32>(cbuf_address, cbuf,
+                                                                           offset, read_u32);
+                                },
+                                [&](u32 binding, u32 offset) {
+                                    const GPUVAddr base{storage_base(binding)};
+                                    return base != 0 ? read_u32(base + offset) : 0U;
+                                });
+                        }
+                    }
                     return VideoCommon::EvaluateTextureHandleCached(
                         info, desc.handle_program, cbuf_address, read_u32, storage_base, index);
                 }

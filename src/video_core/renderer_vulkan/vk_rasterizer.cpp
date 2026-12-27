@@ -692,9 +692,9 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
             &Common::CriticalPath::Settled);
     }
     if (const char* const plan = VideoCommon::AbCycle::Asked()) {
-        u32 base = 0;
+        u64 base = 0;
         for (size_t index = 0; index < ab_switches.size(); ++index) {
-            base |= ab_switches[index].get().On() ? 1U << index : 0U;
+            base |= ab_switches[index].get().On() ? u64{1} << index : u64{0};
         }
         if (VideoCommon::Nx2Profile::Enabled()) {
             LOG_WARNING(Render_Vulkan, "AB cycle | EDEN_NX2_GPU_PROFILE is on: it counts what the "
@@ -708,6 +708,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                              : std::string_view{plan} == "groups"  ? groups_ab_plan
                              : std::string_view{plan} == "gpu"     ? gpu_ab_plan
                              : std::string_view{plan} == "short"   ? short_ab_plan
+                             : std::string_view{plan} == "draw"    ? draw_ab_plan
                                                                    : plan,
                              ab_switches,
                              ab_launch_only, base),
@@ -2566,6 +2567,13 @@ void RasterizerVulkan::ReportBackDrawCosts() {
                  rate(counts.uniforms_rebound), rate(counts.uploads),
                  rate(counts.upload_runs), rate(counts.upload_run_pages),
                  Costs::UploadRuns() ? "taken along" : "left");
+        LOG_INFO(Render_Vulkan,
+                 "Back draw memory per second: {:.0f} bank parts hashed, {:.0f} left to the "
+                 "tracker, {:.0f} no longer trusted to it | {:.0f} handles by plan | {:.0f} draws "
+                 "prefetched",
+                 rate(counts.banks_hashed), rate(counts.banks_guarded),
+                 rate(counts.banks_distrusted), rate(counts.handles_planned),
+                 rate(counts.draws_prefetched));
         constexpr u64 share = VideoCommon::GpuSplit::LateReadShare;
         auto* const late = VideoCommon::GpuSplit::Get().LateReadTotals();
         LOG_INFO(Render_Vulkan,
