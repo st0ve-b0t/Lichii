@@ -29,6 +29,8 @@
 //   EDEN_NX2_AB_CYCLE=1             the default list (Vulkan::default_ab_plan)
 //   EDEN_NX2_AB_CYCLE=render        what takes work off GPURender (Vulkan::render_ab_plan)
 //   EDEN_NX2_AB_CYCLE=render2       the next round of that (Vulkan::render2_ab_plan)
+//   EDEN_NX2_AB_CYCLE=groups        posts to GPURender joined with the next draw's
+//                                   (Vulkan::groups_ab_plan)
 //   EDEN_NX2_AB_CYCLE=gpu           what takes work off the host GPU (Vulkan::gpu_ab_plan)
 //   EDEN_NX2_AB_CYCLE=A,B+C,x:D+E   configurations by switch name (EDEN_NX2_ may be left out),
 //                                   "+" joins switches, "x:" names a configuration

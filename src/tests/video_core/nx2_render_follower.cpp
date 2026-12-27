@@ -246,3 +246,61 @@ TEST_CASE("Render follower floor is the oldest unplayed packet's position",
     CHECK(blocked_floor == 100);
     CHECK(played_floor == ~u64{0});
 }
+
+TEST_CASE("Nx2RenderFollower: a joined packet plays with the next one", "[video_core]") {
+    Nx2RenderFollower follower{std::chrono::nanoseconds{0}, true, 1024};
+    std::vector<int> order;
+    CHECK_FALSE(follower.PostJoined(1, [&] { order.push_back(1); }));
+    CHECK(follower.Pending());
+    CHECK_FALSE(follower.PostJoined(2, [&] { order.push_back(2); }));
+    follower.Post(3, [&] {
+        order.push_back(3);
+        CHECK(follower.Played() == 2);
+    });
+    CHECK(follower.Floor() == 1);
+    CHECK(follower.PlayNext() == Nx2RenderFollower::Kind::Packet);
+    CHECK(order == std::vector{1, 2, 3});
+    CHECK(follower.Floor() == ~u64{0});
+    CHECK_FALSE(follower.Pending());
+    CHECK(follower.JoinedPlays() == 2);
+    // Sent on its own, it is retired on its own.
+    follower.PostJoined(4, [&] { order.push_back(4); });
+    follower.SendJoined();
+    CHECK(follower.PlayNext() == Nx2RenderFollower::Kind::Packet);
+    CHECK(order.back() == 4);
+    CHECK(follower.JoinedPlays() == 2);
+    CHECK(follower.OutOfOrder() == 0);
+}
+
+TEST_CASE("Nx2RenderFollower: joined packets through a small ring keep their order",
+          "[video_core]") {
+    // Packets of several sizes, so that pads fall behind joined ones, and waits in between.
+    Nx2RenderFollower follower{std::chrono::microseconds{1}, true, 512};
+    std::jthread render{[&] {
+        while (follower.PlayNext() != Nx2RenderFollower::Kind::Stop) {
+        }
+    }};
+    u64 next = 0;
+    u64 wrong = 0;
+    constexpr u64 Packets = 200000;
+    for (u64 i = 0; i < Packets; ++i) {
+        const auto play = [&next, &wrong, i] { wrong += next++ != i ? 1 : 0; };
+        if (i % 7 == 3) {
+            follower.PostJoined(i, [play, fill = std::array<u64, 9>{}] { play(); });
+        } else if (i % 3 != 0) {
+            follower.PostJoined(i, play);
+        } else {
+            follower.Post(i, play);
+        }
+        if (i % 997 == 0) {
+            follower.Wait();
+            wrong += next != i + 1 ? 1 : 0;
+        }
+    }
+    follower.Stop();
+    render.join();
+    CHECK(next == Packets);
+    CHECK(wrong == 0);
+    CHECK(follower.OutOfOrder() == 0);
+    CHECK(follower.JoinedPlays() != 0);
+}

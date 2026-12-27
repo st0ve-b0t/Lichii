@@ -377,6 +377,9 @@ private:
     /// The back, after an unlent draw: logs BackDrawCosts::g_counts every 10 s with
     /// EDEN_NX2_GPU_PROFILE.
     void ReportBackDrawCosts();
+    /// EDEN_NX2_DRAW_GROUP_COUNT: what `draw` differs in from the draw before it. `buffers`: its
+    /// vertex or index buffers were written since.
+    void CountDrawGroup(const UnlentDraw& draw, bool buffers);
 
     using DynamicCommands = std::vector<Common::UniqueFunction<void, const vk::CommandBuffer&>>;
     DynamicCommands* dynamic_commands{};

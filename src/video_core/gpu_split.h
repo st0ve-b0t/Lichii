@@ -118,6 +118,14 @@ enum class OrderedWrite : u8 {
     Count,
 };
 
+/// EDEN_NX2_DRAW_GROUPS=1: the packets between two draws reach GPURender with the second draw.
+[[nodiscard]] inline LiveSwitch& DrawGroupsSwitch() {
+    static LiveSwitch groups{"EDEN_NX2_DRAW_GROUPS"};
+    return groups;
+}
+/// The back: packets it held back for the next one.
+inline u64 g_draw_group_joins{};
+
 struct AcquireStats {
     std::atomic<u64> passed{};    ///< Acquires and polls met without a drain
     std::atomic<u64> by_queued{}; ///< Of passed: met by a release the back had not run yet
@@ -659,16 +667,24 @@ public:
             kind == PostedOp::FenceReport || kind == PostedOp::QueryReport) {
             hold = TrackFencedWrite();
         }
-        if (render_follower->Post(position, [position, hold = std::move(hold),
-                                             op = std::forward<Op>(op)]() mutable {
-                SetPlayingPosition(position);
-                SCOPE_EXIT {
-                    SetPlayingPosition(~u64{0});
-                };
-                op();
-                hold.Release();
-            })) {
+        auto packet = [position, hold = std::move(hold), op = std::forward<Op>(op)]() mutable {
+            SetPlayingPosition(position);
+            SCOPE_EXIT {
+                SetPlayingPosition(~u64{0});
+            };
+            op();
+            hold.Release();
+        };
+        // EDEN_NX2_DRAW_GROUPS: a draw's Z-pass report and the next one's reset go to GPURender
+        // with that draw. StoreConsumed sends them before the front can hear the back is past them.
+        const bool join = (kind == PostedOp::QueryReset || kind == PostedOp::QueryReport) &&
+                          DrawGroupsSwitch().On();
+        if (join ? render_follower->PostJoined(position, std::move(packet))
+                 : render_follower->Post(position, std::move(packet))) {
             CheckRenderLocks();
+        }
+        if (join) {
+            ++g_draw_group_joins;
         }
         if (kind == PostedOp::WaitForIdle || kind == PostedOp::Fence ||
             kind == PostedOp::SignalFence || kind == PostedOp::FenceReport) {
@@ -718,6 +734,10 @@ public:
         NotePoolsSlow(tic, tic_size, tsc, tsc_size);
     }
     void NotePoolsSlow(GPUVAddr tic, u64 tic_size, GPUVAddr tsc, u64 tsc_size);
+    /// The back: how often it posted `kind`.
+    [[nodiscard]] u64 Posted(PostedOp kind) const noexcept {
+        return posted[static_cast<size_t>(kind)];
+    }
     [[nodiscard]] u64 PushedPacket() const noexcept {
         return render_follower ? render_follower->Pushed() : 0;
     }

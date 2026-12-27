@@ -74,6 +74,7 @@
 #include "video_core/nx2_backx.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_delay_probe.h"
+#include "video_core/nx2_draw_groups.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
@@ -683,7 +684,11 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         timed_test.emplace(
             seconds,
             [](const std::string& line) { LOG_INFO(Render_Vulkan, "Timed test | {}", line); },
-            &Common::CriticalPath::SetMeasuring, &Common::CriticalPath::Settled);
+            [](bool on) {
+                Common::CriticalPath::SetMeasuring(on);
+                VideoCommon::DrawGroups::g_measuring.store(on, std::memory_order_relaxed);
+            },
+            &Common::CriticalPath::Settled);
     }
     if (const char* const plan = VideoCommon::AbCycle::Asked()) {
         u32 base = 0;
@@ -699,6 +704,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                              std::string_view{plan} == "1"         ? default_ab_plan
                              : std::string_view{plan} == "render"  ? render_ab_plan
                              : std::string_view{plan} == "render2" ? render2_ab_plan
+                             : std::string_view{plan} == "groups"  ? groups_ab_plan
                              : std::string_view{plan} == "gpu"     ? gpu_ab_plan
                                                                    : plan,
                              ab_switches,
@@ -2219,6 +2225,11 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
             return lend(Reason::Gather);
         }
     }
+    // Before the buffer cache takes them.
+    const bool group_buffers =
+        VideoCommon::DrawGroups::CountEnabled() &&
+        (maxwell3d->dirty.flags[VideoCommon::Dirty::VertexBuffers] ||
+         maxwell3d->dirty.flags[VideoCommon::Dirty::IndexBuffer] || unlent_vb_engine != maxwell3d);
     static const View::Flags forwarded = View::Forwarded();
     const View::Flags start_flags = maxwell3d->dirty.flags & forwarded;
     // EDEN_NX2_RENDER_UNLEND_FAST_DELTA: only draw parameters written since the last unlent draw,
@@ -2423,6 +2434,9 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         // What GPURender consumes goes in the packet, raised by events: the back's copy starts over.
         draw.view.raised |= start_flags | (maxwell3d->dirty.flags & forwarded);
         maxwell3d->dirty.flags &= ~forwarded;
+        if (VideoCommon::DrawGroups::CountEnabled()) [[unlikely]] {
+            CountDrawGroup(draw, group_buffers);
+        }
         split.NotePools(regs.tex_header.Address(), (u64{regs.tex_header.limit} + 1) * 32,
                         regs.tex_sampler.Address(), (u64{regs.tex_sampler.limit} + 1) * 32);
     });
@@ -2436,6 +2450,92 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         gpu.TickWork();
     }
     return true;
+}
+
+void RasterizerVulkan::CountDrawGroup(const UnlentDraw& draw, bool buffers) {
+    namespace Groups = VideoCommon::DrawGroups;
+    using Groups::Reason;
+    using Op = VideoCommon::GpuSplit::PostedOp;
+    struct Seen {
+        Groups::Counter counter;
+        const GraphicsPipeline* pipeline{};
+        std::vector<u32> handles;
+        std::vector<DescriptorUpdateEntry> entries;
+        u64 uniforms_copied{};
+        u64 reports{};
+        u64 barriers{};
+        u64 packets{};
+        u64 first_frame{};
+        std::chrono::steady_clock::time_point since{};
+        bool counting{};
+    };
+    static Seen seen; // GPUBack's
+    const auto& split = VideoCommon::GpuSplit::Get();
+    const auto& half = draw.half;
+    const u64 uniforms_copied = VideoCommon::BackDrawCosts::g_counts.uniforms_copied;
+    const u64 reports = split.Posted(Op::QueryReset) + split.Posted(Op::QueryReport);
+    const u64 barriers = split.Posted(Op::FragmentBarrier) + split.Posted(Op::WaitForIdle) +
+                         split.Posted(Op::Fence) + split.Posted(Op::SignalFence) +
+                         split.Posted(Op::FenceReport);
+    const u64 packets = split.PushedPacket(); // the draw's own comes after this
+    auto dynamic = draw.view.raised;
+    const bool targets = dynamic[VideoCommon::Dirty::RenderTargets];
+    for (size_t flag = 0; flag <= VideoCommon::Dirty::IndexBuffer; ++flag) {
+        dynamic[flag] = false;
+    }
+    dynamic[Dirty::VertexInput] = false;
+    const bool same_entries =
+        seen.entries.size() == half.entries.size() &&
+        (half.entries.empty() || std::memcmp(seen.entries.data(), half.entries.data(),
+                                             half.entries.size() * sizeof(half.entries[0])) == 0);
+    u32 reasons = 0;
+    const auto note = [&reasons](Reason reason, bool differs) {
+        reasons |= differs ? Groups::Bit(reason) : 0;
+    };
+    note(Reason::Pipeline, draw.pipeline != seen.pipeline);
+    note(Reason::Targets, targets);
+    note(Reason::Textures, half.handles_deferred || !std::ranges::equal(seen.handles, half.handles));
+    note(Reason::Buffers, buffers);
+    note(Reason::Uniforms, uniforms_copied != seen.uniforms_copied || !same_entries);
+    note(Reason::Dynamic, dynamic.any());
+    note(Reason::Report, reports != seen.reports);
+    note(Reason::Barrier, barriers != seen.barriers);
+    note(Reason::Other,
+         packets - seen.packets > 1 + (reports - seen.reports) + (barriers - seen.barriers));
+    seen.pipeline = draw.pipeline;
+    seen.handles.assign(half.handles.begin(), half.handles.end());
+    seen.entries.assign(half.entries.begin(), half.entries.end());
+    seen.uniforms_copied = uniforms_copied;
+    seen.reports = reports;
+    seen.barriers = barriers;
+    seen.packets = packets;
+
+    const u64 frame = Groups::g_frames.load(std::memory_order_relaxed);
+    const auto report = [&] {
+        seen.counter.Report(frame - seen.first_frame, [](const std::string& line) {
+            LOG_INFO(Render_Vulkan, "Draw groups | {}", line);
+        });
+    };
+    if (!Groups::g_measuring.load(std::memory_order_relaxed)) {
+        if (seen.counting) {
+            seen.counting = false;
+            report();
+        }
+        return;
+    }
+    const bool look = (seen.counter.Draws() & 1023) == 1023;
+    const auto now = !seen.counting || look ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+    if (look && seen.counting && now - seen.since >= std::chrono::seconds{10}) {
+        report();
+        seen.counting = false;
+    }
+    if (!seen.counting) {
+        seen.counting = true;
+        seen.first_frame = frame;
+        seen.since = now;
+    }
+    seen.counter.Draw(reasons);
 }
 
 void RasterizerVulkan::ReportBackDrawCosts() {
@@ -6908,6 +7008,7 @@ void RasterizerVulkan::TickAbCycle(u64 present_ns) {
             return;
         }
     }
+    VideoCommon::DrawGroups::g_frames.fetch_add(1, std::memory_order_relaxed);
     if (timed_test) {
         timed_test->Frame(present_ns, counts.draws_before + counts.draws);
     }

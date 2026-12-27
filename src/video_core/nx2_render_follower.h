@@ -42,12 +42,15 @@ public:
     static constexpr std::chrono::nanoseconds DefaultRenderSpin = std::chrono::microseconds{40};
     static constexpr size_t DefaultBytes = size_t{8} << 20;
     static constexpr size_t Align = 16;
+    /// Packets PostJoined holds back at most.
+    static constexpr u32 MaxJoined = 8;
 
     enum class Kind : u8 { Pad, Packet, Lent, Stop, Wake };
 
     struct alignas(Align) Header {
         u32 bytes;
         Kind kind;
+        bool joined{}; ///< PostJoined: R goes on with the next packet if it was sent with it
         u64 number;
         u64 position;
         void (*play)(void*);
@@ -104,14 +107,26 @@ public:
     /// Returns whether E had to wait for room or for the packet before it.
     template <typename Packet>
     bool Post(u64 position, Packet&& packet) {
-        using T = std::remove_cvref_t<Packet>;
-        static_assert(alignof(T) <= Align);
-        constexpr u32 bytes = static_cast<u32>(PacketBytes(sizeof(T)));
-        std::byte* at;
-        const bool waited = Reserve(bytes, at);
-        ::new (static_cast<void*>(at + sizeof(Header))) T(std::forward<Packet>(packet));
-        Commit(at, bytes, Kind::Packet, &PlayPacket<T>, position);
-        return waited;
+        return PostImpl<false>(position, std::forward<Packet>(packet));
+    }
+
+    /// As Post(), but R only hears of the packet with the next one (EDEN_NX2_DRAW_GROUPS): one
+    /// store it polls and one round of retiring for both. E has to call SendJoined() before it
+    /// says anywhere else that it is past the packet; every wait and other post of E's sends it.
+    template <typename Packet>
+    bool PostJoined(u64 position, Packet&& packet) {
+        return PostImpl<true>(position, std::forward<Packet>(packet));
+    }
+
+    /// E: R hears of the packets PostJoined held back.
+    void SendJoined() {
+        if (joined == 0) {
+            return;
+        }
+        joined = 0;
+        sent_packets.store(pushed, std::memory_order_release);
+        sent.store(write, std::memory_order_seq_cst);
+        WakeRender();
     }
 
     /// Constructs a packet in-place in the ring buffer (avoiding stack-to-ring move copies of
@@ -168,10 +183,11 @@ public:
     Kind PlayNext(std::atomic<bool>* wake_flag = nullptr, void (*before_sleep)(void*) = nullptr,
                   void* before_sleep_arg = nullptr) {
         for (;;) {
-            if (wake_flag != nullptr && wake_flag->load(std::memory_order_acquire)) [[unlikely]] {
+            if (!in_group && wake_flag != nullptr &&
+                wake_flag->load(std::memory_order_acquire)) [[unlikely]] {
                 return Kind::Wake;
             }
-            if (sent.load(std::memory_order_acquire) == read_at) {
+            if (!in_group && sent.load(std::memory_order_acquire) == read_at) {
                 CriticalPath::WaitScope waiting{CriticalPath::Site::RenderQueue};
                 if (RenderWait(wake_flag, before_sleep, before_sleep_arg, waiting)) {
                     waiting.Became(CriticalPath::Site::RenderAsked);
@@ -186,8 +202,21 @@ public:
                 read_at += header.bytes;
                 freed.store(read_at, std::memory_order_seq_cst);
                 WakeEngine();
+                if (in_group && read_at == group_end) {
+                    // The pad was sent with the group, but not the packet after it.
+                    in_group = false;
+                    played.store(played.load(std::memory_order_relaxed),
+                                 std::memory_order_seq_cst);
+                    WakeEngine();
+                    return Kind::Packet;
+                }
                 continue;
             }
+            // What was sent with a joined packet, so it does not wait for its next one.
+            if (header.joined && !in_group) {
+                group_end = sent.load(std::memory_order_acquire);
+            }
+            in_group = header.joined && read_at + header.bytes != group_end;
             out_of_order += header.number != played.load(std::memory_order_relaxed) + 1 ? 1 : 0;
             if ((header.number & 15) == 0) {
                 CriticalPath::Received(CriticalPath::Site::RenderReceived, header.number);
@@ -209,6 +238,13 @@ public:
             }
             read_at += header.bytes;
             freed.store(read_at, std::memory_order_release);
+            if (in_group) {
+                // The group's last packet wakes E and lets the caller raise what it publishes. The
+                // count still says which packet plays (GpuSplit reads it on R).
+                played.store(header.number, std::memory_order_release);
+                ++joined_plays;
+                continue;
+            }
             played.store(header.number, std::memory_order_seq_cst);
             WakeEngine();
             return header.kind;
@@ -240,6 +276,10 @@ public:
     }
     [[nodiscard]] u64 RoomWaits() const {
         return room_waits;
+    }
+    /// Packets R played without retiring them on their own.
+    [[nodiscard]] u64 JoinedPlays() const {
+        return joined_plays;
     }
     [[nodiscard]] u64 Wraps() const {
         return wraps;
@@ -318,9 +358,11 @@ private:
                     },
                     sample);
             }
-            const Header header{static_cast<u32>(pad), Kind::Pad, 0, 0, nullptr};
+            const Header header{static_cast<u32>(pad), Kind::Pad, false, 0, 0, nullptr};
             std::memcpy(Base() + offset, &header, sizeof(header));
             write += pad;
+            joined = 0;
+            sent_packets.store(pushed, std::memory_order_release);
             sent.store(write, std::memory_order_seq_cst);
             WakeRender();
             ++wraps;
@@ -342,9 +384,22 @@ private:
         return waited;
     }
 
-    void Commit(std::byte* at, u32 bytes, Kind kind, void (*play)(void*), u64 position) {
+    template <bool Joined, typename Packet>
+    bool PostImpl(u64 position, Packet&& packet) {
+        using T = std::remove_cvref_t<Packet>;
+        static_assert(alignof(T) <= Align);
+        constexpr u32 bytes = static_cast<u32>(PacketBytes(sizeof(T)));
+        std::byte* at;
+        const bool waited = Reserve(bytes, at);
+        ::new (static_cast<void*>(at + sizeof(Header))) T(std::forward<Packet>(packet));
+        Commit(at, bytes, Kind::Packet, &PlayPacket<T>, position, Joined && ahead);
+        return waited;
+    }
+
+    void Commit(std::byte* at, u32 bytes, Kind kind, void (*play)(void*), u64 position,
+                bool join = false) {
         const u64 number = ++pushed;
-        const Header header{bytes, kind, number, position, play};
+        const Header header{bytes, kind, join, number, position, play};
         std::memcpy(at, &header, sizeof(header));
         positions[number & slot_mask] = position;
         write += bytes;
@@ -355,6 +410,10 @@ private:
             const u64 depth = number - played.load(std::memory_order_relaxed);
             max_depth = depth > max_depth ? depth : max_depth;
         }
+        if (join && ++joined < MaxJoined) {
+            return;
+        }
+        joined = 0;
         // The position before the count: Floor reads it after an acquire of the count.
         sent_packets.store(number, std::memory_order_release);
         sent.store(write, std::memory_order_seq_cst);
@@ -384,6 +443,7 @@ private:
 
     template <bool Measure = false, typename Ready>
     Waited EngineWait(Ready&& ready, WaitSample* sample = nullptr) {
+        SendJoined();
         if (ready()) {
             return Waited::No;
         }
@@ -501,6 +561,7 @@ private:
     alignas(128) u64 write{};
     u64 freed_cache{};
     u64 pushed{};
+    u32 joined{}; ///< packets R has not heard of yet
     u64 max_depth{};
     u64 room_waits{};
     u64 wraps{};
@@ -509,6 +570,9 @@ private:
 
     // R's side.
     alignas(128) u64 read_at{};
+    u64 group_end{};
+    u64 joined_plays{};
+    bool in_group{};
     u64 lent{};
     u64 out_of_order{};
     std::exception_ptr lent_error;
