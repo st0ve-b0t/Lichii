@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -237,7 +238,12 @@ try
 #endif
 {
 
-    if (Settings::values.renderer_force_max_clock.GetValue() && device.ShouldBoostClocks()) {
+    // An experiment for one launch, in place of the setting: EDEN_NX2_MAX_CLOCK=1.
+    const char* const max_clock = std::getenv("EDEN_NX2_MAX_CLOCK");
+    const bool boost = max_clock != nullptr ? max_clock[0] == '1'
+                                            : Settings::values.renderer_force_max_clock.GetValue();
+    if (boost && device.ShouldBoostClocks()) {
+        LOG_INFO(Render_Vulkan, "Keeping the GPU clocks up");
         turbo_mode.emplace(instance, dld);
         scheduler.RegisterOnSubmit([this] { turbo_mode->QueueSubmitted(); });
     }
