@@ -95,7 +95,10 @@ BackIdleTrace::FrontState WaitState(DrainSite site) {
 // A wait of the front for its back, counted by site while g_acquire_stats counts.
 class CountedWait {
 public:
-    explicit CountedWait(DrainSite site_) : site{static_cast<size_t>(site_)} {
+    explicit CountedWait(DrainSite site_)
+        : site{static_cast<size_t>(site_)},
+          doing{WaitState(site_) == BackIdleTrace::FrontState::Writers ? ReleaseTimes::Doing::Lists
+                                                                       : ReleaseTimes::Doing::Drain} {
         if (g_acquire_counting) {
             start = std::chrono::steady_clock::now();
         }
@@ -114,6 +117,7 @@ public:
 private:
     size_t site;
     std::optional<std::chrono::steady_clock::time_point> start;
+    ReleaseTimes::DoingScope doing; ///< EDEN_NX2_RELEASE_TIMES
 };
 
 } // Anonymous namespace
@@ -691,7 +695,7 @@ void GpuSplit::Publish() {
     }
 }
 
-void GpuSplit::Drain(DrainSite site) {
+bool GpuSplit::DrainUnless(DrainSite site, bool may_yield) {
     FlushState();
     const bool on_engine = UsesEngine(site);
     const auto reached = [&] {
@@ -700,9 +704,10 @@ void GpuSplit::Drain(DrainSite site) {
     };
     consumed_cache = FrontPosition(std::memory_order_acquire);
     if (reached() && BackQuiet()) {
-        return;
+        return true;
     }
     Publish();
+    const auto& waiters = Tegra::Nx2SemaphoreWaiters::Get();
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
     const BackIdleTrace::FrontWait idle_trace{WaitState(site)};
     const CountedWait counted{site};
@@ -711,6 +716,10 @@ void GpuSplit::Drain(DrainSite site) {
     // Everything consumed is not enough: the back submits deferred work (Scheduler::DeferFlush)
     // from its idle hook afterwards, and the caller may use the scheduler once this returns.
     bool hook_asked = false;
+    // The guest CPU's stores wake no one, so only a front still spinning sees them.
+    const auto yields = [&](u32 spins) {
+        return may_yield && (waiters.AnyReady() || (spins % 64 == 0 && waiters.WordMet()));
+    };
     for (u32 spins = 0;; ++spins) {
         consumed_cache = FrontPosition(std::memory_order_acquire);
         if (reached()) {
@@ -720,7 +729,10 @@ void GpuSplit::Drain(DrainSite site) {
                 }
                 publish_every = 8;
                 Nx2Profile::AddDrain(site, start);
-                return;
+                return true;
+            }
+            if (yields(spins)) {
+                break;
             }
             if (!hook_asked) {
                 RequestBackQuiet();
@@ -729,12 +741,32 @@ void GpuSplit::Drain(DrainSite site) {
             if (spins < 16384) {
                 Pause();
             } else {
-                SleepForBack(write_position, true, on_engine);
+                SleepForBack(write_position, true, on_engine, may_yield);
             }
             continue;
         }
-        Backoff(spins, write_position, on_engine);
+        if (yields(spins)) {
+            break;
+        }
+        Backoff(spins, write_position, on_engine, may_yield);
     }
+    Nx2Profile::AddDrain(site, start);
+    g_valve_yields.fetch_add(1, std::memory_order_relaxed);
+    // The channel that goes on now keeps the back busy, so its idle hook may not run for a while:
+    // run it here in the stream, else what the host GPU has to finish for the draining channel
+    // stays unsubmitted (without the drains the game was slower).
+    Defer(
+        [this] {
+            if (!Posts(PostedOp::IdleHook)) {
+                WaitRender();
+            }
+            if (idle_hook != nullptr) {
+                idle_hook(idle_argument);
+            }
+        },
+        0, Writes::Noted);
+    Publish();
+    return false;
 }
 
 bool GpuSplit::WaitForWriters() {
@@ -1821,21 +1853,31 @@ bool GpuSplit::ReachedOnEngine(u64 target, std::memory_order order) const {
     return played.load(order) >= target;
 }
 
-void GpuSplit::Backoff(u32 spins, u64 target, bool on_engine) {
+void GpuSplit::Backoff(u32 spins, u64 target, bool on_engine, bool until_ready) {
     if (spins < 16384) {
         Pause();
         return;
     }
-    SleepForBack(target, false, on_engine);
+    SleepForBack(target, false, on_engine, until_ready);
 }
 
-void GpuSplit::SleepForBack(u64 target, bool wait_for_idle, bool on_engine) {
+void GpuSplit::SleepForBack(u64 target, bool wait_for_idle, bool on_engine, bool until_ready) {
     if (!back_running.load(std::memory_order_acquire)) {
         std::this_thread::yield();
         return;
     }
     // The back and GPURender look for a sleeping front after publishing progress or going quiet
     // (NotifyFront), and the front looks again once it is known to sleep.
+    if (until_ready) {
+        front_sleep.SleepInterruptibly(
+            {target, wait_for_idle, on_engine}, [this](const FrontSleep::For& wait) {
+                return Tegra::Nx2SemaphoreWaiters::Get().AnyReady() ||
+                       !back_running.load(std::memory_order_seq_cst) ||
+                       (Reached(wait.target, wait.on_engine, std::memory_order_seq_cst) &&
+                        (!wait.idle || back_quiet.load(std::memory_order_seq_cst)));
+            });
+        return;
+    }
     front_sleep.SleepUnlessNear(
         {target, wait_for_idle, on_engine},
         [this](const FrontSleep::For& wait) {

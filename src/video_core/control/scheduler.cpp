@@ -73,7 +73,13 @@ bool Scheduler::ResumePending(GPU& gpu) {
             if (!dma_pusher.system.IsPoweredOn()) {
                 return any_progress;
             }
-            if (!dma_pusher.HasPendingAcquire() || !dma_pusher.CanResumeAcquire()) {
+            if (!dma_pusher.HasPendingAcquire()) {
+                continue;
+            }
+            if (!dma_pusher.CanResumeAcquire()) {
+                // Its drain ended early for a channel that may come before it. An acquire does that
+                // once per 1 ms at most.
+                progress |= dma_pusher.puller.yielded;
                 continue;
             }
             if (VideoCommon::BackIdleTrace::Enabled() || Common::CriticalPath::Enabled()) {

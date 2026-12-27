@@ -22,6 +22,7 @@
 #include "common/common_types.h"
 #include "common/critical_path.h"
 #include "common/thread.h"
+#include "video_core/front_sleep.h"
 #include "video_core/nx2_release_times.h"
 
 namespace Tegra {
@@ -637,8 +638,7 @@ public:
         for (Slot& slot : slots) {
             const void* const current = slot.owner.load(std::memory_order_relaxed);
             if (current == owner) {
-                slot.owner.store(nullptr, std::memory_order_relaxed);
-                count.fetch_sub(1, std::memory_order_relaxed);
+                Empty(slot);
             }
             if ((current == nullptr || current == owner) && free_slot == nullptr) {
                 free_slot = &slot;
@@ -669,11 +669,9 @@ public:
         for (Slot& slot : slots) {
             if (slot.owner.load(std::memory_order_relaxed) == owner) {
                 if (slot.latched_ns != 0) {
-                    VideoCommon::ReleaseTimes::Recorder::Get().NoteResumed(
-                        VideoCommon::ReleaseTimes::Now() - slot.latched_ns);
+                    VideoCommon::ReleaseTimes::Recorder::Get().NoteResumed(slot.latched_ns, owner);
                 }
-                slot.owner.store(nullptr, std::memory_order_relaxed);
-                count.fetch_sub(1, std::memory_order_relaxed);
+                Empty(slot);
             }
         }
     }
@@ -686,6 +684,29 @@ public:
             if (slot.owner.load(std::memory_order_relaxed) == owner) {
                 // Acquire: what the engine wrote before the latch is visible after it.
                 return slot.latched.load(std::memory_order_acquire);
+            }
+        }
+        return false;
+    }
+
+    /// Whether a release reached any waiting channel that has not gone on yet.
+    [[nodiscard]] bool AnyReady() const {
+        return ready.load(std::memory_order_seq_cst) != 0;
+    }
+
+    /// GPU thread: whether the guest CPU stored a value that meets a waiting channel to a watched
+    /// word since WordStored last looked. Leaves that for WordStored to report.
+    [[nodiscard]] bool WordMet() const {
+        if (count.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+        for (const Slot& slot : slots) {
+            if (slot.word == nullptr || slot.owner.load(std::memory_order_relaxed) == nullptr) {
+                continue;
+            }
+            const u32 current = Common::AtomicRef<u32>{*slot.word}.load(std::memory_order_relaxed);
+            if (current != slot.seen && Matches(slot, current)) {
+                return true;
             }
         }
         return false;
@@ -743,13 +764,16 @@ public:
                             slot.latched_ns = VideoCommon::ReleaseTimes::Now();
                         }
                     }
-                    slot.latched.store(true, std::memory_order_release);
+                    if (!slot.latched.exchange(true, std::memory_order_acq_rel)) {
+                        ready.fetch_add(1, std::memory_order_seq_cst);
+                    }
                     latched = true;
                 }
             }
         }
         if (latched) {
             Nx2PendingWake::Get().Notify();
+            VideoCommon::FrontSleep::InterruptSleeper();
         }
     }
 
@@ -766,6 +790,15 @@ private:
         s64 latched_ns{}; ///< EDEN_NX2_RELEASE_TIMES
     };
 
+    /// Under the mutex.
+    void Empty(Slot& slot) {
+        if (slot.latched.exchange(false, std::memory_order_relaxed)) {
+            ready.fetch_sub(1, std::memory_order_seq_cst);
+        }
+        slot.owner.store(nullptr, std::memory_order_relaxed);
+        count.fetch_sub(1, std::memory_order_relaxed);
+    }
+
     static bool Matches(const Slot& slot, u32 current) {
         switch (slot.operation) {
         case AcquireEqual:
@@ -781,6 +814,7 @@ private:
 
     std::mutex mutex; ///< Held to fill, empty and latch slots
     std::array<Slot, MaxWaiters> slots{};
+    std::atomic<u32> ready{}; ///< Slots latched
     std::atomic<size_t> count{};
 };
 

@@ -31,6 +31,9 @@
 // after it is too short by the fastest wake of that second (10 to 30 us is usual), never too long
 // by more than the clocks drift apart in a second. Front drains and guest threads that poll the
 // word are not in the last part.
+//
+// A second line splits the resumes over 1 ms by what the front did from the word to the resume. Two
+// channels that wait at once count the same time twice.
 namespace VideoCommon::ReleaseTimes {
 
 [[nodiscard]] inline bool Enabled() {
@@ -46,6 +49,129 @@ namespace VideoCommon::ReleaseTimes {
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+
+/// What the front does while a channel whose word landed waits. Commands is what is left.
+enum class Doing : u8 { OwnValve, Valve, Acquire, Drain, Lists, Idle, Commands, Count };
+inline constexpr size_t NumDoing = static_cast<size_t>(Doing::Count);
+inline constexpr std::array<const char*, NumDoing> DoingNames{
+    "in the channel's own valve drain", "in another channel's valve drain",
+    "in another drain for an acquire",  "in other drains",
+    "waiting for list writers",         "idle",
+    "running commands",
+};
+
+/// The front's last waits, written and read by the front alone.
+class FrontLog {
+public:
+    struct Wait {
+        s64 begin{};
+        s64 end{};
+        const void* channel{}; ///< That a drain was for, if known
+        Doing doing{};
+    };
+
+    static FrontLog& Get() {
+        static thread_local FrontLog log;
+        return log;
+    }
+
+    void Add(const Wait& wait) {
+        waits[count++ % waits.size()] = wait;
+    }
+
+    /// What the thread did from `begin` to `now`, in ns, while `owner` was ready.
+    [[nodiscard]] std::array<s64, NumDoing> Since(s64 begin, s64 now, const void* owner) const {
+        std::array<s64, NumDoing> result{};
+        s64 rest = now - begin;
+        for (size_t back = 0; back < std::min(count, waits.size()); ++back) {
+            const Wait& wait = waits[(count - 1 - back) % waits.size()];
+            if (wait.end <= begin) {
+                break;
+            }
+            const s64 time = std::min(wait.end, now) - std::max(wait.begin, begin);
+            const bool own = wait.doing == Doing::Valve && wait.channel == owner;
+            result[static_cast<size_t>(own ? Doing::OwnValve : wait.doing)] += time;
+            rest -= time;
+        }
+        result[static_cast<size_t>(Doing::Commands)] = rest;
+        return result;
+    }
+
+    /// Of the drain that Puller makes next (Valve or Acquire), else Drain.
+    Doing drain{Doing::Drain};
+    const void* channel{};
+
+private:
+    std::array<Wait, 512> waits{};
+    size_t count{};
+};
+
+/// A wait of the front, noted when it ends.
+class DoingScope {
+public:
+    explicit DoingScope(Doing doing_) : doing{doing_}, begin{Enabled() ? Now() : 0} {}
+    ~DoingScope() {
+        if (begin != 0) {
+            FrontLog& log = FrontLog::Get();
+            log.Add({begin, Now(), log.channel, doing == Doing::Drain ? log.drain : doing});
+        }
+    }
+    DoingScope(const DoingScope&) = delete;
+    DoingScope& operator=(const DoingScope&) = delete;
+
+private:
+    Doing doing;
+    s64 begin;
+};
+
+/// Names the drains inside it.
+class DrainFor {
+public:
+    DrainFor(Doing doing, const void* channel) {
+        if (Enabled()) {
+            FrontLog& log = FrontLog::Get();
+            log.drain = doing;
+            log.channel = channel;
+        }
+    }
+    ~DrainFor() {
+        if (Enabled()) {
+            FrontLog& log = FrontLog::Get();
+            log.drain = Doing::Drain;
+            log.channel = nullptr;
+        }
+    }
+    DrainFor(const DrainFor&) = delete;
+    DrainFor& operator=(const DrainFor&) = delete;
+};
+
+/// Of the resumes that took over 1 ms: ns by what the front did, and how many it did mostly that.
+struct LongResumes {
+    u64 count{};
+    std::array<u64, NumDoing> mostly{};
+    std::array<s64, NumDoing> ns{};
+
+    void Add(const std::array<s64, NumDoing>& did) {
+        ++count;
+        ++mostly[static_cast<size_t>(std::ranges::max_element(did) - did.begin())];
+        for (size_t index = 0; index < NumDoing; ++index) {
+            ns[index] += did[index];
+        }
+    }
+
+    [[nodiscard]] std::string Describe(u64 frames) const {
+        const double per_frame = 1.0 / static_cast<double>(std::max<u64>(frames, 1));
+        std::string text = fmt::format("{:.2f} a frame took over 1 ms; the front meanwhile "
+                                       "(count a frame mostly so, ms a frame)",
+                                       static_cast<double>(count) * per_frame);
+        for (size_t index = 0; index < NumDoing; ++index) {
+            text += fmt::format("{} {} {:.2f} {:.2f}", index == 0 ? ":" : ",", DoingNames[index],
+                                static_cast<double>(mostly[index]) * per_frame,
+                                static_cast<double>(ns[index]) / 1e6 * per_frame);
+        }
+        return text;
+    }
+};
 
 struct Sample {
     s64 recorded{};
@@ -144,16 +270,27 @@ public:
         }
     }
 
-    void NoteResumed(s64 waited) {
+    /// The front: `owner`, whose word landed at `landed`, goes on.
+    void NoteResumed(s64 landed, const void* owner) {
+        const s64 now = Now();
+        const s64 waited = now - landed;
+        std::array<s64, NumDoing> did{};
+        if (waited > 1'000'000) {
+            did = FrontLog::Get().Since(landed, now, owner);
+        }
         std::scoped_lock lock{mutex};
         if (measuring) {
             resumed.push_back(waited);
+            if (waited > 1'000'000) {
+                long_resumes.Add(did);
+            }
         }
     }
 
     void NoteFrame() {
         std::vector<Sample> done;
         std::vector<s64> waits;
+        LongResumes longer;
         u64 count;
         const s64 now = Now();
         {
@@ -167,6 +304,7 @@ public:
             }
             done.swap(samples);
             waits.swap(resumed);
+            longer = long_resumes;
             count = frames;
             Clear();
         }
@@ -180,6 +318,7 @@ public:
                  Describe("GPU done to word", std::move(parts.parts[2]), count),
                  static_cast<double>(waits.size()) / static_cast<double>(count),
                  Describe("word to waiter", std::move(waits), count));
+        LOG_INFO(HW_GPU, "Release times | of the resumed channels {}", longer.Describe(count));
     }
 
 private:
@@ -191,6 +330,7 @@ private:
     void Clear() {
         samples.clear();
         resumed.clear();
+        long_resumes = {};
         frames = 0;
         since = Now();
     }
@@ -199,6 +339,7 @@ private:
     std::mutex mutex;
     std::vector<Sample> samples;
     std::vector<s64> resumed;
+    LongResumes long_resumes;
     u64 frames{};
     s64 since{Now()};
     bool measuring{true};

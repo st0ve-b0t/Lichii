@@ -79,6 +79,12 @@ inline constexpr std::array ab_switches{
     VideoCommon::AbCycle::Switch{
         "EDEN_NX2_BACK_PREFETCH", &VideoCommon::BackDrawCosts::BackPrefetchSwitch,
         [] { return VideoCommon::BackDrawCosts::g_counts.draws_prefetched; }},
+    // Front. Read once a drain, and a drain that ended early leaves nothing behind but a count.
+    VideoCommon::AbCycle::Switch{"EDEN_NX2_VALVE_YIELD", &VideoCommon::ValveYieldSwitch,
+                                 [] {
+                                     return VideoCommon::g_valve_yields.load(
+                                         std::memory_order_relaxed);
+                                 }},
     // GPURender. Pipelines fill their entries with it on or off, and check them whole at each hit.
     VideoCommon::AbCycle::Switch{"EDEN_NX2_UNLENT_IMAGES_ACROSS_FRAMES",
                                  &UnlentImagesAcrossFramesSwitch,
@@ -216,6 +222,10 @@ inline constexpr const char* gpu_ab_plan =
 /// EDEN_NX2_AB_CYCLE=short: a shorter way from the host GPU being done to the releases that waited
 /// for it, on top of what the environment has on.
 inline constexpr const char* short_ab_plan = "cleanup: LATE_CLEANUP";
+
+/// EDEN_NX2_AB_CYCLE=resume: what lets a channel whose semaphore landed go on sooner, on top of
+/// what the environment has on. One switch, so there is no "all".
+inline constexpr const char* resume_ab_plan = "yield: VALVE_YIELD";
 
 /// EDEN_NX2_AB_CYCLE=draw: what makes the back's half of a draw cheaper, on top of what the
 /// environment has on.

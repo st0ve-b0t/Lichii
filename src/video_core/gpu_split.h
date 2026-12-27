@@ -1443,7 +1443,15 @@ public:
     /// Logs g_acquire_stats every 10 s (front, while they count).
     void ReportAcquire();
     /// Waits until the back executed everything sent so far.
-    void Drain(DrainSite site = DrainSite::Other);
+    void Drain(DrainSite site = DrainSite::Other) {
+        DrainUnless(site, false);
+    }
+    /// A drain nothing after it depends on (EDEN_NX2_VALVE_YIELD): false if it ended early because
+    /// a waiting channel can go on. The back then submits here once it gets here, as when the
+    /// drain had made it idle.
+    [[nodiscard]] bool DrainOrYield(DrainSite site) {
+        return DrainUnless(site, true);
+    }
     /// The ring position after the entries sent so far, for WaitUntil and Ran. The state writes
     /// gathered so far (StateWrite) are sent first.
     [[nodiscard]] u64 Position() {
@@ -2061,10 +2069,12 @@ private:
     }
     void SwitchEngine(Tegra::Engines::EngineInterface* engine);
     bool WaitFor(u64 target, DrainSite site);
+    bool DrainUnless(DrainSite site, bool may_yield);
 
     /// One step of a front wait for the back to consume `target`.
-    void Backoff(u32 spins, u64 target, bool on_engine = false);
-    void SleepForBack(u64 target, bool wait_for_idle = false, bool on_engine = false);
+    void Backoff(u32 spins, u64 target, bool on_engine = false, bool until_ready = false);
+    void SleepForBack(u64 target, bool wait_for_idle = false, bool on_engine = false,
+                      bool until_ready = false);
     /// EDEN_NX2_RENDER_WAITS_E (Fritchii 347d15c12): whether a wait at `site` reads the back's
     /// position. Game memory, the buffer cache and the lists are the back's, and what GPURender
     /// does there runs lent; acquires, fences, maps, safe reads and macro DMA flushes wait for

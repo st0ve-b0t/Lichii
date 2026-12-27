@@ -475,6 +475,7 @@ bool Puller::PendingAcquire::WaitsToReach() const {
 }
 
 bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
+    yielded = false;
     if (!pending_acquire) {
         return true;
     }
@@ -525,7 +526,28 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
     VideoCommon::Count(stats.drained);
     // The release may still be queued for the split GPU thread's back half (and the caches
     // ReadSemaphoreWord asks are its state).
-    DrainBack();
+    {
+        using VideoCommon::ReleaseTimes::Doing;
+        const VideoCommon::ReleaseTimes::DrainFor drain_for{valve ? Doing::Valve : Doing::Acquire,
+                                                            this};
+        if (valve && pending_acquire->valve_yields < VideoCommon::MaxValveYields &&
+            VideoCommon::ValveYieldSwitch().On() && !VideoCommon::g_acquire_verify) {
+            if (!VideoCommon::GpuSplit::Get().DrainOrYield(VideoCommon::DrainSite::Acquire)) {
+                // Nothing below may run: it reads what a whole drain settles.
+                if (Nx2SemaphoreWaiters::Get().Latched(this)) {
+                    VideoCommon::Count(stats.latched);
+                    return true;
+                }
+                ++pending_acquire->valve_yields;
+                pending_acquire->last_drain = std::chrono::steady_clock::now();
+                yielded = true;
+                return false;
+            }
+        } else {
+            DrainBack();
+        }
+        pending_acquire->valve_yields = 0;
+    }
     // Before the reads: the word may land in between.
     bool awaits = AwaitsLanding(dma_pusher, *pending_acquire).has_value();
     const u32 current = ReadSemaphoreWord(dma_pusher, pending_acquire->address);
@@ -803,7 +825,11 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         }
         if (!skip_not_met_drain) {
             VideoCommon::Count(stats.drained);
-            DrainBack();
+            {
+                const VideoCommon::ReleaseTimes::DrainFor drain_for{
+                    VideoCommon::ReleaseTimes::Doing::Acquire, this};
+                DrainBack();
+            }
             if (!AwaitsLanding(dma_pusher, acquire) &&
                 acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
                 PassedInMemory(dma_pusher, acquire);

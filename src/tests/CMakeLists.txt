@@ -531,6 +531,7 @@ add_executable(tests
     video_core/nx2_draw_groups.cpp
     video_core/back_draw_costs.cpp
     video_core/handle_plan.cpp
+    video_core/valve_yield.cpp
     video_core/late_read_counts.cpp
     video_core/pending_reports.cpp
     video_core/uniform_stream_reuse.cpp

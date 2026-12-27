@@ -709,6 +709,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                              : std::string_view{plan} == "gpu"     ? gpu_ab_plan
                              : std::string_view{plan} == "short"   ? short_ab_plan
                              : std::string_view{plan} == "draw"    ? draw_ab_plan
+                             : std::string_view{plan} == "resume"  ? resume_ab_plan
                                                                    : plan,
                              ab_switches,
                              ab_launch_only, base),

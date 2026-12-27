@@ -87,6 +87,7 @@ public:
         /// When an unmet poll last drained (CanResumeAcquire)
         std::chrono::steady_clock::time_point last_drain;
         bool reported; ///< The 2 s warning was logged
+        u32 valve_yields{}; ///< Drains in a row that ended early
 
         [[nodiscard]] bool Matches(u32 current) const;
         /// Whether it waits for the word to reach `value` (greater or equal).
@@ -100,6 +101,10 @@ public:
     /// Whether CanResumeAcquire last found the acquire met by a release that was sent but has yet
     /// to land (for the traces: no other thread ended the wait).
     bool met_by_sent{};
+
+    /// Whether CanResumeAcquire last ended its drain early for a channel that can go on
+    /// (EDEN_NX2_VALVE_YIELD): the caller looks at the waiting channels again.
+    bool yielded{};
 
     Puller() = default;
     /// Leaves the semaphore waiters, so a channel torn down mid-wait leaves no slot (and no host
