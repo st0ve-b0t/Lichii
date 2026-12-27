@@ -3623,6 +3623,32 @@ void BufferCache<P>::BindHostDrawIndirectBuffers() {
 }
 
 template <class P>
+void BufferCache<P>::PrefetchGraphicsUniforms(u32 stages) const {
+    // The first lines of what BindHostGraphicsUniformBuffers will copy: the CPU sees the rest of
+    // a copy coming by itself.
+    constexpr u32 MaxBytes = 256;
+    for (; stages != 0; stages &= stages - 1) {
+        const size_t stage = static_cast<size_t>(std::countr_zero(stages));
+        for (u32 mask = channel_state->enabled_uniform_buffer_masks[stage]; mask != 0;
+             mask &= mask - 1) {
+            const u32 index = static_cast<u32>(std::countr_zero(mask));
+            const Binding& binding = channel_state->uniform_buffers[stage][index];
+            const u32 size =
+                (std::min)(binding.size, (*channel_state->uniform_buffer_sizes)[stage][index]);
+            if (size == 0 || size > channel_state->uniform_buffer_skip_cache_size ||
+                (track_deferred_keep &&
+                 deferred_keep.Holds(stage, index, binding.device_addr, size))) {
+                continue;
+            }
+            if (const u8* const data =
+                    device_memory.template GetPointer<u8>(binding.device_addr)) {
+                BackDrawCosts::PrefetchToRead(data, (std::min)(size, MaxBytes));
+            }
+        }
+    }
+}
+
+template <class P>
 void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
     u32 dirty = ~0U;
     if constexpr (HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS) {
@@ -4081,6 +4107,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 u64 chunk_hash = 0;
                 bool has_chunk_hash = false;
                 const u64 buf_creation_id = buffer.getCreationId();
+                BankCheck check{};
                 if (!may_be_gpu_modified && !Nx2Perf::Verify()) {
                     const bool cpu_mod = memory_tracker.IsRegionCpuModified(sub_begin, chunk);
                     auto it = !cpu_mod ? native_indirect_hashes.find(sub_begin)
@@ -4088,11 +4115,30 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                     const bool entry_matches =
                         it != native_indirect_hashes.end() && it->second.size == chunk &&
                         it->second.creation_id == buf_creation_id;
-                    if (const u8* const direct = device_memory.GetSpan(sub_begin, chunk)) {
+                    // The entry says the host buffer had these bytes, and every later upload into
+                    // it left the pages guarded again. With skip_cpu_inner_invalidation the
+                    // back's own writes don't reach the tracker.
+                    const bool guard = BackDrawCosts::BankGuardSwitch().On() && entry_matches &&
+                                       !Settings::SkipCpuInnerInvalidation();
+                    const bool guarded = guard && memory_tracker.IsRegionGuarded(sub_begin, chunk);
+                    if (guard && it->second.check.Skips(frame_tick, guarded)) {
+                        hash_unchanged = true;
+                        ++BackDrawCosts::g_counts.banks_guarded;
+                    } else if (const u8* const direct = device_memory.GetSpan(sub_begin, chunk)) {
                         chunk_hash = hash_bytes(direct, chunk);
                         has_chunk_hash = true;
+                        ++BackDrawCosts::g_counts.banks_hashed;
                         if (entry_matches && it->second.hash == chunk_hash) {
                             hash_unchanged = true;
+                        }
+                        if (guard) {
+                            if (it->second.check.Hashed(sub_begin, frame_tick, !hash_unchanged,
+                                                        guarded)) {
+                                ++BackDrawCosts::g_counts.banks_distrusted;
+                            }
+                        }
+                        if (entry_matches) {
+                            check = it->second.check;
                         }
                     }
                 }
@@ -4113,6 +4159,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                             .size = chunk,
                             .hash = chunk_hash,
                             .creation_id = buf_creation_id,
+                            .check = check,
                         };
                     }
                 }

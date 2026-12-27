@@ -12,6 +12,7 @@
 
 #include <boost/container/small_vector.hpp>
 
+#include "video_core/buffer_cache/back_draw_costs.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
 #include "video_core/buffer_cache/texel_view_cache.h"
@@ -482,6 +483,15 @@ public:
         const u32 res_off = pad != 0 ? 0u : off;
         inline_ring_write += needed;
         return {render_inline_ring.get() + res_off, res_off};
+    }
+
+    /// Asks the CPU for the lines the next AllocRenderInline calls will give.
+    void PrefetchRenderInline(u32 bytes) const noexcept {
+        if (render_inline_ring) {
+            const u32 off = static_cast<u32>(inline_ring_write & (RenderInlineRingBytes - 1));
+            VideoCommon::BackDrawCosts::PrefetchToWrite(
+                render_inline_ring.get() + off, (std::min<u64>)(bytes, RenderInlineRingBytes - off));
+        }
     }
 
     [[nodiscard]] u64 InlineRingWritePos() const noexcept {

@@ -25,6 +25,7 @@
 #include "video_core/buffer_cache/command_arena.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/evicted_pointer_slots.h"
+#include "video_core/handle_plan.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/pipeline_build.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -873,6 +874,8 @@ private:
     boost::container::small_vector<u8, 32> texture_is_storage_ptr;
     std::array<u32, NUM_STAGES> stage_texture_ptr_base{};
     bool any_texture_is_storage_ptr{false};
+    /// By stage and handle program (EDEN_NX2_HANDLE_PLANS).
+    std::array<std::vector<VideoCommon::HandlePlan>, NUM_STAGES> handle_plans;
     mutable bool built_cached{false};
 
     std::optional<PipelineBuild> build;

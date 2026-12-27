@@ -59,6 +59,58 @@ namespace BackDrawCosts {
     return value;
 }
 
+/// EDEN_NX2_BANK_GUARD=1: a native program's 64 KiB constant bank is hashed in the frames BankCheck
+/// says, not in every one, while the memory tracker guards each of its pages. Off, every such bank
+/// a frame binds is read whole once a frame (Ocarina of Time: about 5 KiB for each draw).
+[[nodiscard]] inline LiveSwitch& BankGuardSwitch() {
+    static LiveSwitch value{"EDEN_NX2_BANK_GUARD"};
+    return value;
+}
+
+/// EDEN_NX2_HANDLE_PLANS=1: a pipeline's texture handle programs run as the few steps they come to
+/// (handle_plan.h), instead of one operation of their stack code after another.
+[[nodiscard]] inline LiveSwitch& HandlePlansSwitch() {
+    static LiveSwitch value{"EDEN_NX2_HANDLE_PLANS"};
+    return value;
+}
+
+/// EDEN_NX2_BACK_PREFETCH=1: the back asks for the memory an unlent draw is about to fill or copy
+/// (packet, inline ring, uniform data) when it starts the draw. Only a hint to the CPU.
+[[nodiscard]] inline LiveSwitch& BackPrefetchSwitch() {
+    static LiveSwitch value{"EDEN_NX2_BACK_PREFETCH"};
+    return value;
+}
+
+/// Asks for the lines of [data, data + size) to be written soon.
+inline void PrefetchToWrite(const void* data, size_t size) noexcept {
+    constexpr size_t Line = 64;
+    const char* const begin = static_cast<const char*>(data);
+    for (size_t at = 0; at < size; at += Line) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        // __builtin_prefetch only gives this where the build targets a CPU known to have it. The
+        // others take it as a no-op.
+        __asm__ volatile("prefetchw %0" : : "m"(begin[at]));
+#elif defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(begin + at, 1);
+#else
+        static_cast<void>(begin);
+#endif
+    }
+}
+
+/// Asks for the lines of [data, data + size) to be read soon.
+inline void PrefetchToRead(const void* data, size_t size) noexcept {
+    constexpr size_t Line = 64;
+    const char* const begin = static_cast<const char*>(data);
+    for (size_t at = 0; at < size; at += Line) {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(begin + at, 0);
+#else
+        static_cast<void>(begin);
+#endif
+    }
+}
+
 /// Written and read by the thread that owns the buffer cache (the back).
 struct Counts {
     u64 draws{};
@@ -78,6 +130,11 @@ struct Counts {
     u64 flush_checks_gpu_written{}; ///< on pages the GPU may have written
     u64 macro_reads{};              ///< by macros on the back; their checks are counted above too
     u64 macro_reads_gpu_written{};
+    u64 banks_hashed{};     ///< EDEN_NX2_BANK_GUARD: bank parts read whole
+    u64 banks_guarded{};    ///< ...and those the tracker answered for
+    u64 banks_distrusted{}; ///< ...and those that changed from one guarded check to the next
+    u64 handles_planned{};  ///< EDEN_NX2_HANDLE_PLANS
+    u64 draws_prefetched{}; ///< EDEN_NX2_BACK_PREFETCH
     u64 window_start{};
 };
 inline Counts g_counts;
@@ -126,6 +183,31 @@ public:
 private:
     std::array<u32, NumStages> clean{};
     std::array<std::array<std::pair<DAddr, u32>, NumSlots>, NumStages> ranges{};
+};
+
+/// When to hash a native bank again (EDEN_NX2_BANK_GUARD). `guarded`: the memory tracker has every
+/// page of it clean and protected for itself (MemoryTracker::IsRegionGuarded), so a write since the
+/// host buffer got the pages would have marked one. Such a bank is still hashed every 5 to 12
+/// frames, not all of them in the same one. Once one changes from a guarded check to the next, it
+/// is hashed every frame for good: most likely a write the tracker did not see, or a bank written
+/// too often to gain.
+struct BankCheck {
+    u64 next{};
+    bool guarded{};
+    bool distrusted{};
+
+    [[nodiscard]] bool Skips(u64 frame, bool guarded_now) const noexcept {
+        return guarded && guarded_now && !distrusted && frame < next;
+    }
+
+    /// Hashed in `frame`. Returns true if that ended the trust in the tracker.
+    bool Hashed(DAddr address, u64 frame, bool changed, bool guarded_now) noexcept {
+        const bool ends = changed && guarded && guarded_now && !distrusted;
+        distrusted |= ends;
+        guarded = guarded_now;
+        next = frame + 5 + (((address >> 8) * 0x9E3779B97F4A7C15ULL) >> 61);
+        return ends;
+    }
 };
 
 /// The pages right after [address, address + size), up to `buffer_end`, that `takes` returns true

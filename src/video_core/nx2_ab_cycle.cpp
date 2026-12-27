@@ -138,7 +138,7 @@ void ForEachPart(std::string_view text, char separator, Function&& function) {
 } // Anonymous namespace
 
 Plan ParsePlan(std::string_view text, std::span<const Switch> switches,
-               std::span<const LaunchOnly> launch_only, u32 base) {
+               std::span<const LaunchOnly> launch_only, u64 base) {
     Plan plan;
     plan.configurations.push_back({base == 0 ? "off" : "baseline", base});
     ForEachPart(text, ',', [&](std::string_view part) {
@@ -154,7 +154,7 @@ Plan ParsePlan(std::string_view text, std::span<const Switch> switches,
         ForEachPart(part, '+', [&](std::string_view name) {
             const size_t index = FindName(switches, name);
             if (index < switches.size()) {
-                configuration.on |= 1U << index;
+                configuration.on |= u64{1} << index;
                 return;
             }
             usable = false;
@@ -175,7 +175,7 @@ Plan ParsePlan(std::string_view text, std::span<const Switch> switches,
             if (((configuration.on >> index) & 1) == 0 || needs == nullptr) {
                 continue;
             }
-            const u32 bit = 1U << FindName(switches, needs);
+            const u64 bit = u64{1} << FindName(switches, needs);
             if ((configuration.on & bit) == 0) {
                 configuration.on |= bit;
                 plan.notes.push_back(fmt::format("\"{}\" also turns on {}, which {} needs",
@@ -602,7 +602,7 @@ double Cycle::Seconds(u64 ns) const {
     return static_cast<double>(ns - first_ns) / 1e9;
 }
 
-std::optional<u32> Cycle::Frame(const Sample& sample) {
+std::optional<u64> Cycle::Frame(const Sample& sample) {
     if (first_ns == 0) {
         first_ns = sample.present_ns;
     }
@@ -740,7 +740,7 @@ bool Cycle::EndSlice() {
     return same_scene;
 }
 
-u32 Cycle::Begin(size_t configuration_, const Sample& sample) {
+u64 Cycle::Begin(size_t configuration_, const Sample& sample) {
     configuration = configuration_;
     slice_start_ns = sample.present_ns;
     slice_seconds = std::max(options.slice * schedule.Length(), 2.0 * options.warmup);
@@ -760,7 +760,7 @@ std::vector<u64> Cycle::ReadWork() const {
 bool Cycle::Uses(std::string_view name) const {
     const size_t index = FindName(switches, name);
     return std::ranges::any_of(plan.configurations, [index](const Configuration& configuration) {
-        return ((u64{configuration.on} >> index) & 1) != 0;
+        return ((configuration.on >> index) & 1) != 0;
     });
 }
 

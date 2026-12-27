@@ -59,6 +59,31 @@ public:
         });
     }
 
+    /// True when the tracker itself protects every page of the region and has none of them as
+    /// CPU modified, not even by a cached write: the CPU can't have written it since it was
+    /// uploaded without the tracker hearing of it. False for a region of more than one manager.
+    [[nodiscard]] bool IsRegionGuarded(VAddr query_cpu_addr, u64 query_size) const noexcept {
+        if (query_size == 0) {
+            return false;
+        }
+        const size_t page = query_cpu_addr >> HIGHER_PAGE_BITS;
+        if (page != ((query_cpu_addr + query_size - 1) >> HIGHER_PAGE_BITS) ||
+            page >= NUM_HIGH_PAGES || top_tier[page] == nullptr) {
+            return false;
+        }
+        const u64 begin = query_cpu_addr & HIGHER_PAGE_MASK;
+        const u64 end = begin + query_size;
+        for (u64 at = begin; at < end;) {
+            const u64 word_end = (at / BYTES_PER_WORD + 1) * BYTES_PER_WORD;
+            const u64 part_end = (std::min)(end, word_end);
+            if (!top_tier[page]->IsSingleWordClean(at, part_end - at)) {
+                return false;
+            }
+            at = part_end;
+        }
+        return true;
+    }
+
     /// Returns true if a region has been modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr query_cpu_addr, u64 query_size) noexcept {
         return IteratePages<false>(query_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {

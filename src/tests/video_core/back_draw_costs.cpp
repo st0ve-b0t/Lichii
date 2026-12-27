@@ -62,3 +62,33 @@ TEST_CASE("An upload takes along the written pages right after it",
     // Nor without a limit.
     CHECK(VideoCommon::UploadRunPages(0x2000, 0x10, 0x1000000, [](DAddr) { return true; }) == 16);
 }
+
+TEST_CASE("A guarded bank is hashed every few frames", "[video_core][back_draw_costs]") {
+    std::set<u64> gaps;
+    for (u64 bank = 0; bank < 64; ++bank) {
+        const DAddr address = 0x4000000 + bank * 0x10000;
+        VideoCommon::BankCheck check;
+        CHECK_FALSE(check.Skips(10, true));
+        // The tracker got the pages with the upload after the first hash: that one is no base.
+        check.Hashed(address, 10, true, false);
+        CHECK_FALSE(check.Skips(11, true));
+        CHECK_FALSE(check.Hashed(address, 11, false, true));
+        CHECK_FALSE(check.Skips(12, false));
+        u64 frame = 12;
+        while (check.Skips(frame, true)) {
+            ++frame;
+        }
+        CHECK(frame - 11 >= 5);
+        CHECK(frame - 11 <= 12);
+        gaps.insert(frame - 11);
+        // Unguarded in between, a change is no surprise.
+        CHECK_FALSE(check.Hashed(address, frame, true, false));
+        CHECK_FALSE(check.Hashed(address, frame + 1, true, true));
+        // A change from one guarded check to the next: never skipped again.
+        CHECK(check.Hashed(address, frame + 2, true, true));
+        CHECK_FALSE(check.Skips(frame + 3, true));
+        CHECK_FALSE(check.Hashed(address, frame + 3, false, true));
+        CHECK_FALSE(check.Skips(frame + 4, true));
+    }
+    CHECK(gaps.size() > 3);
+}

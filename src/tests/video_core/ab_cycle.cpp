@@ -21,17 +21,17 @@ using Catch::Approx;
 
 namespace {
 
-u32 Bit(std::string_view name) {
+u64 Bit(std::string_view name) {
     for (size_t index = 0; index < Vulkan::ab_switches.size(); ++index) {
         if (Vulkan::ab_switches[index].name == name) {
-            return 1U << index;
+            return u64{1} << index;
         }
     }
     FAIL("no switch " << name);
     return 0;
 }
 
-Plan Parse(std::string_view text, u32 base = 0) {
+Plan Parse(std::string_view text, u64 base = 0) {
     return ParsePlan(text, Vulkan::ab_switches, Vulkan::ab_launch_only, base);
 }
 
@@ -154,7 +154,7 @@ enum class Flip { Never, Real, WithoutDropping, WithoutPlaying };
 std::vector<Bound> RunDraws(Flip flip, bool profile) {
     const RestoreSwitches restore;
     std::mt19937 random{7};
-    const auto set = [](u32 on) {
+    const auto set = [](u64 on) {
         for (size_t index = 0; index < Vulkan::ab_switches.size(); ++index) {
             Vulkan::ab_switches[index].get().Set(((on >> index) & 1) != 0);
         }
@@ -164,7 +164,7 @@ std::vector<Bound> RunDraws(Flip flip, bool profile) {
     u64 epoch = 1;
     for (int draw = 0; draw < 20000; ++draw) {
         const u32 what = random();
-        const u32 on = random() & ((1U << Vulkan::ab_switches.size()) - 1);
+        const u64 on = ((u64{random()} << 32) | random()) & ((u64{1} << Vulkan::ab_switches.size()) - 1);
         if (what % 13 == 0 && flip != Flip::Never) {
             if (flip != Flip::WithoutPlaying) {
                 machine.Play();
@@ -275,7 +275,7 @@ struct Game {
     double drift{};
     double now{1.0};
     u64 draws{2220};
-    u32 on{};
+    u64 on{};
     u32 flips{};
     Sample sample{};
     Cycle cycle;
@@ -318,15 +318,15 @@ TEST_CASE("AbCycle: a flip sets every switch and ends the keeps", "[video_core]"
     const RestoreSwitches restore;
     VideoCommon::DeferredUniformKeep uniforms;
     VideoCommon::RecordedVertexInput vertex_input;
-    const u32 every = (1U << Vulkan::ab_switches.size()) - 1;
+    const u64 every = (u64{1} << Vulkan::ab_switches.size()) - 1;
     // None, each alone, all but each, and all: every subset would be millions.
-    std::vector<u32> sets{0};
+    std::vector<u64> sets{0};
     for (size_t index = 0; index < Vulkan::ab_switches.size(); ++index) {
-        sets.push_back(1U << index);
-        sets.push_back(every & ~(1U << index));
+        sets.push_back(u64{1} << index);
+        sets.push_back(every & ~(u64{1} << index));
     }
     sets.push_back(every);
-    for (const u32 on : sets) {
+    for (const u64 on : sets) {
         uniforms.Copied(1, 2, 0x1000, 0x100);
         vertex_input.Record({}, 5);
         const u64 syncs = VideoCommon::Nx2FastDraw::SyncSerial();
@@ -342,9 +342,9 @@ TEST_CASE("AbCycle: a flip sets every switch and ends the keeps", "[video_core]"
 }
 
 TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[video_core]") {
-    const u32 zpass = Bit("EDEN_NX2_ZPASS_KEEPS");
-    const u32 uniform = Bit("EDEN_NX2_BACK_UNIFORM_KEEP");
-    const u32 uploads = Bit("EDEN_NX2_UPLOAD_RUNS");
+    const u64 zpass = Bit("EDEN_NX2_ZPASS_KEEPS");
+    const u64 uniform = Bit("EDEN_NX2_BACK_UNIFORM_KEEP");
+    const u64 uploads = Bit("EDEN_NX2_UPLOAD_RUNS");
 
     const Plan plan = Parse(" ZPASS_KEEPS , both: EDEN_NX2_ZPASS_KEEPS+UPLOAD_RUNS,"
                             "BACK_UNIFORM_KEEP,,SUBMIT_THREAD,NO_SUCH,again:ZPASS_KEEPS");
@@ -375,7 +375,7 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     const Plan every = Parse(Vulkan::default_ab_plan);
     CHECK(every.notes.empty());
     REQUIRE(every.configurations.size() == 4);
-    const u32 all = every.configurations.back().on;
+    const u64 all = every.configurations.back().on;
     CHECK(every.configurations.back().name == "all");
     for (size_t index = 1; index < 3; ++index) {
         CHECK((all & every.configurations[index].on) == every.configurations[index].on);
@@ -389,7 +389,7 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     const Plan render = Parse(Vulkan::render_ab_plan);
     CHECK(render.notes.empty());
     REQUIRE(render.configurations.size() == 7);
-    u32 groups = 0;
+    u64 groups = 0;
     for (size_t index = 1; index + 1 < render.configurations.size(); ++index) {
         groups |= render.configurations[index].on;
     }
@@ -399,9 +399,9 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(next.notes.empty());
     REQUIRE(next.configurations.size() == 5);
     CHECK(next.configurations[0].on == groups);
-    u32 further = groups;
+    u64 further = groups;
     for (size_t index = 1; index < 4; ++index) {
-        const u32 on = next.configurations[index].on;
+        const u64 on = next.configurations[index].on;
         CHECK((on & groups) == groups);
         CHECK(std::popcount(on ^ groups) == 1);
         further |= on;
@@ -412,6 +412,16 @@ TEST_CASE("AbCycle: the plan names switches and leaves out what can't flip", "[v
     CHECK(shorter.notes.empty());
     REQUIRE(shorter.configurations.size() == 2);
     CHECK(shorter.configurations[1].on == Bit("EDEN_NX2_LATE_CLEANUP"));
+    // What makes a draw cheaper on GPUBack: one switch each, then all.
+    const Plan draw = Parse(Vulkan::draw_ab_plan, groups);
+    CHECK(draw.notes.empty());
+    REQUIRE(draw.configurations.size() == 5);
+    for (size_t index = 1; index < 4; ++index) {
+        CHECK(std::popcount(draw.configurations[index].on ^ groups) == 1);
+    }
+    CHECK(draw.configurations.back().on ==
+          (groups | Bit("EDEN_NX2_BANK_GUARD") | Bit("EDEN_NX2_HANDLE_PLANS") |
+           Bit("EDEN_NX2_BACK_PREFETCH")));
     // What takes work off the host GPU: "batch" is every switch.
     const Plan gpu = Parse(Vulkan::gpu_ab_plan);
     CHECK(gpu.notes.empty());
@@ -615,7 +625,7 @@ TEST_CASE("AbCycle: it waits for the spot and starts over in another", "[video_c
 
 TEST_CASE("AbCycle: a setting that stutters is not called faster", "[video_core]") {
     Game game{"UPLOAD_RUNS,UNLENT_DYNAMIC_SKIP"};
-    const u32 uploads = Bit("EDEN_NX2_UPLOAD_RUNS");
+    const u64 uploads = Bit("EDEN_NX2_UPLOAD_RUNS");
     game.savings = {{uploads, 0.4}, {Bit("EDEN_NX2_UNLENT_DYNAMIC_SKIP"), 0.4}};
     game.hitching = uploads;
     game.Run(420.0);
@@ -771,7 +781,7 @@ TEST_CASE("AbCycle: where the back ran is counted by setting, without the warm-u
 
 TEST_CASE("AbCycle: the end of a cycle puts the switches back", "[video_core]") {
     const RestoreSwitches restore;
-    const u32 base = Bit("EDEN_NX2_UPLOAD_RUNS");
+    const u64 base = Bit("EDEN_NX2_UPLOAD_RUNS");
     {
         const Cycle cycle{Parse("ZPASS_KEEPS", base), Vulkan::ab_switches, {},
                           [](const std::string&) {}};

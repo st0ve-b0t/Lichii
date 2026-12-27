@@ -33,6 +33,7 @@
 //                                   (Vulkan::groups_ab_plan)
 //   EDEN_NX2_AB_CYCLE=gpu           what takes work off the host GPU (Vulkan::gpu_ab_plan)
 //   EDEN_NX2_AB_CYCLE=short         what lands releases sooner (Vulkan::short_ab_plan)
+//   EDEN_NX2_AB_CYCLE=draw          what makes a draw cheaper on GPUBack (Vulkan::draw_ab_plan)
 //   EDEN_NX2_AB_CYCLE=A,B+C,x:D+E   configurations by switch name (EDEN_NX2_ may be left out),
 //                                   "+" joins switches, "x:" names a configuration
 //   EDEN_NX2_AB_CYCLE_DELAY         seconds before it looks for a steady scene (20)
@@ -60,7 +61,7 @@ struct LaunchOnly {
 
 struct Configuration {
     std::string name;
-    u32 on{}; ///< by index in the switch list
+    u64 on{}; ///< by index in the switch list
 };
 
 struct Plan {
@@ -70,7 +71,7 @@ struct Plan {
 
 /// `base`: the switches on in every configuration.
 [[nodiscard]] Plan ParsePlan(std::string_view text, std::span<const Switch> switches,
-                             std::span<const LaunchOnly> launch_only, u32 base);
+                             std::span<const LaunchOnly> launch_only, u64 base);
 
 /// The order of the slices: the baseline before every two others, which come in rounds, each round
 /// holding every configuration once in an order of its own. The same in every run.
@@ -204,7 +205,7 @@ public:
 
     /// Once a frame. Returns the switches to turn on when they have to change now: the caller sets
     /// them where nothing runs that reads them, and calls Flipped there.
-    [[nodiscard]] std::optional<u32> Frame(const Sample& sample);
+    [[nodiscard]] std::optional<u64> Frame(const Sample& sample);
     void Flipped();
     /// Whether any setting turns `name` on.
     [[nodiscard]] bool Uses(std::string_view name) const;
@@ -222,7 +223,7 @@ private:
     [[nodiscard]] bool Steady(const Sample& sample);
     /// Ends the slice, returns whether the scene is still the same.
     [[nodiscard]] bool EndSlice();
-    [[nodiscard]] u32 Begin(size_t configuration, const Sample& sample);
+    [[nodiscard]] u64 Begin(size_t configuration, const Sample& sample);
     void LogSlices();
     [[nodiscard]] std::vector<u64> ReadWork() const;
     void ReportWork();
