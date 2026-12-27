@@ -286,7 +286,10 @@ TEST_CASE("Nx2RenderFollower: joined packets through a small ring keep their ord
     for (u64 i = 0; i < Packets; ++i) {
         const auto play = [&next, &wrong, i] { wrong += next++ != i ? 1 : 0; };
         if (i % 7 == 3) {
-            follower.PostJoined(i, [play, fill = std::array<u64, 9>{}] { play(); });
+            follower.PostJoined(i, [play, fill = std::array<u64, 9>{}] {
+                static_cast<void>(fill); // Too large for the packet itself.
+                play();
+            });
         } else if (i % 3 != 0) {
             follower.PostJoined(i, play);
         } else {
