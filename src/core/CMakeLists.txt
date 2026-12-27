@@ -51,6 +51,9 @@ add_library(core STATIC
     debugger/nx2_bug_bundle.cpp
     debugger/nx2_bug_bundle.h
     debugger/nx2_bug_bundle_order.h
+    debugger/nx2_autopilot.cpp
+    debugger/nx2_autopilot.h
+    debugger/nx2_autopilot_service.cpp
     debugger/nx2_debug_server.cpp
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp

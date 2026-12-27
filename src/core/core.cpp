@@ -25,6 +25,7 @@
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
 #include "common/nx2_activity.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/nx2_sampler.h"
 #include "common/adpf.h"
 #include "common/scope_exit.h"
@@ -39,6 +40,7 @@
 #include "core/core_timing.h"
 #include "core/cpu_manager.h"
 #include "core/debugger/debugger.h"
+#include "core/debugger/nx2_autopilot.h"
 #include "core/debugger/nx2_debug_tools.h"
 #include "core/debugger/nx2_report_text.h"
 #include "core/debugger/nx2_session_use.h"
@@ -106,6 +108,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_stutter_trace.h"
+#include "video_core/nx2_timed_test.h"
 #include "video_core/renderer_base.h"
 #include "video_core/video_core.h"
 
@@ -122,6 +125,21 @@ namespace {
 /// mutex the present numbers and their times have the same order.
 std::mutex g_present_mutex;
 u64 g_present_session = 1;
+
+/// EDEN_NX2_TIMED_TEST. Both graphics paths present through RecordGuestPresent, so it times them alike.
+void TimePresent(u64 present_ns) {
+    static const double seconds = VideoCommon::Nx2TimedTest::Asked();
+    // With an autopilot there is nothing to measure on the way to the spot.
+    if (seconds <= 0.0 || (Common::Autopilot::On() &&
+                           !Common::Autopilot::g_arrived.load(std::memory_order_acquire))) {
+        return;
+    }
+    static std::mutex mutex;
+    std::scoped_lock lock{mutex};
+    static VideoCommon::Nx2TimedTest test{
+        seconds, [](const std::string& line) { LOG_INFO(Core, "Timed test | {}", line); }};
+    test.Frame(present_ns, Common::Autopilot::g_draws.load(std::memory_order_relaxed));
+}
 
 u64 SteadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -166,6 +184,7 @@ void RecordGuestPresent() {
         g_nx2_present_count.store(present.count, std::memory_order_relaxed);
     }
     Common::Nx2Activity::NoteGuestPresent(present_ns);
+    TimePresent(present_ns);
     if (const auto hook = g_nx2_present_hook.load(std::memory_order_acquire)) {
         hook(present);
     }
@@ -607,6 +626,13 @@ struct System::Impl {
             return SystemResultStatus::ErrorSystemFiles;
         }
 
+        // The saves are a copy that the next run deletes, so nobody may start to play here.
+        if (static bool booted{}; Common::Autopilot::On() && std::exchange(booted, true)) {
+            LOG_ERROR(Core, "Autopilot | REFUSED: this Lichii was started for one autopilot run. "
+                            "Close it and start Lichii normally to play");
+            return SystemResultStatus::ErrorUnknown;
+        }
+
         VideoCommon::StutterTrace::BootMarker("boot_start");
         EnsureFilesystem();
         if (params.launch_type == Service::AM::LaunchType::FrontendInitiated) {
@@ -829,6 +855,7 @@ struct System::Impl {
         }
         VideoCore::Nx2Debug::BeginSession();
         debug_service = Nx2Debug::MaybeStartService(system, name, params.program_id);
+        autopilot = Autopilot::MaybeStartService(system, params.program_id);
         Nx2Sampler::StartFromEnvironment();
         Network::LogSelectedNetworkInterface();
         return SystemResultStatus::Success;
@@ -845,6 +872,7 @@ struct System::Impl {
         Nx2Debug::SessionUse::BeginTeardown();
         VideoCore::Nx2Debug::EndSession();
         debug_service.reset();
+        autopilot.reset();
         SetShuttingDown(true);
         Common::ADPF::Shutdown();
 
@@ -1064,6 +1092,8 @@ struct System::Impl {
     bool nvdec_active : 1 = false;
     /// EDEN_NX2_DEBUG_SERVER; the last member, so it stops before anything it reads goes away.
     std::unique_ptr<Nx2Debug::Service> debug_service;
+    /// EDEN_NX2_AUTOPILOT; it stops before anything it reads goes away too.
+    std::unique_ptr<Autopilot::Service> autopilot;
 
     void EnsureGeneralChannelInitialized(System& system) {
         if (!general_channel_event) {
