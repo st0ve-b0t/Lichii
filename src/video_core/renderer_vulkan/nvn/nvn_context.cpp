@@ -228,6 +228,9 @@ Context::Impl::Impl(const Device& device_, std::mutex& submit_mutex_,
                                 "over the budget they stay device-local, host memory last");
     }
     importer.emplace(device, vma.get());
+    if (const char* value = std::getenv("EDEN_NX2_NVN_DOWNLOAD_REUSE_MIB")) {
+        download_reuse_bytes = std::strtoull(value, nullptr, 10) << 20;
+    }
     if (device.IsBufferDeviceAddressSupported() && device.IsShaderInt64Supported()) {
         pool_usage = POOL_BUFFER_USAGE_ADDRESSABLE;
     }
@@ -855,6 +858,7 @@ Context::Impl::~Impl() {
         gpu_profiler.reset();
     }
     queues.clear();
+    guest_landing.reset();
     importer.reset();
     present_scratch = {};
     mirror_merge_stats = {};
@@ -1162,9 +1166,10 @@ void Context::Impl::Dispatch(Command& command) {
                     VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
                     Common::HostMemory* const backing =
                         memory ? memory->HostMemoryBacking() : nullptr;
-                    const char* const off = std::getenv("EDEN_NX2_NVN_NO_UDMABUF");
+                    // Slower than mirrors on a card with its own memory.
+                    const char* const pools = std::getenv("EDEN_NX2_NVN_UDMABUF_POOLS");
                     std::string file_error = "not tried";
-                    if (backing != nullptr && (off == nullptr || off[0] == '0') &&
+                    if (backing != nullptr && pools != nullptr && pools[0] != '0' &&
                         impl.importer->UseGuestFile(*backing, file_error)) {
                         LOG_INFO(Render_Vulkan,
                                  "[nvn] host import rejected for shared guest RAM ({}, {}); "
@@ -1178,6 +1183,10 @@ void Context::Impl::Dispatch(Command& command) {
                                  "udmabuf: {}); disabling host import and backing CPU pools on "
                                  "demand",
                                  probe_error, static_cast<int>(probe_result), file_error);
+                        const char* const landing = std::getenv("EDEN_NX2_NVN_GPU_LANDING");
+                        if (landing == nullptr || landing[0] != '0') {
+                            impl.guest_landing.emplace(impl.device, impl.vma.get());
+                        }
                     }
                 }
             }
@@ -1673,7 +1682,7 @@ void Context::Impl::ReleaseFlight(InFlight& flight, bool gpu_complete) {
     }
     mark(3);
     if (gpu_complete && flight.download && !device_lost.load(std::memory_order_acquire) &&
-        flight.download.Mapped().size() <= (u64{16} << 20)) {
+        flight.download.Mapped().size() <= download_reuse_bytes) {
         std::scoped_lock lock{download_cache_mutex};
         for (auto& slot : download_cache) {
             if (!slot) {
@@ -1844,14 +1853,18 @@ void Context::Impl::CompleteMain() {
         flight->line_merges.clear();
         mark_landing(1);
 
-        if (flight->download && !flight->readbacks.empty() &&
-            !device_lost.load(std::memory_order_acquire)) {
-            flight->download.Invalidate();
-            const std::span<const u8> mapped = flight->download.Mapped();
+        if (!flight->readbacks.empty() && !device_lost.load(std::memory_order_acquire)) {
+            std::span<const u8> mapped;
+            if (flight->download) {
+                flight->download.Invalidate();
+                mapped = flight->download.Mapped();
+            }
             VC::GuestMemory* memory = guest.load(std::memory_order_acquire);
             for (const InFlight::Readback& readback : flight->readbacks) {
                 const u8* source = mapped.data() + readback.download_offset;
-                if (readback.row_count > 0 && readback.row_bytes > 0) {
+                if (readback.landed_by_gpu) {
+                    // The GPU copied it to guest memory at the end of the submission.
+                } else if (readback.row_count > 0 && readback.row_bytes > 0) {
                     for (u32 row = 0; row < readback.row_count; ++row) {
                         const u64 rel = static_cast<u64>(row) * readback.row_stride;
                         const u64 len = (std::min)(readback.row_bytes, readback.size - rel);
