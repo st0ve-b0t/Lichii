@@ -1066,6 +1066,10 @@ std::atomic<int> g_guest_file{-1}; ///< The newest guest memory's
 
 class HostMemory::Impl {
 public:
+    int File() const noexcept {
+        return fd;
+    }
+
     explicit Impl(size_t backing_size_, size_t virtual_size_)
         : backing_size{backing_size_}
         , virtual_size{virtual_size_}
@@ -1126,7 +1130,12 @@ public:
             unlink(template_path);
         }
 #else
+#if defined(LICHII_ENABLE_VTX_HLE) && defined(MFD_ALLOW_SEALING)
+        // udmabuf (nvn_guest_landing.cpp) only takes files that can't shrink.
+        fd = memfd_create("HostMemory", MFD_ALLOW_SEALING);
+#else
         fd = memfd_create("HostMemory", 0);
+#endif
 #endif
         // Fastmem aliases must share a valid, sized backing object. A private anonymous
         // backing cannot be mirrored through Map(). Let HostMemory use its non-fastmem
@@ -1147,6 +1156,11 @@ public:
             LOG_WARNING(Common_Memory, "ftruncate: {} (likely out-of-memory)", strerror(errno));
             return false;
         }
+#if defined(LICHII_ENABLE_VTX_HLE) && defined(MFD_ALLOW_SEALING) && defined(F_SEAL_SHRINK)
+        if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+            LOG_WARNING(Common_Memory, "F_SEAL_SHRINK: {}", strerror(errno));
+        }
+#endif
         backing_base = static_cast<u8*>(mmap(nullptr, backing_size, PROT_READ | PROT_WRITE,
                                              MAP_SHARED | MAP_NOCORE, fd, 0));
         if (backing_base == MAP_FAILED) {
@@ -1820,6 +1834,14 @@ void HostMemory::UnpinHostRange(const void* host, size_t length) {
             granules[i].fetch_and(static_cast<u8>(~GranulePinned), std::memory_order_release);
         }
     }
+#endif
+}
+
+int HostMemory::BackingFile() const noexcept {
+#ifdef __linux__
+    return impl ? impl->File() : -1;
+#else
+    return -1;
 #endif
 }
 #endif

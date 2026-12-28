@@ -855,6 +855,7 @@ Context::Impl::~Impl() {
         gpu_profiler.reset();
     }
     queues.clear();
+    guest_landing.reset();
     importer.reset();
     present_scratch = {};
     mirror_merge_stats = {};
@@ -1164,6 +1165,7 @@ void Context::Impl::Dispatch(Command& command) {
                              "[nvn] host import rejected for shared guest RAM ({}, {}); "
                              "disabling host import and backing CPU pools on demand",
                              probe_error, static_cast<int>(probe_result));
+                    impl.guest_landing.emplace(impl.device, impl.vma.get());
                 }
             }
             impl.draw_resources->OpenCache(c.title_id, c.build_id);
@@ -1829,14 +1831,18 @@ void Context::Impl::CompleteMain() {
         flight->line_merges.clear();
         mark_landing(1);
 
-        if (flight->download && !flight->readbacks.empty() &&
-            !device_lost.load(std::memory_order_acquire)) {
-            flight->download.Invalidate();
-            const std::span<const u8> mapped = flight->download.Mapped();
+        if (!flight->readbacks.empty() && !device_lost.load(std::memory_order_acquire)) {
+            std::span<const u8> mapped;
+            if (flight->download) {
+                flight->download.Invalidate();
+                mapped = flight->download.Mapped();
+            }
             VC::GuestMemory* memory = guest.load(std::memory_order_acquire);
             for (const InFlight::Readback& readback : flight->readbacks) {
                 const u8* source = mapped.data() + readback.download_offset;
-                if (readback.row_count > 0 && readback.row_bytes > 0) {
+                if (readback.landed_by_gpu) {
+                    // The GPU copied it to guest memory at the end of the submission.
+                } else if (readback.row_count > 0 && readback.row_bytes > 0) {
                     for (u32 row = 0; row < readback.row_count; ++row) {
                         const u64 rel = static_cast<u64>(row) * readback.row_stride;
                         const u64 len = (std::min)(readback.row_bytes, readback.size - rel);

@@ -67,6 +67,9 @@ public:
 #ifdef LICHII_ENABLE_VTX_HLE
     [[nodiscard]] bool PinHostRange(const void* host, size_t length);
     void UnpinHostRange(const void* host, size_t length);
+
+    /// Linux: the file behind the backing memory, at the same offsets. -1 when there is none.
+    [[nodiscard]] int BackingFile() const noexcept;
 #endif
 
     /// Memory written once and read again rarely: its pages leave the working set (backing and,
