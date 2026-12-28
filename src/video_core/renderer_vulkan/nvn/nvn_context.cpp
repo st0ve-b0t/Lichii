@@ -1989,8 +1989,7 @@ void Context::Impl::CompleteMain() {
         flight->pathdiffs.clear();
         for (const std::shared_ptr<Pool>& pool : flight->dirty_pools) {
             std::scoped_lock lock{pool->dirty_mutex};
-            std::erase_if(pool->gpu_dirty,
-                          [&](const Pool::Dirty& dirty) { return dirty.seq == flight->seq; });
+            pool->gpu_dirty.Forget(flight->seq);
         }
         const auto publish = [&] {
             {

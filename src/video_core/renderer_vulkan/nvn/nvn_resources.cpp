@@ -2164,10 +2164,7 @@ bool Context::Impl::PromoteRawMirrorPool(Pool& pool, u64 miss_address) {
     std::vector<std::pair<u64, u64>> gpu_dirty;
     {
         std::scoped_lock lock{pool.dirty_mutex};
-        gpu_dirty.reserve(pool.gpu_dirty.size());
-        for (const Pool::Dirty& d : pool.gpu_dirty) {
-            gpu_dirty.emplace_back(d.begin, d.end);
-        }
+        pool.gpu_dirty.AppendTo(gpu_dirty);
     }
     const auto overlaps_gpu_dirty = [&](u64 begin, u64 end) {
         return std::ranges::any_of(
