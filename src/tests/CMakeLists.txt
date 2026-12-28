@@ -1075,6 +1075,7 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/lifecycle.cpp
         nvn/line_guard.cpp
         nvn/pass_state.cpp
+        nvn/gpu_dirty.cpp
         nvn/pending_write_index.cpp
         nvn/pipeline_cache.cpp
         nvn/pool_mirror.cpp
