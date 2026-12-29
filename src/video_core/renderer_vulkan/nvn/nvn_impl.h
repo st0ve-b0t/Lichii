@@ -51,6 +51,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
 #include "video_core/renderer_vulkan/nvn/nvn_counters.h"
 #include "video_core/renderer_vulkan/nvn/nvn_costsplit.h"
+#include "video_core/renderer_vulkan/nvn/nvn_cpu_landings.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_writes.h"
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_profile.h"
@@ -776,6 +777,7 @@ struct Context::Impl {
     std::atomic<bool> host_import_disabled{false};
     /// Where pools are mirrors because the driver refused guest memory.
     std::optional<GuestLanding> guest_landing;
+    CpuLandings cpu_landings;
     [[nodiscard]] bool HostImportEnabled() const noexcept {
         return options.allow_host_import && importer && importer->Available() &&
                !host_import_disabled.load(std::memory_order_acquire);

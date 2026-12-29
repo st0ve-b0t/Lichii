@@ -857,6 +857,7 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_gpu_profile.h
         renderer_vulkan/nvn/nvn_gpu_writes.h
         renderer_vulkan/nvn/nvn_handle_storage_memo.h
+        renderer_vulkan/nvn/nvn_cpu_landings.h
         renderer_vulkan/nvn/nvn_guest_landing.cpp
         renderer_vulkan/nvn/nvn_guest_landing.h
         renderer_vulkan/nvn/nvn_host_import.cpp

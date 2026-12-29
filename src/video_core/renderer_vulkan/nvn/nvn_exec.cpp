@@ -23,6 +23,7 @@
 #include "common/boot_counter.h"
 #include "common/cityhash.h"
 #include "common/frame_stats.h"
+#include "common/host_memory.h"
 #include "common/loading_signal.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -1216,6 +1217,7 @@ void Recorder::Abort() {
     linear_writebacks.clear();
     linear_writeback_set.clear();
     readbacks.clear();
+    impl.cpu_landings.Forget(flight.seq);
 }
 
 void Recorder::MemoryBarrier(bool defer) {
@@ -2026,44 +2028,125 @@ void Recorder::CollectGuestLandings(
     if (backing == nullptr) {
         return;
     }
-    std::vector<GuestLanding::Copy> copies;
-    for (InFlight::Readback& readback : readbacks) {
+    const u8* const base = backing->BackingBasePointer();
+    const auto backing_offset = [base](const u8* host) {
+        return reinterpret_cast<uintptr_t>(host) - reinterpret_cast<uintptr_t>(base);
+    };
+
+    // Where each readback goes in guest memory's backing. Pages can lie in several places.
+    struct Run {
+        u64 pool_offset;
+        u64 begin;
+        u64 size;
+    };
+    std::vector<Run> runs;
+    std::vector<size_t> first_run;
+    std::vector<CpuLandings::Write> writes;
+    first_run.reserve(readbacks.size() + 1);
+    for (const InFlight::Readback& readback : readbacks) {
         const Pool& pool = *readback.pool;
-        if (readback.size < MinSize || readback.row_count != 0) {
-            continue;
-        }
-        copies.clear();
-        bool reached = true;
+        first_run.push_back(runs.size());
         if (pool.host != nullptr) {
-            reached = impl.guest_landing->Append(*backing, pool.host + readback.pool_offset,
-                                                 readback.size, readback.pool_offset, copies);
+            runs.push_back({readback.pool_offset, backing_offset(pool.host + readback.pool_offset),
+                            readback.size});
         } else {
-            // The pool's guest pages lie in several places.
-            const u64 begin = pool.address + readback.pool_offset;
-            const auto page_length = [&](u64 done) {
-                return (std::min)(PageSize - (begin + done) % PageSize, readback.size - done);
-            };
-            for (u64 done = 0; reached && done < readback.size;) {
-                const u8* const host = memory->Pointer(begin + done);
-                u64 length = page_length(done);
-                while (host != nullptr && done + length < readback.size &&
-                       memory->Pointer(begin + done + length) == host + length) {
-                    length += page_length(done + length);
+            const u64 address = pool.address + readback.pool_offset;
+            for (u64 done = 0; done < readback.size;) {
+                const u64 length =
+                    (std::min)(PageSize - (address + done) % PageSize, readback.size - done);
+                if (const u8* const host = memory->Pointer(address + done); host != nullptr) {
+                    const u64 begin = backing_offset(host);
+                    if (runs.size() > first_run.back() &&
+                        runs.back().begin + runs.back().size == begin &&
+                        runs.back().pool_offset + runs.back().size == readback.pool_offset + done) {
+                        runs.back().size += length;
+                    } else {
+                        runs.push_back({readback.pool_offset + done, begin, length});
+                    }
                 }
-                reached = host != nullptr &&
-                          impl.guest_landing->Append(*backing, host, length,
-                                                     readback.pool_offset + done, copies);
                 done += length;
             }
         }
-        if (!reached) {
-            continue;
-        }
-        readback.landed_by_gpu = true;
-        for (const GuestLanding::Copy& copy : copies) {
-            landings.emplace_back(pool.Handle(), copy);
+        for (size_t i = first_run.back(); i < runs.size(); ++i) {
+            writes.push_back({runs[i].begin, runs[i].begin + runs[i].size, pool.serial});
         }
     }
+    first_run.push_back(runs.size());
+
+    // Pools can share guest memory, and the last readback wins: the CPU keeps that order.
+    std::vector<CpuLandings::Range> shared;
+    CpuLandings::FindShared(writes, shared);
+
+    std::vector<InFlight::Readback> split;
+    split.reserve(readbacks.size());
+    std::vector<CpuLandings::Range> by_cpu;
+    std::vector<CpuLandings::Part> parts;
+    std::vector<GuestLanding::Copy> copies;
+    for (size_t index = 0; index < readbacks.size(); ++index) {
+        const InFlight::Readback& readback = readbacks[index];
+        const std::span<const Run> own{runs.data() + first_run[index],
+                                       first_run[index + 1] - first_run[index]};
+        if (readback.size < MinSize || readback.row_count != 0) {
+            for (const Run& run : own) {
+                by_cpu.emplace_back(run.begin, run.begin + run.size);
+            }
+            split.push_back(readback);
+            continue;
+        }
+        const size_t first_part = split.size();
+        u64 at = readback.pool_offset;
+        const auto add = [&](u64 end, bool by_gpu) {
+            if (at == end) {
+                return;
+            }
+            if (split.size() > first_part && split.back().landed_by_gpu == by_gpu) {
+                split.back().size += end - at;
+            } else {
+                split.push_back({.pool = readback.pool,
+                                 .pool_offset = at,
+                                 .size = end - at,
+                                 .download_offset = 0,
+                                 .landed_by_gpu = by_gpu});
+            }
+            at = end;
+        };
+        for (const Run& run : own) {
+            add(run.pool_offset, false);
+            impl.cpu_landings.Split(run.begin, run.begin + run.size, MinSize, shared, parts);
+            for (const CpuLandings::Part& part : parts) {
+                const u64 pool_offset = run.pool_offset + (part.begin - run.begin);
+                const u64 size = part.end - part.begin;
+                copies.clear();
+                const bool by_gpu =
+                    part.by_gpu && impl.guest_landing->Append(*backing, base + part.begin, size,
+                                                              pool_offset, copies);
+                for (const GuestLanding::Copy& copy : copies) {
+                    landings.emplace_back(readback.pool->Handle(), copy);
+                }
+                if (!by_gpu) {
+                    by_cpu.emplace_back(part.begin, part.end);
+                }
+                add(pool_offset + size, by_gpu);
+            }
+        }
+        add(readback.pool_offset + readback.size, false);
+    }
+    readbacks = std::move(split);
+
+    if (flight.counters) {
+        // The CPU fills in the times of reports, too.
+        for (const auto* reports :
+             {&flight.counters->timestamps, &flight.counters->traced_samples}) {
+            for (const TimestampReport& report : *reports) {
+                const u8* const host = report.host ? report.host : memory->Pointer(report.address);
+                if (host != nullptr) {
+                    const u64 begin = backing_offset(host);
+                    by_cpu.emplace_back(begin, begin + 2 * sizeof(u64));
+                }
+            }
+        }
+    }
+    impl.cpu_landings.Note(flight.seq, std::move(by_cpu));
 }
 
 void Recorder::WriteReadbacks() {
