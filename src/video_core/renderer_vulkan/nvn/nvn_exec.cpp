@@ -2150,12 +2150,13 @@ void Recorder::CollectGuestLandings(
 }
 
 void Recorder::WriteReadbacks() {
-    if (readbacks.empty()) {
-        return;
-    }
     std::vector<std::pair<VkBuffer, GuestLanding::Copy>> landings;
     if (impl.guest_landing) {
+        // Even without readbacks: the CPU may still write reports that later landings wait for.
         CollectGuestLandings(landings);
+    }
+    if (readbacks.empty()) {
+        return;
     }
     download_size = 0;
     for (InFlight::Readback& readback : readbacks) {
