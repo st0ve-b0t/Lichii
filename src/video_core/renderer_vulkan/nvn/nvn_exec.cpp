@@ -2146,6 +2146,23 @@ void Recorder::CollectGuestLandings(
             }
         }
     }
+    // Test build only: how much the order costs.
+    static u64 submissions{}, gpu_bytes{}, kept_bytes{}, shared_ranges{};
+    for (const InFlight::Readback& readback : readbacks) {
+        if (readback.landed_by_gpu) {
+            gpu_bytes += readback.size;
+        } else if (readback.size != 0) {
+            kept_bytes += readback.size;
+        }
+    }
+    shared_ranges += shared.size();
+    if (++submissions % 2000 == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] landing order: 2000 submissions, {} KiB by the GPU, {} KiB by the CPU, {} "
+                 "shared ranges",
+                 std::exchange(gpu_bytes, 0) >> 10, std::exchange(kept_bytes, 0) >> 10,
+                 std::exchange(shared_ranges, 0));
+    }
     impl.cpu_landings.Note(flight.seq, std::move(by_cpu));
 }
 
