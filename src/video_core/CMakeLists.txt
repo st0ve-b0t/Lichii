@@ -860,6 +860,7 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_cpu_landings.h
         renderer_vulkan/nvn/nvn_guest_landing.cpp
         renderer_vulkan/nvn/nvn_guest_landing.h
+        renderer_vulkan/nvn/nvn_gpu_dirty.h
         renderer_vulkan/nvn/nvn_host_import.cpp
         renderer_vulkan/nvn/nvn_host_import.h
         renderer_vulkan/nvn/nvn_impl.h
@@ -899,6 +900,7 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_quad_indirect.h
         renderer_vulkan/nvn/nvn_recipe_schedule.cpp
         renderer_vulkan/nvn/nvn_recipe_schedule.h
+        renderer_vulkan/nvn/nvn_read_watch.h
         renderer_vulkan/nvn/nvn_rescale.cpp
         renderer_vulkan/nvn/nvn_rescale.h
         renderer_vulkan/nvn/nvn_resources.cpp

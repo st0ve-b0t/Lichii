@@ -29,49 +29,51 @@
 
 #include "common/hdr.h"
 #include "common/scratch_buffer.h"
+#include "video_core/buffer_cache/raw_coverage.h"
 #include "video_core/game_frame_size.h"
+#include "video_core/nvn/queue_sync.h"
+#include "video_core/nvn/record.h"
+#include "video_core/nvn/sink.h"
 #include "video_core/nvn_draw_probe.h"
 #include "video_core/nx2_debug_control.h"
-#include "video_core/nvn/record.h"
-#include "video_core/nvn/queue_sync.h"
-#include "video_core/nvn/sink.h"
 #include "video_core/pathdiff.h"
-#include "video_core/upscaler.h"
-#include "video_core/renderer_vulkan/nvn/nvn_debug.h"
-#include "video_core/renderer_vulkan/nvn/nvn_debug_capture.h"
 #include "video_core/renderer_vulkan/nvn/nvn_alias_gpu.h"
 #include "video_core/renderer_vulkan/nvn/nvn_astc_gpu.h"
 #include "video_core/renderer_vulkan/nvn/nvn_bc_encode.h"
-#include "video_core/renderer_vulkan/nvn/nvn_scaled_copy.h"
-#include "video_core/renderer_vulkan/nvn/nvn_mesh_indirect.h"
-#include "video_core/renderer_vulkan/nvn/nvn_quad_indirect.h"
-#include "video_core/renderer_vulkan/nvn/nvn_untile_gpu.h"
-#include "video_core/renderer_vulkan/nvn/nvn_vertex_stage_gpu.h"
-#include "video_core/renderer_vulkan/nvn/nvn_diag_textures.h"
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
-#include "video_core/renderer_vulkan/nvn/nvn_counters.h"
 #include "video_core/renderer_vulkan/nvn/nvn_costsplit.h"
+#include "video_core/renderer_vulkan/nvn/nvn_counters.h"
 #include "video_core/renderer_vulkan/nvn/nvn_cpu_landings.h"
+#include "video_core/renderer_vulkan/nvn/nvn_debug.h"
+#include "video_core/renderer_vulkan/nvn/nvn_debug_capture.h"
+#include "video_core/renderer_vulkan/nvn/nvn_diag_textures.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
-#include "video_core/renderer_vulkan/nvn/nvn_gpu_writes.h"
+#include "video_core/renderer_vulkan/nvn/nvn_gpu_dirty.h"
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_profile.h"
+#include "video_core/renderer_vulkan/nvn/nvn_gpu_writes.h"
 #include "video_core/renderer_vulkan/nvn/nvn_guest_landing.h"
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
+#include "video_core/renderer_vulkan/nvn/nvn_mesh_indirect.h"
 #include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pending_write_index.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pool_mirror.h"
-#include "video_core/renderer_vulkan/nvn/nvn_screenshot.h"
+#include "video_core/renderer_vulkan/nvn/nvn_quad_indirect.h"
+#include "video_core/renderer_vulkan/nvn/nvn_read_watch.h"
 #include "video_core/renderer_vulkan/nvn/nvn_rescale.h"
+#include "video_core/renderer_vulkan/nvn/nvn_scaled_copy.h"
+#include "video_core/renderer_vulkan/nvn/nvn_screenshot.h"
 #include "video_core/renderer_vulkan/nvn/nvn_sparse_writes.h"
 #include "video_core/renderer_vulkan/nvn/nvn_storage_pressure.h"
 #include "video_core/renderer_vulkan/nvn/nvn_target_history.h"
 #include "video_core/renderer_vulkan/nvn/nvn_texture_layout.h"
 #include "video_core/renderer_vulkan/nvn/nvn_uniform_snapshot.h"
+#include "video_core/renderer_vulkan/nvn/nvn_untile_gpu.h"
 #include "video_core/renderer_vulkan/nvn/nvn_untile_staging.h"
+#include "video_core/renderer_vulkan/nvn/nvn_vertex_stage_gpu.h"
+#include "video_core/renderer_vulkan/vk_raw_coverage.h"
+#include "video_core/upscaler.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
-#include "video_core/buffer_cache/raw_coverage.h"
-#include "video_core/renderer_vulkan/vk_raw_coverage.h"
 
 namespace Common {
 class HostMemory;
@@ -117,11 +119,6 @@ struct Pool {
         DeviceLocal,
         Virtual,
     };
-    struct Dirty {
-        u64 begin;
-        u64 end;
-        u64 seq;
-    };
     struct VirtualRun {
         u64 size;
         u64 physical_serial;
@@ -145,7 +142,7 @@ struct Pool {
     u64 takeover_track{};
     bool takeover_track_tried{false};
     std::mutex dirty_mutex;
-    std::vector<Dirty> gpu_dirty;
+    GpuDirtyRanges gpu_dirty;
     std::vector<std::pair<u64, u64>> landed_writebacks;
     std::atomic<bool> has_landed_writebacks{false};
     struct MirrorPage {
@@ -228,6 +225,7 @@ struct Pool {
         return (mirror_trusted_bits[last_word] & last_mask) == last_mask;
     }
     u64 mirror_track{};
+    std::shared_ptr<ReadWatch> read_watch;
     bool mirror_track_tried{false};
     std::vector<u64> mirror_armed_bits;
     bool raw_written_through{false};
@@ -283,12 +281,7 @@ struct Pool {
             return true;
         }
         std::scoped_lock lock{dirty_mutex};
-        for (const Dirty& dirty : gpu_dirty) {
-            if (dirty.begin < end && offset < dirty.end) {
-                return true;
-            }
-        }
-        return false;
+        return gpu_dirty.Overlaps(offset, end);
     }
     u64 split_raw_epoch_seen{};
 
