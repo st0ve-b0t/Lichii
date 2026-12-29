@@ -2025,7 +2025,7 @@ void Recorder::CollectGuestLandings(
     constexpr u64 PageSize = 4096;
     VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
     Common::HostMemory* const backing = memory ? memory->HostMemoryBacking() : nullptr;
-    if (backing == nullptr) {
+    if (backing == nullptr || !impl.guest_landing->Usable(*backing)) {
         return;
     }
     const u8* const base = backing->BackingBasePointer();
