@@ -1878,6 +1878,7 @@ void Context::Impl::CompleteMain() {
             counters_engine->Complete(flight->counters.get(), flight->gpu_spans.get(),
                                       guest.load(std::memory_order_acquire), report_clock);
         }
+        cpu_landings.Forget(flight->seq);
         mark_landing(3);
         if (flight->is_present) {
             constexpr u64 SLOW_FRAME_NS = 16'666'667;
