@@ -36,6 +36,9 @@ public:
     GuestLanding(const GuestLanding&) = delete;
     GuestLanding& operator=(const GuestLanding&) = delete;
 
+    /// Replay thread. Whether the GPU can reach guest memory at all. The first call finds out.
+    [[nodiscard]] bool Usable(Common::HostMemory& memory);
+
     /// Replay thread. Appends the copies from source_offset of a mirror to [host, host + size) of
     /// guest memory. False, with nothing appended, when a part of it can't be reached.
     [[nodiscard]] bool Append(Common::HostMemory& memory, const u8* host, u64 size,

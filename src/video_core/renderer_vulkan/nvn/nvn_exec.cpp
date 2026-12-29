@@ -2025,7 +2025,7 @@ void Recorder::CollectGuestLandings(
     constexpr u64 PageSize = 4096;
     VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
     Common::HostMemory* const backing = memory ? memory->HostMemoryBacking() : nullptr;
-    if (backing == nullptr) {
+    if (backing == nullptr || !impl.guest_landing->Usable(*backing)) {
         return;
     }
     const u8* const base = backing->BackingBasePointer();
@@ -2167,12 +2167,13 @@ void Recorder::CollectGuestLandings(
 }
 
 void Recorder::WriteReadbacks() {
-    if (readbacks.empty()) {
-        return;
-    }
     std::vector<std::pair<VkBuffer, GuestLanding::Copy>> landings;
     if (impl.guest_landing) {
+        // Even without readbacks: the CPU may still write reports that later landings wait for.
         CollectGuestLandings(landings);
+    }
+    if (readbacks.empty()) {
+        return;
     }
     download_size = 0;
     for (InFlight::Readback& readback : readbacks) {

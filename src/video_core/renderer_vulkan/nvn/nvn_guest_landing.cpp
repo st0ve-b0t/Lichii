@@ -192,8 +192,7 @@ const GuestLanding::Chunk* GuestLanding::Find(u64 index) {
     return &chunk;
 }
 
-bool GuestLanding::Append(Common::HostMemory& memory, const u8* host, u64 size, u64 source_offset,
-                          std::vector<Copy>& copies) {
+bool GuestLanding::Usable(Common::HostMemory& memory) {
     if (!started) {
         started = true;
         std::string error;
@@ -201,10 +200,14 @@ bool GuestLanding::Append(Common::HostMemory& memory, const u8* host, u64 size, 
         LOG_INFO(Render_Vulkan, "[nvn] guest landing: {}",
                  usable ? "the GPU writes mirrors back itself" : error);
     }
+    return usable && guest == &memory;
+}
+
+bool GuestLanding::Append(Common::HostMemory& memory, const u8* host, u64 size, u64 source_offset,
+                          std::vector<Copy>& copies) {
     const u64 offset = reinterpret_cast<uintptr_t>(host) -
                        reinterpret_cast<uintptr_t>(memory.BackingBasePointer());
-    if (!usable || guest != &memory || offset >= memory.BackingSize() ||
-        size > memory.BackingSize() - offset) {
+    if (!Usable(memory) || offset >= memory.BackingSize() || size > memory.BackingSize() - offset) {
         return false;
     }
     const size_t before = copies.size();

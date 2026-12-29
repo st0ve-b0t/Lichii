@@ -98,23 +98,23 @@ public:
     static void FindShared(std::vector<Write>& writes, std::vector<Range>& shared) {
         shared.clear();
         std::ranges::sort(writes, {}, &Write::begin);
-        // The two furthest ends so far, of different sources.
-        Write far{};
-        Write other{};
+        // The two furthest ends until now, of different sources.
+        Write widest{};
+        Write second{};
         for (const Write& write : writes) {
-            const u64 reach = write.source == far.source ? other.end : far.end;
+            const u64 reach = write.source == widest.source ? second.end : widest.end;
             if (write.begin < reach) {
                 shared.emplace_back(write.begin, (std::min)(write.end, reach));
             }
-            if (write.source == far.source) {
-                far.end = (std::max)(far.end, write.end);
-            } else if (write.end > far.end) {
-                other = far;
-                far = write;
-            } else if (write.source == other.source) {
-                other.end = (std::max)(other.end, write.end);
-            } else if (write.end > other.end) {
-                other = write;
+            if (write.source == widest.source) {
+                widest.end = (std::max)(widest.end, write.end);
+            } else if (write.end > widest.end) {
+                second = widest;
+                widest = write;
+            } else if (write.source == second.source) {
+                second.end = (std::max)(second.end, write.end);
+            } else if (write.end > second.end) {
+                second = write;
             }
         }
         Merge(shared, 0);
