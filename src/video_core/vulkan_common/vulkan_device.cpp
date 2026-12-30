@@ -2344,6 +2344,11 @@ void Device::RemoveUnsuitableExtensions() {
     // and reports accelerated 16-bit dot products only before GFX11. AMD's driver exposes them
     // from RDNA2 on and reports accelerated mixed-signedness dot4 from RDNA3 on. The Mesh Shaders
     // setting picks Native or Compute instead (from community PR #814).
+    // On newer GPUs native draws work with RADV, but it submits task shaders as a gang with the
+    // graphics work, and amdgpu before Linux 7.3.4 leaks a fence for every gang (CVE-2026-99866).
+    // That fits the kernel memory a Navi 33 loses until the next reboot: over 50 MB in a few
+    // minutes of Ocarina of Time, none on the fallback (#791). VTX-HLE has no fallback, so it keeps
+    // native draws there.
     const VkDriverId mesh_driver = properties.driver.driverID;
     const auto& dot_product = properties.integer_dot_product;
     const bool rdna2_mesh =
@@ -2372,6 +2377,19 @@ void Device::RemoveUnsuitableExtensions() {
         } else {
             LOG_INFO(Render_Vulkan, "AMD RDNA2: task/mesh draws use the compute fallback, because "
                                     "native mesh draws hang the GPU there");
+            extensions.mesh_shader = false;
+        }
+    } else if (extensions.mesh_shader && mesh_driver == VK_DRIVER_ID_MESA_RADV &&
+               mesh_mode == Settings::MeshShaderMode::Automatic) {
+#ifdef LICHII_ENABLE_VTX_HLE
+        mesh_native_for_vtx = vtx_requested;
+        const bool fallback = !mesh_native_for_vtx;
+#else
+        constexpr bool fallback = true;
+#endif
+        if (fallback) {
+            LOG_INFO(Render_Vulkan, "RADV: task/mesh draws use the compute fallback, because "
+                                    "native mesh draws make the kernel leak memory");
             extensions.mesh_shader = false;
         }
     }

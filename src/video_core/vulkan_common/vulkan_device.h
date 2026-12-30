@@ -393,6 +393,13 @@ public:
         return vtx_requested;
     }
 
+    /// The emulated GPU draws after all: take the mesh fallback that VTX-HLE had kept off.
+    void NoteVtxRefused() {
+        if (mesh_native_for_vtx) {
+            extensions.mesh_shader = false;
+        }
+    }
+
     bool SupportsExperimentalGeometry() const {
         const VkDriverIdKHR id = GetDriverID();
         return id != VK_DRIVER_ID_AMD_PROPRIETARY && id != VK_DRIVER_ID_AMD_OPEN_SOURCE &&
@@ -1702,6 +1709,7 @@ private:
     VkInstance instance;         ///< Vulkan instance.
 #ifdef LICHII_ENABLE_VTX_HLE
     bool vtx_requested{};
+    bool mesh_native_for_vtx{}; ///< Native mesh shaders are on only because VTX-HLE needs them.
 #endif
     VmaAllocator allocator{};    ///< VMA allocator.
     mutable std::mutex separate_pools_mutex;

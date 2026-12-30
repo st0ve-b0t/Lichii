@@ -256,6 +256,46 @@ try
     VideoCore::FxChain::Instance().LoadFromSettings();
 #endif
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (device.VtxRequested()) {
+        const auto& dispatch = device.GetDispatchLoader();
+        const VtxDeviceCapabilities caps{
+            .buffer_address = device.IsBufferDeviceAddressSupported() &&
+                              dispatch.vkGetBufferDeviceAddress != nullptr,
+            .shader_int64 = device.IsShaderInt64Supported(),
+            .timeline = device.HasTimelineSemaphore(),
+            .wait_semaphores = dispatch.vkWaitSemaphores != nullptr,
+            .get_counter = dispatch.vkGetSemaphoreCounterValue != nullptr,
+            .subgroup_size = device.GetDefaultSubgroupSize(),
+            .compute_warp_control = device.IsExtSubgroupSizeControlSupported() &&
+                                    device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT),
+        };
+        if (const char* missing = caps.FallbackReason()) {
+            Settings::SetNvnFallbackReason(missing);
+            device.NoteVtxRefused();
+            LOG_WARNING(Render_Vulkan, "{} Using the emulated GPU.", missing);
+        } else {
+            try {
+                nvn_context = std::make_unique<Nvn::Context>(
+                    device, scheduler, present_manager, render_window, gpu.ShaderNotify(),
+                    turbo_mode ? std::function<void()>{[this] { turbo_mode->QueueSubmitted(); }}
+                               : std::function<void()>{});
+                nvn_context->SetScreenshotRequests(renderer_settings);
+                if (Settings::GetCurrentProgramID() == Settings::MarioKartWorldProgramId) {
+                    present_manager.EnablePresentThread();
+                }
+                LOG_INFO(Render_Vulkan, "VTX-HLE Vulkan replay context created");
+            } catch (const std::exception& exception) {
+                nvn_context.reset();
+                const auto reason =
+                    fmt::format("VTX-HLE initialization failed: {}", exception.what());
+                Settings::SetNvnFallbackReason(reason);
+                device.NoteVtxRefused();
+                LOG_ERROR(Render_Vulkan, "{} Using the emulated GPU.", reason);
+            }
+        }
+    }
+#endif
     device_info = {
         .model = std::string{device.GetModelName()},
         .driver = device.GetDriverVersion() != 0
@@ -291,44 +331,6 @@ try
                 {"pipeline_binary", device.IsKhrPipelineBinarySupported()},
             },
     };
-#ifdef LICHII_ENABLE_VTX_HLE
-    if (device.VtxRequested()) {
-        const auto& dispatch = device.GetDispatchLoader();
-        const VtxDeviceCapabilities caps{
-            .buffer_address = device.IsBufferDeviceAddressSupported() &&
-                              dispatch.vkGetBufferDeviceAddress != nullptr,
-            .shader_int64 = device.IsShaderInt64Supported(),
-            .timeline = device.HasTimelineSemaphore(),
-            .wait_semaphores = dispatch.vkWaitSemaphores != nullptr,
-            .get_counter = dispatch.vkGetSemaphoreCounterValue != nullptr,
-            .subgroup_size = device.GetDefaultSubgroupSize(),
-            .compute_warp_control = device.IsExtSubgroupSizeControlSupported() &&
-                                    device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT),
-        };
-        if (const char* missing = caps.FallbackReason()) {
-            Settings::SetNvnFallbackReason(missing);
-            LOG_WARNING(Render_Vulkan, "{} Using the emulated GPU.", missing);
-        } else {
-            try {
-                nvn_context = std::make_unique<Nvn::Context>(
-                    device, scheduler, present_manager, render_window, gpu.ShaderNotify(),
-                    turbo_mode ? std::function<void()>{[this] { turbo_mode->QueueSubmitted(); }}
-                               : std::function<void()>{});
-                nvn_context->SetScreenshotRequests(renderer_settings);
-                if (Settings::GetCurrentProgramID() == Settings::MarioKartWorldProgramId) {
-                    present_manager.EnablePresentThread();
-                }
-                LOG_INFO(Render_Vulkan, "VTX-HLE Vulkan replay context created");
-            } catch (const std::exception& exception) {
-                nvn_context.reset();
-                const auto reason =
-                    fmt::format("VTX-HLE initialization failed: {}", exception.what());
-                Settings::SetNvnFallbackReason(reason);
-                LOG_ERROR(Render_Vulkan, "{} Using the emulated GPU.", reason);
-            }
-        }
-    }
-#endif
     Report();
 } catch (const vk::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
