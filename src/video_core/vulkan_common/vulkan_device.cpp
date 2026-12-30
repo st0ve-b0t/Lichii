@@ -2352,7 +2352,17 @@ void Device::RemoveUnsuitableExtensions() {
         ((mesh_driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
           mesh_driver == VK_DRIVER_ID_AMD_OPEN_SOURCE) &&
          !dot_product.integerDotProduct4x8BitPackedMixedSignednessAccelerated);
-    const Settings::MeshShaderMode mesh_mode = Settings::values.mesh_shaders.GetValue();
+    // Test build only: EDEN_NX2_TEST_MESH=automatic or native goes before the setting.
+    const Settings::MeshShaderMode mesh_mode = [] {
+        const char* const test = std::getenv("EDEN_NX2_TEST_MESH");
+        const std::string_view name{test != nullptr ? test : ""};
+        const auto mode = name == "automatic" ? Settings::MeshShaderMode::Automatic
+                          : name == "native"  ? Settings::MeshShaderMode::Native
+                                              : Settings::values.mesh_shaders.GetValue();
+        LOG_INFO(Render_Vulkan, "Autopilot | mesh shaders asked for: {} (test: {})",
+                 static_cast<u32>(mode), name.empty() ? "no" : name);
+        return mode;
+    }();
     if (extensions.mesh_shader && mesh_mode == Settings::MeshShaderMode::Compute) {
         LOG_INFO(Render_Vulkan, "Mesh Shaders setting: task/mesh draws use the compute fallback");
         extensions.mesh_shader = false;
