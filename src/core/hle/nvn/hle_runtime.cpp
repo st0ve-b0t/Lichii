@@ -83,6 +83,7 @@ public:
     }
 
     bool Read(u64 va, void* dst, size_t size) override {
+        HostAccess(va, size);
         return !stopped.load(std::memory_order_relaxed) && memory.ReadBlockUnsafe(va, dst, size);
     }
     bool Write(u64 va, const void* src, size_t size) override {
@@ -90,9 +91,14 @@ public:
                memory.WriteBlockUntracked(va, src, size);
     }
     u8* Pointer(u64 va) override {
+        HostAccess(va, 4096 - va % 4096);
+        return RawPointer(va);
+    }
+    u8* RawPointer(u64 va) override {
         return stopped.load(std::memory_order_relaxed) ? nullptr : memory.GetPointerSilent(va);
     }
     u8* GetSpan(u64 va, size_t size) override {
+        HostAccess(va, size);
         return stopped.load(std::memory_order_relaxed) ? nullptr : memory.GetSpan(va, size);
     }
     Common::HostMemory* HostMemoryBacking() override {
@@ -100,6 +106,7 @@ public:
     }
 
     bool TryReadNormalPage(u64 va, void* dst, size_t size) override {
+        HostAccess(va, size);
         return !stopped.load(std::memory_order_acquire) &&
                memory.TryReadNormalPage(va, dst, size);
     }

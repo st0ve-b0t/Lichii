@@ -395,10 +395,11 @@ struct Service::Impl {
         if (!timed("menu open, nothing pressed", [&] { return Wait(stop, 10s); })) {
             return false;
         }
-        const auto tab = change("tab", {{"R", HID::NpadButton::R},
-                                        {"ZR", HID::NpadButton::ZR},
-                                        {"L", HID::NpadButton::L},
-                                        {"ZL", HID::NpadButton::ZL}});
+        // Left: the last tab on the right has no pictures of items.
+        const auto tab = change("tab", {{"L", HID::NpadButton::L},
+                                        {"ZL", HID::NpadButton::ZL},
+                                        {"R", HID::NpadButton::R},
+                                        {"ZR", HID::NpadButton::ZR}});
         for (u32 round = 0; round < 4; ++round) {
             const bool go_on = timed(fmt::format("moving in the menu, round {}", round + 1), [&] {
                 for (const auto& [label, button] : {std::pair{"Right", HID::NpadButton::Right},

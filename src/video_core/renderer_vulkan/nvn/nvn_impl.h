@@ -58,6 +58,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_pending_write_index.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pool_mirror.h"
 #include "video_core/renderer_vulkan/nvn/nvn_quad_indirect.h"
+#include "video_core/renderer_vulkan/nvn/nvn_owed_landing.h"
 #include "video_core/renderer_vulkan/nvn/nvn_read_watch.h"
 #include "video_core/renderer_vulkan/nvn/nvn_rescale.h"
 #include "video_core/renderer_vulkan/nvn/nvn_scaled_copy.h"
@@ -231,6 +232,13 @@ struct Pool {
     }
     u64 mirror_track{};
     std::shared_ptr<ReadWatch> read_watch;
+    std::shared_ptr<OwedLanding> owed;
+    /// Before the emulator reads through host, which goes past the traps.
+    void HostAccess(u64 offset, u64 length) const {
+        if (owed && owed->Any()) {
+            owed->Touch(offset, offset + length, false);
+        }
+    }
     bool mirror_track_tried{false};
     std::vector<u64> mirror_armed_bits;
     bool raw_written_through{false};
@@ -529,6 +537,7 @@ struct InFlight {
     std::vector<vk::Buffer> staging;
     vk::Buffer download;
     std::vector<Readback> readbacks;
+    std::vector<std::shared_ptr<OwedLanding>> owed;
     std::vector<std::shared_ptr<Pool>> dirty_pools;
     std::vector<VkCommandBuffer> command_buffers;
     std::vector<std::shared_ptr<void>> keepalive;
@@ -775,6 +784,17 @@ struct Context::Impl {
     std::atomic<bool> host_import_disabled{false};
     /// Where pools are mirrors because the driver refused guest memory.
     std::optional<GuestLanding> guest_landing;
+    std::shared_ptr<OwedLanding::Stats> owed_stats{std::make_shared<OwedLanding::Stats>()};
+    std::shared_ptr<OwedIndex> owed_index{std::make_shared<OwedIndex>()};
+    bool owed_hooked{};
+    bool owed_active{OwedLandingsOn()};
+    /// Test build: EDEN_NX2_NVN_AB=<frames> switches both changes on and off within a launch, so
+    /// all four combinations see the same view.
+    void StepAb();
+    /// Test build: EDEN_NX2_NVN_OWED_LANDINGS=1.
+    [[nodiscard]] static bool OwedLandingsOn();
+    /// The CPU can read these from the card, so pages can be landed when the guest asks for them.
+    [[nodiscard]] vk::Buffer CreateMirrorBuffer(const Pool& pool);
     CpuLandings cpu_landings;
     [[nodiscard]] bool HostImportEnabled() const noexcept {
         return options.allow_host_import && importer && importer->Available() &&

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,10 @@
 #include <utility>
 
 #include <fmt/format.h>
+
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -849,6 +854,7 @@ private:
     void FlushLinearWritebacks(const Pool* filter_pool = nullptr, u64 filter_begin = 0,
                                u64 filter_end = 0);
     bool WatchLanding(Pool& pool, u64 begin, u64 end);
+    OwedLanding* OwedFor(Pool& pool);
     void CollectGuestLandings(std::vector<std::pair<VkBuffer, GuestLanding::Copy>>& landings);
     void MergeReadbackWrites();
     void WriteReadbacks();
@@ -1481,6 +1487,7 @@ u64 Recorder::GuestPageHash(const Pool& pool, u64 page) const {
     constexpr u64 UNREADABLE = 0x9E3779B97F4A7C15ull;
     const u64 begin = page * Pool::MIRROR_PAGE;
     const u64 length = (std::min)(Pool::MIRROR_PAGE, pool.size - begin);
+    pool.HostAccess(begin, length);
     const u8* bytes =
         pool.host ? pool.host + begin : impl.GuestPointer(pool.address + begin, length);
     std::array<u8, Pool::MIRROR_PAGE> local;
@@ -1716,7 +1723,7 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
         page.checked = stamp;
         page.raw_epoch =
             pool.split_runs.empty() ? impl.mirror_raw_write_epoch : pool.split_raw_epoch_seen;
-        const bool hot = page.heat >= Pool::MIRROR_HOT;
+        const bool hot = impl.hot_mirror_pages && page.heat >= Pool::MIRROR_HOT;
         pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled && !hot);
         if (hot) {
             impl.NoteHotMirrorHash(page, changed);
@@ -1831,6 +1838,7 @@ void Recorder::UploadRanges(std::span<const MirrorUploadSpan> ranges) {
             const u64 length = part.end - part.begin;
             const StagingRange staging = AllocStaging(length, 64);
             if (part.pool->host) {
+                part.pool->HostAccess(part.begin, length);
                 std::memcpy(staging.pointer, part.pool->host + part.begin, length);
             } else if (!memory ||
                        !memory->Read(part.pool->address + part.begin, staging.pointer, length)) {
@@ -1968,6 +1976,11 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
             }
         } else if (host_timestamp_write && size != 0 && offset < pool.size &&
                    !pool.mirror_pages.empty()) {
+            if (pool.owed) {
+                // The CPU writes the time to guest memory, so the mirror isn't all there is.
+                pool.owed->Refuse();
+                impl.owed_stats->refused_pools.fetch_add(1, std::memory_order_relaxed);
+            }
             const u64 report_end = (std::min)(offset + 2 * sizeof(u64), pool.size);
             const size_t limit = pool.mirror_pages.size();
             for (u64 page = offset / Pool::MIRROR_PAGE;
@@ -2030,6 +2043,99 @@ bool Recorder::WatchLanding(Pool& pool, u64 begin, u64 end) {
     return true;
 }
 
+/// Copies from graphics memory that the CPU sees uncached: only streaming loads are fast there.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse4.1")))
+#endif
+static void CopyFromMirror(u8* to, const u8* from, u64 size) {
+#if defined(__x86_64__)
+    if (reinterpret_cast<uintptr_t>(from) % 16 == 0) {
+        _mm_mfence();
+        for (; size >= 64; size -= 64, from += 64, to += 64) {
+            auto* const source = reinterpret_cast<__m128i*>(const_cast<u8*>(from));
+            auto* const target = reinterpret_cast<__m128i*>(to);
+            const __m128i a = _mm_stream_load_si128(source);
+            const __m128i b = _mm_stream_load_si128(source + 1);
+            const __m128i c = _mm_stream_load_si128(source + 2);
+            const __m128i d = _mm_stream_load_si128(source + 3);
+            _mm_storeu_si128(target, a);
+            _mm_storeu_si128(target + 1, b);
+            _mm_storeu_si128(target + 2, c);
+            _mm_storeu_si128(target + 3, d);
+        }
+    }
+#endif
+    std::memcpy(to, from, size);
+}
+
+/// The pool's book of unlanded pages, or null when everything has to land.
+OwedLanding* Recorder::OwedFor(Pool& pool) {
+    if (!Context::Impl::OwedLandingsOn() || pool.backing != Pool::Backing::Mirror ||
+        pool.mirror_track == 0 || pool.mirror_pages.empty() || !pool.split_runs.empty() ||
+        pool.raw_mirror_enabled || !pool.buffer.IsHostVisible()) {
+        return nullptr;
+    }
+    if (pool.owed) {
+        return pool.owed.get();
+    }
+    if (!impl.owed_active) {
+        return nullptr;
+    }
+    VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
+    if (memory == nullptr || !memory->SupportsAccessTraps()) {
+        return nullptr;
+    }
+    if (!impl.owed_hooked) {
+        impl.owed_hooked = true;
+        memory->SetHostAccessHook(
+            [index = impl.owed_index](u64 va, u64 size) { index->HostAccess(va, size); });
+    }
+    const u64 track = pool.mirror_track;
+    const u64 address = pool.address;
+    OwedLanding::Hooks hooks{
+        .copy =
+            [memory, address, mirror = pool.buffer.Mapped().data(),
+             stats = impl.owed_stats](u64 begin, u64 end) {
+                const auto start = std::chrono::steady_clock::now();
+                for (u64 at = begin; at < end;) {
+                    const u64 length = (std::min)(Pool::MIRROR_PAGE - at % Pool::MIRROR_PAGE,
+                                                  end - at);
+                    if (u8* const host = memory->RawPointer(address + at)) {
+                        CopyFromMirror(host, mirror + at, length);
+                    }
+                    at += length;
+                }
+                const auto spent = std::chrono::steady_clock::now() - start;
+                stats->host_bytes.fetch_add(end - begin, std::memory_order_relaxed);
+                stats->host_ns.fetch_add(
+                    static_cast<u64>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count()),
+                    std::memory_order_relaxed);
+            },
+        .arm = [memory, track, address](
+                   u64 begin, u64 end) { memory->ArmAccessTrap(track, address + begin, end - begin); },
+        .disarm =
+            [memory, track, address](u64 begin, u64 end) {
+                memory->DisarmAccessTrap(track, address + begin, end - begin);
+            },
+    };
+    pool.owed = std::make_shared<OwedLanding>(pool.size, std::move(hooks));
+    memory->SetAccessCallback(
+        track, [owed = pool.owed, stats = impl.owed_stats, address](u64 va, u64 size) {
+            const auto start = std::chrono::steady_clock::now();
+            const bool copied = owed->Touch(va - address, va - address + size, true);
+            const auto spent = std::chrono::steady_clock::now() - start;
+            stats->touches.fetch_add(1, std::memory_order_relaxed);
+            stats->touch_bytes.fetch_add(copied ? size : 0, std::memory_order_relaxed);
+            stats->touch_ns.fetch_add(
+                static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count()),
+                std::memory_order_relaxed);
+        });
+    impl.owed_index->Add(address, address + pool.size, pool.owed);
+    return pool.owed.get();
+}
+
 void Recorder::CollectGuestLandings(
     std::vector<std::pair<VkBuffer, GuestLanding::Copy>>& landings) {
     // Below this the CPU copies faster than the GPU starts one more copy.
@@ -2057,6 +2163,9 @@ void Recorder::CollectGuestLandings(
     first_run.reserve(readbacks.size() + 1);
     for (const InFlight::Readback& readback : readbacks) {
         const Pool& pool = *readback.pool;
+        // What another pool still owes there is older.
+        impl.owed_index->HostAccess(pool.address + readback.pool_offset, readback.size,
+                                    pool.owed.get());
         first_run.push_back(runs.size());
         if (pool.host != nullptr) {
             runs.push_back({readback.pool_offset, backing_offset(pool.host + readback.pool_offset),
@@ -2066,7 +2175,7 @@ void Recorder::CollectGuestLandings(
             for (u64 done = 0; done < readback.size;) {
                 const u64 length =
                     (std::min)(PageSize - (address + done) % PageSize, readback.size - done);
-                if (const u8* const host = memory->Pointer(address + done); host != nullptr) {
+                if (const u8* const host = memory->RawPointer(address + done); host != nullptr) {
                     const u64 begin = backing_offset(host);
                     if (runs.size() > first_run.back() &&
                         runs.back().begin + runs.back().size == begin &&
@@ -2094,6 +2203,7 @@ void Recorder::CollectGuestLandings(
     std::vector<CpuLandings::Range> by_cpu;
     std::vector<CpuLandings::Part> parts;
     std::vector<GuestLanding::Copy> copies;
+    std::vector<OwedLanding::Range> owed_land;
     for (size_t index = 0; index < readbacks.size(); ++index) {
         const InFlight::Readback& readback = readbacks[index];
         const std::span<const Run> own{runs.data() + first_run[index],
@@ -2140,6 +2250,41 @@ void Recorder::CollectGuestLandings(
                 const u64 inner_end =
                     (std::max)(Common::AlignDown(pool_offset + size, PageSize), inner);
                 const bool skip = part.by_gpu && WatchLanding(*readback.pool, inner, inner_end);
+                OwedLanding* const owed =
+                    part.by_gpu && inner < inner_end ? OwedFor(*readback.pool) : nullptr;
+                if (owed != nullptr) {
+                    owed_land.clear();
+                    owed->Land(
+                        inner, inner_end, flight.seq,
+                        [&](u64 page) {
+                            return impl.owed_active &&
+                                   readback.pool->MirrorRangeAllTrusted(page, page);
+                        },
+                        owed_land);
+                    // What the page before the first and after the last one hold has to land, too.
+                    bool reached = append(part.begin, part.begin + (inner - pool_offset)) &&
+                                   append(part.begin + (inner_end - pool_offset), part.end);
+                    u64 landed = 0;
+                    for (const auto& [from, to] : owed_land) {
+                        reached = reached && append(part.begin + (from - pool_offset),
+                                                    part.begin + (to - pool_offset));
+                        landed += to - from;
+                    }
+                    impl.owed_stats->landed_bytes.fetch_add(landed, std::memory_order_relaxed);
+                    impl.owed_stats->owed_bytes.fetch_add(inner_end - inner - landed,
+                                                          std::memory_order_relaxed);
+                    if (std::ranges::find(flight.owed, readback.pool->owed) == flight.owed.end()) {
+                        flight.owed.push_back(readback.pool->owed);
+                    }
+                    for (const GuestLanding::Copy& copy : copies) {
+                        landings.emplace_back(readback.pool->Handle(), copy);
+                    }
+                    if (!reached) {
+                        by_cpu.emplace_back(part.begin, part.end);
+                    }
+                    add(pool_offset + size, reached);
+                    continue;
+                }
                 const bool by_gpu =
                     part.by_gpu &&
                     (skip ? append(part.begin, part.begin + (inner - pool_offset)) &&
@@ -2163,7 +2308,8 @@ void Recorder::CollectGuestLandings(
         for (const auto* reports :
              {&flight.counters->timestamps, &flight.counters->traced_samples}) {
             for (const TimestampReport& report : *reports) {
-                const u8* const host = report.host ? report.host : memory->Pointer(report.address);
+                const u8* const host =
+                    report.host ? report.host : memory->RawPointer(report.address);
                 if (host != nullptr) {
                     const u64 begin = backing_offset(host);
                     by_cpu.emplace_back(begin, begin + 2 * sizeof(u64));
@@ -2189,6 +2335,29 @@ void Recorder::CollectGuestLandings(
                  std::exchange(shared_ranges, 0));
         if (ReadWatch::Mode() != 0) {
             ReadWatch::Report(2000);
+        }
+        if (Context::Impl::OwedLandingsOn()) {
+            OwedLanding::Stats& s = *impl.owed_stats;
+            const auto take = [](std::atomic<u64>& value) {
+                return value.exchange(0, std::memory_order_relaxed);
+            };
+            u64 pools{}, owed_pages{}, wanted{};
+            for (const auto& [serial, pool] : impl.pools) {
+                if (pool->owed) {
+                    ++pools;
+                    owed_pages += pool->owed->OwedPages();
+                    wanted += pool->owed->WantedPages();
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] owed landings: 2000 submissions, {} pools, {} KiB not landed, {} KiB "
+                     "landed; guest touched {} times ({} KiB, {} us); copied from the card {} KiB "
+                     "in {} us; {} pages late, {} KiB dropped with their pool, {} pools refused; "
+                     "now {} pages owed, {} wanted",
+                     pools, take(s.owed_bytes) >> 10, take(s.landed_bytes) >> 10, take(s.touches),
+                     take(s.touch_bytes) >> 10, take(s.touch_ns) / 1000, take(s.host_bytes) >> 10,
+                     take(s.host_ns) / 1000, take(s.late_pages), take(s.dropped_bytes) >> 10,
+                     take(s.refused_pools), owed_pages, wanted);
         }
     }
     impl.cpu_landings.Note(flight.seq, std::move(by_cpu));
@@ -2230,7 +2399,7 @@ void Recorder::WriteReadbacks() {
         readback.download_offset = download_size;
         download_size += (readback.size + 15) / 16 * 16;
     }
-    if (download_size == 0 && landings.empty()) {
+    if (download_size == 0 && landings.empty() && flight.owed.empty()) {
         return;
     }
     if (download_size != 0) {
@@ -3757,6 +3926,9 @@ void Recorder::SyncSparse(Storage& s, bool will_overwrite) {
             const u32 id = uploads.tiles[first_tile + i];
             const auto& source = sources[i];
             u8* const destination = staging.pointer + tile_offsets[i];
+            if (source.generation != 0 && source.physical->host) {
+                source.physical->HostAccess(source.offset, SPARSE_TILE_BYTES);
+            }
             if (tracked_copy(i)) {
                 std::memcpy(destination, source.physical->host + source.offset, SPARSE_TILE_BYTES);
                 return;
@@ -9508,8 +9680,44 @@ void Context::Impl::ProcessSubmit(CmdSubmit&& submit) {
     PumpStreams(false);
 }
 
+void Context::Impl::StepAb() {
+    static const u64 frames = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_AB");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : u64{0};
+    }();
+    if (frames == 0) {
+        return;
+    }
+    // Forth and back, so a slow drift hits all of them alike. 1: owed landings, 2: hot pages.
+    constexpr std::array<u32, 8> Order{0, 1, 3, 2, 2, 3, 1, 0};
+    constexpr u64 Settle = 40;
+    static u64 frame{}, phase{};
+    static std::chrono::steady_clock::time_point begin;
+    if (frame == Settle) {
+        begin = std::chrono::steady_clock::now();
+    }
+    if (frame >= frames) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - begin)
+                              .count();
+        const u32 done = Order[phase % Order.size()];
+        LOG_INFO(Render_Vulkan, "[nvn] ab phase {} owed {} hot {}: {} frames, {:.3f} ms a frame",
+                 phase, done & 1, done >> 1, frame - Settle,
+                 ms / static_cast<double>(frame - Settle));
+        frame = 0;
+        ++phase;
+    }
+    if (frame == 0) {
+        const u32 next = Order[phase % Order.size()];
+        owed_active = (next & 1) != 0 && OwedLandingsOn();
+        hot_mirror_pages = (next & 2) != 0;
+    }
+    ++frame;
+}
+
 void Context::Impl::ProcessPresent(CmdPresent&& present) {
     const u64 presented = stats.presents.fetch_add(1, std::memory_order_relaxed);
+    StepAb();
     if (presented % 900 == 899 && Debug::Get().storage_census) {
         LogStorageCensus();
     }

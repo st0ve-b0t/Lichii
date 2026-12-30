@@ -1153,6 +1153,7 @@ const u8* Context::Impl::GuestBytes(const Pool& pool, u64 offset, u64 size,
     VC::GuestMemory* memory = guest.load(std::memory_order_acquire);
     if (!pool.IsVirtual()) {
         if (pool.host) {
+            pool.HostAccess(offset, size);
             return pool.host + offset;
         }
         if (const u8* pointer = GuestPointer(pool.address + offset, size)) {
@@ -1169,6 +1170,7 @@ const u8* Context::Impl::GuestBytes(const Pool& pool, u64 offset, u64 size,
     if (ResolveVirtualRange(pool, offset, size, source, at) && at <= source->size &&
         size <= source->size - at) {
         if (source->host) {
+            source->HostAccess(at, size);
             return source->host + at;
         }
         if (const u8* pointer = GuestPointer(source->address + at, size)) {
@@ -1218,6 +1220,7 @@ void Context::Impl::GatherVirtual(const Pool& pool, u64 offset, u64 size, u8* ou
         }
         cursor = end;
         u8* const target = out + (begin - offset);
+        source.HostAccess(source_offset, end - begin);
         if (const u8* pointer = source.host ? source.host + source_offset
                                             : GuestPointer(source.address + source_offset,
                                                            end - begin)) {
@@ -3168,6 +3171,7 @@ void Context::Impl::FlushTextureNow(CmdFlushTexture& command) {
     const u64 storage_size = (std::min)(s.layout.size, pool.size - s.pool_offset);
     VC::GuestMemory* memory = guest.load(std::memory_order_acquire);
     std::vector<u8> scratch;
+    pool.HostAccess(s.pool_offset, storage_size);
     u8* storage_bytes = pool.host ? pool.host + s.pool_offset : nullptr;
     if (!storage_bytes) {
         scratch.resize(static_cast<size_t>(storage_size));

@@ -1833,6 +1833,10 @@ void Context::Impl::CompleteMain() {
         const size_t landing_reports = flight->counters ? flight->counters->timestamps.size() : 0;
         mark_landing(0);
         flight->line_merges.clear();
+        for (const auto& owed : flight->owed) {
+            owed_stats->late_pages.fetch_add(owed->Complete(flight->seq),
+                                             std::memory_order_relaxed);
+        }
         mark_landing(1);
 
         if (!flight->readbacks.empty() && !device_lost.load(std::memory_order_acquire)) {
