@@ -47,4 +47,7 @@ inline void NoteDraw() {
 /// Playback stands at the recorded spot. Until then no timed test or A/B cycle sees a frame.
 inline std::atomic<bool> g_arrived{};
 
+/// How often the window should have switched in or out of full screen, as F11 does.
+inline std::atomic<u32> g_fullscreen_asked{};
+
 } // namespace Common::Autopilot
