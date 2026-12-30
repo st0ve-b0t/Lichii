@@ -48,6 +48,7 @@ add_executable(tests
     video_core/frame_gen_generations.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
+    video_core/nx2_timed_test.cpp
     video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
@@ -88,6 +89,7 @@ add_executable(tests
     core/kernel_starved_worker.cpp
     core/ldn_ssid.cpp
     core/nx2_thread_stats.cpp
+    core/nx2_autopilot.cpp
     core/nx2_debug_server.cpp
     core/nx2_zip.cpp
     core/nx2_bug_bundle_order.cpp
