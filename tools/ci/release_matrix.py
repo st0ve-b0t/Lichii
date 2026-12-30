@@ -30,7 +30,8 @@ GROUPS = {"windows and linux x86_64": ["linux-x86_64", "windows-x86_64"]}
 
 def matrix(platforms: str, pgo_train: bool, publish: bool) -> dict:
     if pgo_train:
-        entries = [entry for entry in PLATFORMS if entry.get("pgo")]
+        entries = [entry for entry in PLATFORMS
+                   if entry.get("pgo") and entry["platform"].startswith("linux")]
     elif platforms in ("", "all"):
         entries = PLATFORMS
     elif publish:

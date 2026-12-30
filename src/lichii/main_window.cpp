@@ -250,6 +250,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "common/nextendo.h"
 #include "common/nextendo_switch2.h"
 #include "common/nx2_activity.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/npln_patch_catalog.h"
 #include "core/internal_network/local_redirect.h"
 #include "common/scm_rev.h"
@@ -2518,7 +2519,7 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
     if (!emulation_running) {
         return;
     }
-    if (UISettings::values.pause_when_in_background) {
+    if (UISettings::values.pause_when_in_background && !Common::Autopilot::On()) {
         if (QtCommon::emu_thread->IsRunning() &&
             (state & (Qt::ApplicationHidden | Qt::ApplicationInactive))) {
             auto_paused = true;
@@ -3432,7 +3433,7 @@ u64 FirmwareAppletAt(const QString& filename) {
 
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
                           StartGameType type, BootScanWait scan_wait, bool offer_flyhigh) {
-    if (shutdown_game_in_progress) {
+    if (shutdown_game_in_progress || (close_pending && Common::Autopilot::On())) {
         return;
     }
 
@@ -4259,6 +4260,8 @@ void MainWindow::OnEmulationStopped() {
     UpdateStatusButtons();
     LOG_INFO(Frontend, "Emulation cleanup completed");
     UpdateBigPictureGameplayGuard();
+    // An autopilot run has a copy of the saves, so nobody may go on to play in this window.
+    close_pending |= Common::Autopilot::On();
     if (close_pending) {
         QTimer::singleShot(0, this, &QWidget::close);
     } else if (!boot_in_progress) {
