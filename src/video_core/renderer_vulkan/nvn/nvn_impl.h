@@ -151,8 +151,13 @@ struct Pool {
         bool valid{};
         bool hash_valid{};
         bool trusted{};
+        // How often the guest rewrites the page (EDEN_NX2_NVN_HOT_MIRROR_PAGES). From MIRROR_HOT
+        // on it stays writable and is hashed once per submission instead of trusted.
+        u8 heat{};
         u64 raw_epoch{};
     };
+    static constexpr u8 MIRROR_HOT = 8;
+    static constexpr u8 MIRROR_HOT_MAX = 12;
     static constexpr u64 MIRROR_PAGE = 4096;
     std::vector<MirrorPage> mirror_pages;
     std::vector<u64> mirror_trusted_bits;
@@ -810,6 +815,11 @@ struct Context::Impl {
         std::atomic<u64> mirror_uploads{};
         std::atomic<u64> staging_chunks_reused{};
         std::atomic<u64> mirror_pages_hashed{};
+        std::atomic<u64> mirror_arm_calls{};
+        std::atomic<u64> mirror_arm_ns{};
+        std::atomic<u64> mirror_hot_turned{};
+        std::atomic<u64> mirror_hot_cooled{};
+        std::atomic<u64> mirror_hot_arms_skipped{};
         std::atomic<u64> mirror_pages_trusted{};
         std::atomic<u64>
             mirror_pages_gpu_owned{};
@@ -869,6 +879,8 @@ struct Context::Impl {
         std::atomic<u64> reported_frames_slow{};
         std::atomic<u64> reported_span_ns{};
         std::atomic<u64> reported_idle_ns{};
+        std::atomic<u64> queue_submits{};
+        std::atomic<u64> queue_submit_cmds{};
         std::atomic<u64> reported_gpu_ns{};
         std::atomic<u64> storage_gpu_bytes{};
         std::atomic<u64> storage_gpu_pinned_bytes{};
@@ -1074,6 +1086,7 @@ struct Context::Impl {
     bool async_submit{true};
     bool async_release{true};
     u64 early_idle_us{500};
+    bool hot_mirror_pages{};
     bool gpu_idle_seen{};
     std::chrono::steady_clock::time_point gpu_idle_polled{};
     [[nodiscard]] bool ReplayGpuIdle(std::chrono::steady_clock::time_point now);
@@ -1719,6 +1732,12 @@ struct Context::Impl {
     void DetectGuestChange(Storage& s, u64 seq);
     bool TakePoolCpuWrites(Pool& pool);
     void ArmPoolMirrorPages(Pool& pool, u64 first_page, u64 last_page);
+    /// Arms a range for a mirror upload, leaving out the pages the guest rewrites all the time.
+    void ArmMirrorPagesForUpload(Pool& pool, u64 first_page, u64 last_page, u32 stamp);
+    /// True if the page is left writable; the caller must then not trust it past this submission.
+    [[nodiscard]] bool MirrorPageStaysUnarmed(Pool& pool, u64 index, u32 stamp);
+    /// Notes what the hash of a page left writable said, and lets a page that went quiet cool.
+    void NoteHotMirrorHash(Pool::MirrorPage& page, bool changed);
     [[nodiscard]] static bool PoolWrittenSince(const Pool& pool, u64 offset, u64 size, u32 gen);
     [[nodiscard]] bool StorageNeedsCommands(Storage& s, bool will_overwrite, u64 seq,
                                             bool scaled_ok = false);

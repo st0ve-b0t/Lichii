@@ -216,7 +216,14 @@ void Context::Impl::ArmPoolMirrorPages(Pool& pool, u64 first_page, u64 last_page
             const u64 byte_offset = run_begin * Pool::MIRROR_PAGE;
             const u64 byte_size = (std::min)(run_count * Pool::MIRROR_PAGE, pool.size - byte_offset);
             const Common::FrameStats::CountedTime timing{Common::FrameStats::Counter::PageArm};
+            const auto arm_begin = std::chrono::steady_clock::now();
             memory->Arm(pool.mirror_track, pool.address + byte_offset, byte_size);
+            stats.mirror_arm_ns.fetch_add(
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - arm_begin)
+                                     .count()),
+                std::memory_order_relaxed);
+            stats.mirror_arm_calls.fetch_add(1, std::memory_order_relaxed);
             run_count = 0;
         }
     };
@@ -240,6 +247,75 @@ void Context::Impl::ArmPoolMirrorPages(Pool& pool, u64 first_page, u64 last_page
         ++run_count;
     }
     flush_arm();
+}
+
+bool Context::Impl::MirrorPageStaysUnarmed(Pool& pool, u64 index, u32 stamp) {
+    if (!hot_mirror_pages || index >= pool.mirror_pages.size() ||
+        (index >> 6) >= pool.mirror_armed_bits.size()) {
+        return false;
+    }
+    Pool::MirrorPage& page = pool.mirror_pages[static_cast<size_t>(index)];
+    if (page.heat < Pool::MIRROR_HOT) {
+        const bool armed = (pool.mirror_armed_bits[static_cast<size_t>(index >> 6)] >>
+                            (index & 63) & 1) != 0;
+        // A page checked before that isn't armed now was written since.
+        if (armed || !page.valid || page.checked == stamp) {
+            return false;
+        }
+        page.heat += 2;
+        if (page.heat < Pool::MIRROR_HOT) {
+            return false;
+        }
+        page.heat = Pool::MIRROR_HOT_MAX;
+        stats.mirror_hot_turned.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (page.checked != stamp) {
+        stats.mirror_hot_arms_skipped.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+void Context::Impl::NoteHotMirrorHash(Pool::MirrorPage& page, bool changed) {
+    if (page.heat < Pool::MIRROR_HOT) {
+        return;
+    }
+    if (changed) {
+        page.heat = Pool::MIRROR_HOT_MAX;
+    } else if (--page.heat < Pool::MIRROR_HOT) {
+        page.heat = 0;
+        stats.mirror_hot_cooled.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void Context::Impl::ArmMirrorPagesForUpload(Pool& pool, u64 first_page, u64 last_page,
+                                            u32 stamp) {
+    if (!hot_mirror_pages || pool.mirror_armed_bits.empty()) {
+        ArmPoolMirrorPages(pool, first_page, last_page);
+        return;
+    }
+    constexpr u64 NONE = ~u64{0};
+    u64 run_begin = NONE;
+    const auto flush_run = [&](u64 end) {
+        if (run_begin != NONE) {
+            ArmPoolMirrorPages(pool, run_begin, end - 1);
+            run_begin = NONE;
+        }
+    };
+    last_page = (std::min)(last_page, static_cast<u64>(pool.mirror_armed_bits.size()) * 64 - 1);
+    for (u64 index = first_page; index <= last_page; ++index) {
+        const u64 word = pool.mirror_armed_bits[static_cast<size_t>(index >> 6)];
+        if ((index & 63) == 0 && index + 63 <= last_page && word == ~u64{0}) {
+            flush_run(index);
+            index += 63;
+            continue;
+        }
+        if ((word >> (index & 63) & 1) != 0 || MirrorPageStaysUnarmed(pool, index, stamp)) {
+            flush_run(index);
+        } else if (run_begin == NONE) {
+            run_begin = index;
+        }
+    }
+    flush_run(last_page + 1);
 }
 
 bool Context::Impl::PoolWrittenSince(const Pool& pool, u64 offset, u64 size, u32 gen) {

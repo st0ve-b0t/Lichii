@@ -216,6 +216,10 @@ Context::Impl::Impl(const Device& device_, std::mutex& submit_mutex_,
     if (const char* value = std::getenv("EDEN_NX2_NVN_ASYNC_RELEASE")) {
         async_release = value[0] != '0';
     }
+    if (const char* value = std::getenv("EDEN_NX2_NVN_HOT_MIRROR_PAGES")) {
+        hot_mirror_pages = std::string_view{value} == "1";
+        LOG_INFO(Render_Vulkan, "[nvn] hot mirror pages: {}", hot_mirror_pages ? "on" : "off");
+    }
     if (const char* value = std::getenv("EDEN_NX2_NVN_EARLY_IDLE_US")) {
         early_idle_us = std::strtoull(value, nullptr, 10);
     }
@@ -2883,6 +2887,18 @@ std::string Context::DescribeState() const {
         s.render_size_changes.load(), s.reported_frames.load(), s.reported_frames_slow.load(),
         s.reported_span_ns.load() / 1'000'000, s.reported_idle_ns.load() / 1'000'000,
         s.reported_gpu_ns.load() / 1'000'000);
+    if (CounterEngine* engine = impl->counters_published.load(std::memory_order_acquire)) {
+        const CounterEngineStats& c = engine->Stats();
+        text += fmt::format(" gpu_whole(busy_ms/gap_ms/long_gap_ms/long_gaps)={}/{}/{}/{}",
+                            c.gpu_busy_ns.load() / 1'000'000, c.gpu_gap_ns.load() / 1'000'000,
+                            c.gpu_long_gap_ns.load() / 1'000'000, c.gpu_long_gaps.load());
+    }
+    text += fmt::format(
+        " queue_submits(n/cmds)={}/{} mirror_arm(calls/ms)={}/{} "
+        "mirror_hot(turned/cooled/arms_skipped)={}/{}/{}",
+        s.queue_submits.load(), s.queue_submit_cmds.load(), s.mirror_arm_calls.load(),
+        s.mirror_arm_ns.load() / 1'000'000, s.mirror_hot_turned.load(),
+        s.mirror_hot_cooled.load(), s.mirror_hot_arms_skipped.load());
     if (const LineGuardStats& g = *impl->line_guard_stats;
         g.line_bytes.load() + g.exact_bytes.load() != 0) {
         text += fmt::format(" wbl[lineMiB={} exactMiB={} armed={} hot={} waits={}/{}ms timeouts={} "

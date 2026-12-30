@@ -1591,7 +1591,8 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
             page.hash_valid && (!pool.raw_mirror_enabled || !pool.split_runs.empty() || !tracked ||
                                 page.raw_epoch == impl.mirror_raw_write_epoch);
         if (page.valid && hash_fresh) {
-            if (settled) {
+            const bool hot = settled && impl.MirrorPageStaysUnarmed(pool, index, stamp);
+            if (settled && !hot) {
                 if (arm_first == ~u64{0}) {
                     arm_first = index;
                 }
@@ -1604,7 +1605,10 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
                 page.checked = stamp;
                 page.raw_epoch = pool.split_runs.empty() ? impl.mirror_raw_write_epoch
                                                          : pool.split_raw_epoch_seen;
-                pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled);
+                pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled && !hot);
+                if (hot) {
+                    impl.NoteHotMirrorHash(page, false);
+                }
                 continue;
             }
         }
@@ -1661,7 +1665,7 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
         return false;
     }
     if (tracked) {
-        impl.ArmPoolMirrorPages(pool, first, last_page);
+        impl.ArmMirrorPagesForUpload(pool, first, last_page, stamp);
     }
     u64 hashed = 0;
     u64 trusted = 0;
@@ -1712,7 +1716,11 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
         page.checked = stamp;
         page.raw_epoch =
             pool.split_runs.empty() ? impl.mirror_raw_write_epoch : pool.split_raw_epoch_seen;
-        pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled);
+        const bool hot = page.heat >= Pool::MIRROR_HOT;
+        pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled && !hot);
+        if (hot) {
+            impl.NoteHotMirrorHash(page, changed);
+        }
         if (!changed) {
             continue;
         }
@@ -1943,6 +1951,7 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
                 const bool full_page = row_count == 0 && offset <= page_begin && page_end <= end;
                 Pool::MirrorPage& mirror_page = pool.mirror_pages[static_cast<size_t>(page)];
                 mirror_page.hash_valid = false;
+                mirror_page.heat = 0;
                 if (tracked && (full_page || (mirror_page.valid && mirror_page.trusted))) {
                     mirror_page.valid = true;
                     mirror_page.checked = stamp;
@@ -8804,6 +8813,8 @@ void Recorder::SubmitSegments(std::span<const VkSemaphore> binary_signals) {
         std::scoped_lock lock{impl.submit_mutex};
         const auto submit_locked = std::chrono::steady_clock::now();
         VkResult result = impl.queue.Submit(submits);
+        impl.stats.queue_submits.fetch_add(1, std::memory_order_relaxed);
+        impl.stats.queue_submit_cmds.fetch_add(submits.size(), std::memory_order_relaxed);
         if (const u64 from = impl.options.simulate_device_loss_from_seq;
             from != 0 && flight.seq >= from) {
             result = VK_ERROR_DEVICE_LOST;
@@ -9257,6 +9268,8 @@ void Context::Impl::RunSubmitJob(SubmitJob& job) {
             const Common::FrameStats::Scope submit_stall{Common::FrameStats::Cause::QueueSubmit};
             std::scoped_lock lock{submit_mutex};
             VkResult result = queue.Submit(job.submits);
+            stats.queue_submits.fetch_add(1, std::memory_order_relaxed);
+            stats.queue_submit_cmds.fetch_add(job.cmds.size(), std::memory_order_relaxed);
             if (const u64 from = options.simulate_device_loss_from_seq;
                 from != 0 && max_seq >= from) {
                 result = VK_ERROR_DEVICE_LOST;

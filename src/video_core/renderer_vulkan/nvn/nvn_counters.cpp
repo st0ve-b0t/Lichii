@@ -697,6 +697,7 @@ void CounterEngine::Complete(CounterFlight* reports, GpuSpanFlight* spans,
                     gpu_busy.Add(static_cast<u64>(begin_ns), static_cast<u64>(end_ns));
                 Common::FrameStats::Count(Common::FrameStats::Counter::GpuBusy, busy_ns);
                 Common::Loading::NoteGpuBusy(busy_ns);
+                NoteGpuSpanWhole(static_cast<u64>(begin_ns), static_cast<u64>(end_ns));
             }
         }
         spans->spans.clear();
@@ -705,6 +706,39 @@ void CounterEngine::Complete(CounterFlight* reports, GpuSpanFlight* spans,
     if (reports) {
         CompleteReports(*reports, memory, report_clock);
     }
+}
+
+void CounterEngine::NoteGpuSpanWhole(u64 begin_ns, u64 end_ns) {
+    // Submissions complete in order, but the GPU runs the command buffers of several of them
+    // interleaved, so the spans are sorted before they are added up.
+    constexpr u64 SETTLE_NS = 500'000'000;
+    constexpr u64 LONG_GAP_NS = 500'000;
+    whole_spans.emplace_back(begin_ns, end_ns);
+    whole_newest = (std::max)(whole_newest, end_ns);
+    if (whole_spans.size() < 256 || whole_newest < SETTLE_NS) {
+        return;
+    }
+    std::ranges::sort(whole_spans);
+    const u64 settled = whole_newest - SETTLE_NS;
+    size_t used = 0;
+    for (; used < whole_spans.size() && whole_spans[used].first < settled; ++used) {
+        const auto [begin, end] = whole_spans[used];
+        if (whole_covered_to != 0 && begin > whole_covered_to) {
+            const u64 gap = begin - whole_covered_to;
+            stats.gpu_gap_ns.fetch_add(gap, std::memory_order_relaxed);
+            if (gap >= LONG_GAP_NS) {
+                stats.gpu_long_gap_ns.fetch_add(gap, std::memory_order_relaxed);
+                stats.gpu_long_gaps.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        const u64 from = (std::max)(begin, whole_covered_to);
+        if (end > from) {
+            stats.gpu_busy_ns.fetch_add(end - from, std::memory_order_relaxed);
+            whole_covered_to = end;
+        }
+    }
+    whole_spans.erase(whole_spans.begin(),
+                      whole_spans.begin() + static_cast<std::ptrdiff_t>(used));
 }
 
 void CounterEngine::CompleteReports(CounterFlight& flight, VideoCommon::Nvn::GuestMemory* memory,

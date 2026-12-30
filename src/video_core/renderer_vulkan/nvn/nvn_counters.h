@@ -250,6 +250,10 @@ struct GpuSpanFlight {
 };
 
 struct CounterEngineStats {
+    std::atomic<u64> gpu_busy_ns{};
+    std::atomic<u64> gpu_gap_ns{};
+    std::atomic<u64> gpu_long_gap_ns{};
+    std::atomic<u64> gpu_long_gaps{};
     std::atomic<u64> conditions_gpu{};
     std::atomic<u64> conditions_prefetched{};
     std::atomic<u64> conditions_cpu{};
@@ -408,6 +412,12 @@ private:
     VideoCommon::Nvn::GpuClockMap clock_map{VideoCommon::Nvn::GpuClockMap::PolicyFromEnvironment()};
     u64 last_ticks{};
     u64 tick_epoch{};
+    /// Adds a span to the whole-run busy and idle times. The report clock covers only a frame's
+    /// first to last timestamp report; this leaves out nothing but paused texture uploads.
+    void NoteGpuSpanWhole(u64 begin_ns, u64 end_ns);
+    std::vector<std::pair<u64, u64>> whole_spans;
+    u64 whole_newest{};
+    u64 whole_covered_to{};
     Common::FrameStats::BusyClock gpu_busy;
 
     CounterEngineStats stats;
