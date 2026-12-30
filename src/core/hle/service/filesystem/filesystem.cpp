@@ -9,8 +9,10 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/debugger/nx2_autopilot.h"
 #include "core/file_sys/bis_factory.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/control_metadata.h"
@@ -33,6 +35,13 @@
 #include "core/loader/loader.h"
 
 namespace Service::FileSystem {
+
+/// Where the saves are. An autopilot run gets a copy of those of `program_id` instead.
+static std::string SaveDirectory(u64 program_id) {
+    const auto real = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    return Common::FS::PathToUTF8String(
+        Common::Autopilot::On() ? Core::Autopilot::SaveDirectory(real, program_id) : real);
+}
 
 static FileSys::VirtualDir GetDirectoryRelativeWrapped(FileSys::VirtualDir base,
                                                        std::string_view dir_name_) {
@@ -382,12 +391,10 @@ std::shared_ptr<SaveDataController> FileSystemController::OpenSaveDataController
 
 std::shared_ptr<FileSys::SaveDataFactory> FileSystemController::CreateSaveDataFactory(
     ProgramId program_id) {
-    using EdenPath = Common::FS::EdenPath;
     const auto rw_mode = FileSys::OpenMode::ReadWrite;
 
     auto vfs = system.GetFilesystem();
-    const auto save_directory =
-        vfs->OpenDirectory(Common::FS::GetEdenPathString(EdenPath::SaveDir), rw_mode);
+    const auto save_directory = vfs->OpenDirectory(SaveDirectory(program_id), rw_mode);
     return std::make_shared<FileSys::SaveDataFactory>(system, program_id,
                                                       std::move(save_directory));
 }
@@ -789,7 +796,7 @@ void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool ove
 }
 
 void FileSystemController::InitTempStorage() {
-    const auto save_directory = system.GetFilesystem()->OpenDirectory(Common::FS::GetEdenPathString(Common::FS::EdenPath::SaveDir), FileSys::OpenMode::ReadWrite);
+    const auto save_directory = system.GetFilesystem()->OpenDirectory(SaveDirectory(0), FileSys::OpenMode::ReadWrite);
     if (save_directory != nullptr) {
         save_directory->DeleteSubdirectoryRecursive("temp");
     }
