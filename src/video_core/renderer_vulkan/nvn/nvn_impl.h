@@ -152,6 +152,8 @@ struct Pool {
         bool valid{};
         bool hash_valid{};
         bool trusted{};
+        MirrorHeat heat;
+        u32 waits{}; ///< Impl::waits_passed when the page was hashed.
         u64 raw_epoch{};
     };
     static constexpr u64 MIRROR_PAGE = 4096;
@@ -1720,6 +1722,18 @@ struct Context::Impl {
     void DetectGuestChange(Storage& s, u64 seq);
     bool TakePoolCpuWrites(Pool& pool);
     void ArmPoolMirrorPages(Pool& pool, u64 first_page, u64 last_page);
+    /// Arms a range that is about to be uploaded, except for its hot pages.
+    void ArmMirrorPagesForUpload(Pool& pool, u64 first_page, u64 last_page, u32 stamp);
+    /// Whether the page stays writable. It is then only up to date until the next wait.
+    [[nodiscard]] static bool MirrorPageStaysUnarmed(Pool& pool, u64 index, u32 stamp);
+    /// Whether the page was already checked in this submission. A hot page has to be checked again
+    /// after a wait, as the guest may have written to it before it let the wait pass.
+    [[nodiscard]] bool MirrorPageChecked(const Pool::MirrorPage& page, u32 stamp) const noexcept {
+        return page.valid && page.checked == stamp &&
+               (!page.heat.Hot() || page.waits == waits_passed);
+    }
+    /// Counts waits for events and syncs.
+    u32 waits_passed{};
     [[nodiscard]] static bool PoolWrittenSince(const Pool& pool, u64 offset, u64 size, u32 gen);
     [[nodiscard]] bool StorageNeedsCommands(Storage& s, bool will_overwrite, u64 seq,
                                             bool scaled_ok = false);

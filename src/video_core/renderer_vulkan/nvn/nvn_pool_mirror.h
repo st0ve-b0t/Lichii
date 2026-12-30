@@ -93,6 +93,40 @@ inline void SubtractSortedRanges(std::span<const std::pair<u64, u64>> parts,
     }
 }
 
+/// How often the guest rewrites a mirrored page. Protecting a page costs a system call and the next
+/// write to it a fault, so a hot page stays writable and is hashed once per submission instead.
+class MirrorHeat {
+public:
+    static constexpr u8 REWRITES = 4;
+    static constexpr u8 QUIET_HASHES = 5;
+
+    [[nodiscard]] bool Hot() const noexcept {
+        return quiet_left != 0;
+    }
+    /// The guest wrote to the page since it was protected.
+    void NoteRewrite() noexcept {
+        if (!Hot() && ++rewrites >= REWRITES) {
+            quiet_left = QUIET_HASHES;
+        }
+    }
+    /// The page was hashed. True if it was hot and is no longer, so it has to be protected again.
+    bool NoteHash(bool changed) noexcept {
+        if (!Hot()) {
+            return false;
+        }
+        quiet_left = changed ? QUIET_HASHES : static_cast<u8>(quiet_left - 1);
+        if (Hot()) {
+            return false;
+        }
+        rewrites = 0;
+        return true;
+    }
+
+private:
+    u8 rewrites{};
+    u8 quiet_left{};
+};
+
 class MirrorPages {
 public:
     static constexpr u64 PAGE = 4096;

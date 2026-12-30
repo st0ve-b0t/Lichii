@@ -242,6 +242,52 @@ void Context::Impl::ArmPoolMirrorPages(Pool& pool, u64 first_page, u64 last_page
     flush_arm();
 }
 
+bool Context::Impl::MirrorPageStaysUnarmed(Pool& pool, u64 index, u32 stamp) {
+    if (index >= pool.mirror_pages.size() || (index >> 6) >= pool.mirror_armed_bits.size()) {
+        return false;
+    }
+    Pool::MirrorPage& page = pool.mirror_pages[static_cast<size_t>(index)];
+    if (!page.heat.Hot()) {
+        const bool armed =
+            (pool.mirror_armed_bits[static_cast<size_t>(index >> 6)] >> (index & 63) & 1) != 0;
+        // A page that was checked in an earlier submission and isn't armed was written since.
+        if (armed || !page.valid || page.checked == stamp) {
+            return false;
+        }
+        page.heat.NoteRewrite();
+    }
+    return page.heat.Hot();
+}
+
+void Context::Impl::ArmMirrorPagesForUpload(Pool& pool, u64 first_page, u64 last_page, u32 stamp) {
+    if (pool.mirror_armed_bits.empty()) {
+        return;
+    }
+    constexpr u64 NONE = ~u64{0};
+    u64 run_begin = NONE;
+    const auto flush_run = [&](u64 end) {
+        if (run_begin != NONE) {
+            ArmPoolMirrorPages(pool, run_begin, end - 1);
+            run_begin = NONE;
+        }
+    };
+    last_page = (std::min)(last_page, static_cast<u64>(pool.mirror_armed_bits.size()) * 64 - 1);
+    for (u64 index = first_page; index <= last_page; ++index) {
+        const u64 word = pool.mirror_armed_bits[static_cast<size_t>(index >> 6)];
+        if ((index & 63) == 0 && index + 63 <= last_page && word == ~u64{0}) {
+            flush_run(index);
+            index += 63;
+            continue;
+        }
+        if ((word >> (index & 63) & 1) != 0 || MirrorPageStaysUnarmed(pool, index, stamp)) {
+            flush_run(index);
+        } else if (run_begin == NONE) {
+            run_begin = index;
+        }
+    }
+    flush_run(last_page + 1);
+}
+
 bool Context::Impl::PoolWrittenSince(const Pool& pool, u64 offset, u64 size, u32 gen) {
     if (size == 0) {
         return false;
