@@ -525,6 +525,19 @@ public:
         return present_queue;
     }
 
+    /// The queue that binds memory to sparse buffers of the NVN pools, null without one. RADV has
+    /// it in a family of its own, made only for EDEN_NX2_TRY_SPARSE_POOLS=1.
+    const vk::Queue* GetSparseBufferQueue() const {
+        if (!features.features.sparseBinding || !features.features.sparseResidencyBuffer) {
+            return nullptr;
+        }
+        return graphics_family_sparse_binding ? &graphics_queue
+               : sparse_family                ? &sparse_queue
+                                              : nullptr;
+    }
+
+    static bool WantsSparsePools();
+
     /// Returns main graphics queue family index.
     u32 GetGraphicsFamily() const {
         return graphics_family;
@@ -1719,12 +1732,14 @@ private:
     vk::Device logical;          ///< Logical device.
     vk::Queue graphics_queue;    ///< Main graphics queue.
     vk::Queue present_queue;     ///< Main present queue.
+    vk::Queue sparse_queue;      ///< Only binds sparse memory, see GetSparseBufferQueue.
     vk::PipelineCache static_pipeline_cache;
     bool owns_static_pipeline_cache{};
     u32 instance_version{};      ///< Vulkan instance version.
     u32 graphics_family{};       ///< Main graphics queue family index.
     u32 present_family{};        ///< Main present queue family index.
     bool graphics_family_sparse_binding{};
+    std::optional<u32> sparse_family; ///< Family of sparse_queue.
 
     struct Extensions {
 #define EXTENSION(prefix, macro_name, var_name) bool var_name{};

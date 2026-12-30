@@ -2737,6 +2737,15 @@ std::string Context::DescribeState() const {
                         impl->pool_ns_import.load() / 1'000'000,
                         impl->pool_ns_buffer.load() / 1'000'000,
                         impl->pool_bytes.load() >> 20);
+    if (const auto& sparse = impl->sparse_pools; sparse.pools.load() != 0) {
+        text += fmt::format(" sparse_pools(n/MB/in_use_MB/saved_MB)={}/{}/{}/{} "
+                            "(binds/late/failed/ms/slowest_ms)={}/{}/{}/{:.1f}/{:.2f}",
+                            sparse.pools.load(), sparse.bytes.load() >> 20,
+                            sparse.committed_bytes.load() >> 20,
+                            (sparse.bytes.load() - sparse.committed_bytes.load()) >> 20,
+                            sparse.binds.load(), sparse.late.load(), sparse.failed.load(),
+                            sparse.bind_ns.load() / 1e6, sparse.slowest_ns.load() / 1e6);
+    }
     text += fmt::format(" imports(n/ms/MB)={}/{}/{} pools_in_chunks={} import_fallbacks={} "
                         "backed_in_background={} raw_rebuilds={}",
                         impl->chunk_imports.load(), impl->chunk_import_ns.load() / 1'000'000,

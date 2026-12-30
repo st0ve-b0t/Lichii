@@ -108,7 +108,169 @@ bool Context::Impl::OwedLandingsOn() {
     return on;
 }
 
-vk::Buffer Context::Impl::CreateMirrorBuffer(const Pool& pool) {
+vk::Buffer Context::Impl::CreateSparsePoolBuffer(Pool& pool) {
+    // The memory behind virtual pools holds mostly render targets, which have images of their own.
+    constexpr u64 MinimumSize = u64{64} << 20;
+    if (!Device::WantsSparsePools() || (pool.flags & PoolFlag::Physical) == 0 ||
+        pool.size < MinimumSize) {
+        return {};
+    }
+    if (device.GetSparseBufferQueue() == nullptr) {
+        LOG_WARNING(Render_Vulkan, "[nvn] sparse pools: the device has no queue for them");
+        return {};
+    }
+    const PoolChunks chunks{pool.size};
+    const VkBufferCreateInfo ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+        .size = chunks.Size(),
+        .usage = pool_usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = 0,
+        .pQueueFamilyIndices = nullptr,
+    };
+    const auto& dld = device.GetDispatchLoader();
+    VkBuffer handle{};
+    if (dld.vkCreateBuffer(*device.GetLogical(), &ci, nullptr, &handle) != VK_SUCCESS) {
+        LOG_WARNING(Render_Vulkan, "[nvn] sparse pools: no buffer of {} MiB", ci.size >> 20);
+        return {};
+    }
+    vk::Buffer buffer{handle, *device.GetLogical(), vma.get(), VK_NULL_HANDLE, {}, false, {}, dld};
+    const VkBufferMemoryRequirementsInfo2 requirements_info{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+        .pNext = nullptr,
+        .buffer = handle,
+    };
+    VkMemoryRequirements2 queried{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        .pNext = nullptr,
+        .memoryRequirements = {},
+    };
+    dld.vkGetBufferMemoryRequirements2(*device.GetLogical(), &requirements_info, &queried);
+    VkMemoryRequirements& requirements = queried.memoryRequirements;
+    if (requirements.alignment == 0 || PoolChunks::ChunkBytes % requirements.alignment != 0) {
+        LOG_WARNING(Render_Vulkan, "[nvn] sparse pools: unsuitable block size {}",
+                    requirements.alignment);
+        return {};
+    }
+    requirements.size = PoolChunks::ChunkBytes;
+    pool.commit = std::make_unique<PoolCommit>(*allocator, pool.size, requirements);
+    sparse_pools.pools.fetch_add(1, std::memory_order_relaxed);
+    sparse_pools.bytes.fetch_add(ci.size, std::memory_order_relaxed);
+    LOG_INFO(Render_Vulkan,
+             "[nvn] sparse pools: pool {:#x} ({} MiB, flags {:#x}) gets its memory on first use",
+             pool.address, pool.size >> 20, pool.flags);
+    return buffer;
+}
+
+bool Context::Impl::CommitSparsePoolRange(Pool& pool, u64 offset, u64 size, bool late) {
+    PoolCommit& commit = *pool.commit;
+    std::vector<u64> missing;
+    commit.chunks.ForEachMissing(offset, size, [&](u64 chunk) { missing.push_back(chunk); });
+    if (missing.empty()) {
+        return true;
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    const size_t kept = commit.allocations.size();
+    std::vector<VkSparseMemoryBind> binds;
+    binds.reserve(missing.size());
+    commit.allocations.reserve(kept + missing.size());
+    VkResult result = VK_SUCCESS;
+    for (const u64 chunk : missing) {
+        VkDeviceMemory memory{};
+        VkDeviceSize memory_offset{};
+        const VmaAllocation allocation =
+            allocator->AllocateSparseMemory(commit.chunk, memory, memory_offset);
+        if (allocation == VK_NULL_HANDLE) {
+            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            break;
+        }
+        commit.allocations.push_back(allocation);
+        binds.push_back({
+            .resourceOffset = chunk * PoolChunks::ChunkBytes,
+            .size = PoolChunks::ChunkBytes,
+            .memory = memory,
+            .memoryOffset = memory_offset,
+            .flags = 0,
+        });
+    }
+    if (result == VK_SUCCESS) {
+        const VkSparseBufferMemoryBindInfo buffer_bind{
+            .buffer = *pool.buffer,
+            .bindCount = static_cast<u32>(binds.size()),
+            .pBinds = binds.data(),
+        };
+        const VkBindSparseInfo info{
+            .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            .pNext = nullptr,
+            .waitSemaphoreCount = 0,
+            .pWaitSemaphores = nullptr,
+            .bufferBindCount = 1,
+            .pBufferBinds = &buffer_bind,
+            .imageOpaqueBindCount = 0,
+            .pImageOpaqueBinds = nullptr,
+            .imageBindCount = 0,
+            .pImageBinds = nullptr,
+            .signalSemaphoreCount = 0,
+            .pSignalSemaphores = nullptr,
+        };
+        const vk::Fence fence = device.GetLogical().CreateFence({
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        });
+        {
+            std::scoped_lock lock{submit_mutex};
+            result = device.GetSparseBufferQueue()->BindSparse(info, *fence);
+        }
+        if (result == VK_SUCCESS) {
+            // Nothing submitted uses these chunks yet, so only the binding itself is waited for.
+            result = fence.Wait();
+        }
+    }
+    if (result != VK_SUCCESS) {
+        while (commit.allocations.size() > kept) {
+            allocator->FreeSparseMemory(commit.allocations.back());
+            commit.allocations.pop_back();
+        }
+        if (sparse_pools.failed.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_ERROR(Render_Vulkan,
+                      "[nvn] sparse pools: no memory for pool {:#x} +{:#x} ({:#x} bytes): {}",
+                      pool.address, offset, size, static_cast<int>(result));
+        }
+        return false;
+    }
+    for (const u64 chunk : missing) {
+        commit.chunks.Commit(chunk);
+    }
+    const u64 spent = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - begin)
+                                           .count());
+    sparse_pools.committed_bytes.fetch_add(missing.size() * PoolChunks::ChunkBytes,
+                                           std::memory_order_relaxed);
+    sparse_pools.bind_ns.fetch_add(spent, std::memory_order_relaxed);
+    if (spent > sparse_pools.slowest_ns.load(std::memory_order_relaxed)) {
+        sparse_pools.slowest_ns.store(spent, std::memory_order_relaxed);
+    }
+    if (late) {
+        sparse_pools.late.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (sparse_pools.binds.fetch_add(1, std::memory_order_relaxed) < 64) {
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] sparse pools: pool {:#x} +{:#x} ({:#x} bytes){}: {} MiB more, {} of {} MiB "
+                 "in use, {:.2f} ms",
+                 pool.address, offset, size, late ? " late" : "",
+                 (missing.size() * PoolChunks::ChunkBytes) >> 20,
+                 commit.chunks.CommittedBytes() >> 20, commit.chunks.Size() >> 20, spent / 1e6);
+    }
+    return true;
+}
+
+vk::Buffer Context::Impl::CreateMirrorBuffer(Pool& pool) {
+    if (vk::Buffer sparse = CreateSparsePoolBuffer(pool)) {
+        return sparse;
+    }
     if (OwedLandingsOn() && guest_landing && (pool.flags & PoolFlag::CpuCached) != 0 &&
         (pool.flags & PoolFlag::Physical) == 0 && pool.size >= (u64{64} << 10) &&
         pool.size <= (u64{64} << 20)) {
@@ -936,6 +1098,7 @@ bool Context::Impl::UploadPoolRanges(std::span<const PoolUpload> ranges, bool in
             Pool* const pool = range.pool;
             const VkBuffer destination = pool->Handle();
             const u64 end = (std::min)(range.offset + range.size, pool->size);
+            CommitPoolRange(*pool, range.offset, range.size);
             for (u64 offset = range.offset; offset < end; offset += staging_size) {
                 const u64 count = (std::min)(staging_size, end - offset);
                 const auto scan_begin = Clock::now();
@@ -2193,6 +2356,11 @@ u32 Context::Impl::PromoteMissedRawPools(const VideoCommon::RawCoverageRing& win
 
 bool Context::Impl::PromoteRawMirrorPool(Pool& pool, u64 miss_address) {
     EnsureBacking(pool);
+    // Shaders reach all of it by address from here on.
+    if (!CommitPoolRange(pool, 0, pool.size)) {
+        pool.raw_mirror_refused = true;
+        return false;
+    }
     if (pool.backing != Pool::Backing::Mirror || !pool.buffer || pool.mirror_pages.empty()) {
         pool.raw_mirror_refused = true;
         return false;

@@ -56,6 +56,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_mesh_indirect.h"
 #include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pending_write_index.h"
+#include "video_core/renderer_vulkan/nvn/nvn_pool_chunks.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pool_mirror.h"
 #include "video_core/renderer_vulkan/nvn/nvn_quad_indirect.h"
 #include "video_core/renderer_vulkan/nvn/nvn_owed_landing.h"
@@ -112,6 +113,24 @@ constexpr u32 Physical = 1u << 8;
 constexpr u32 Virtual = 1u << 9;
 }
 
+/// The memory of a pool buffer that gets it on first use (EDEN_NX2_TRY_SPARSE_POOLS).
+struct PoolCommit {
+    PoolCommit(const MemoryAllocator& allocator_, u64 size, const VkMemoryRequirements& chunk_)
+        : allocator{allocator_}, chunks{size}, chunk{chunk_} {}
+    ~PoolCommit() {
+        for (const VmaAllocation allocation : allocations) {
+            allocator.FreeSparseMemory(allocation);
+        }
+    }
+    PoolCommit(const PoolCommit&) = delete;
+    PoolCommit& operator=(const PoolCommit&) = delete;
+
+    const MemoryAllocator& allocator;
+    PoolChunks chunks;
+    VkMemoryRequirements chunk;
+    std::vector<VmaAllocation> allocations;
+};
+
 struct Pool {
     enum class Backing {
         None,
@@ -136,6 +155,7 @@ struct Pool {
     bool upload_pending{false};
     std::shared_ptr<ImportedChunk> chunk;
     ImportedBuffer imported;
+    std::unique_ptr<PoolCommit> commit; ///< Goes after buffer, which it holds the memory of.
     vk::Buffer buffer;
     u8* host{};
     u64 device_address{};
@@ -794,7 +814,15 @@ struct Context::Impl {
     /// Test build: EDEN_NX2_NVN_OWED_LANDINGS=1.
     [[nodiscard]] static bool OwedLandingsOn();
     /// The CPU can read these from the card, so pages can be landed when the guest asks for them.
-    [[nodiscard]] vk::Buffer CreateMirrorBuffer(const Pool& pool);
+    [[nodiscard]] vk::Buffer CreateMirrorBuffer(Pool& pool);
+    [[nodiscard]] vk::Buffer CreateSparsePoolBuffer(Pool& pool);
+    /// Gives the range of the pool's buffer memory, before the commands that use it are submitted.
+    /// Resolving a range does this. Writes and uploads do it again (late), as every range that is
+    /// read was uploaded or written first. Replay thread. False without memory.
+    bool CommitPoolRange(Pool& pool, u64 offset, u64 size, bool late = true) {
+        return !pool.commit || CommitSparsePoolRange(pool, offset, size, late);
+    }
+    bool CommitSparsePoolRange(Pool& pool, u64 offset, u64 size, bool late);
     CpuLandings cpu_landings;
     [[nodiscard]] bool HostImportEnabled() const noexcept {
         return options.allow_host_import && importer && importer->Available() &&
@@ -1007,6 +1035,16 @@ struct Context::Impl {
     std::atomic<u64> pool_ns_import{0};
     std::atomic<u64> pool_ns_buffer{0};
     std::atomic<u64> pool_bytes{0};
+    struct {
+        std::atomic<u64> pools{};
+        std::atomic<u64> bytes{};
+        std::atomic<u64> committed_bytes{};
+        std::atomic<u64> binds{};
+        std::atomic<u64> bind_ns{};
+        std::atomic<u64> slowest_ns{};
+        std::atomic<u64> late{};
+        std::atomic<u64> failed{};
+    } sparse_pools;
     std::atomic<u64> pool_slow_logged{0};
     std::vector<std::shared_ptr<ImportedChunk>> import_chunks;
     std::atomic<bool> has_imported_guest_ranges{false};
