@@ -3935,6 +3935,20 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     loading_screen->show();
 
     emulation_running = true;
+    if (Common::Autopilot::On()) {
+        // EDEN_NX2_AUTOPILOT_CHECK=fullscreen asks from its own thread; this is what F11 does.
+        auto* const timer = new QTimer(this);
+        connect(timer, &QTimer::timeout, this, [this, done = 0U]() mutable {
+            if (done == Common::Autopilot::g_fullscreen_asked.load(std::memory_order_acquire)) {
+                return;
+            }
+            ++done;
+            ui->action_Fullscreen->trigger();
+            LOG_INFO(Frontend, "Autopilot | Switch {}: full screen is {}, window {}x{}", done,
+                     ui->action_Fullscreen->isChecked() ? "on" : "off", width(), height());
+        });
+        timer->start(50);
+    }
     UpdateBigPictureGameplayGuard();
     fullscreen_hint_shown = false;
     update_input_timer.setInterval(default_input_update_timeout);
