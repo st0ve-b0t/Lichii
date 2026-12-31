@@ -3491,7 +3491,15 @@ BufferRef DrawContext::TryCopyMirrorRangeToArena(Pool& pool, u64 pool_offset, u6
     if (InlineUpdatePending(address, size)) {
         return {};
     }
-    if (!host->HostMirrorNeedsUpload(pool, pool_offset, size)) {
+    if ((draws_ab & 1) == 0) [[unlikely]] {
+        const u64 seq = host->HostFlight().seq;
+        if (HasOverlappingShadow(pool, pool_offset, pool_offset + size) ||
+            impl.NeedsGpuFlushForUniform(address, address + size, seq) ||
+            host->HostMirrorHasPendingGpuWrites(pool, pool_offset, size) ||
+            !host->HostMirrorNeedsUpload(pool, pool_offset, size)) {
+            return {};
+        }
+    } else if (!host->HostMirrorNeedsUpload(pool, pool_offset, size)) {
         // Writes to imported runs are counted elsewhere.
         current = pool.split_runs.empty();
         return {};
@@ -3534,7 +3542,8 @@ bool DrawContext::ResolveBuffer(u64 address, u64 size, bool write, BufferRef& ou
     out.range = size;
     out.pool = pool;
     out.pool_offset = offset;
-    if (pool->backing == Pool::Backing::Mirror && size != 0 && !pool->split_runs.empty() &&
+    if (pool->backing == Pool::Backing::Mirror && size != 0 &&
+        (!pool->split_runs.empty() || (draws_ab & 2) == 0) &&
         !pool->HasPendingMirrorWrite(offset, size)) {
         if (const Pool::SplitRun* run = pool->FindSplitRun(offset, size)) {
             out.buffer = *run->imported.buffer;

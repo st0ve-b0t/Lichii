@@ -1179,6 +1179,8 @@ struct Context::Impl {
     void InvalidatePendingInlineBytes(u64 seq);
     void InvalidatePendingInlineBytesOverlapping(u64 address, u64 size);
     void ErasePendingPoolWritesForSeq(u64 seq);
+    /// Test build: EDEN_NX2_NVN_DRAWS_AB=<frames> switches the cheaper draws within a launch.
+    static void StepDrawsAb();
     [[nodiscard]] bool NeedsGpuFlushForUniform(u64 begin, u64 end, u64 current_seq);
     void ApplyPendingInlineWrites(u64 base_address, u8* dst, u64 size, u64 current_seq,
                                   std::vector<std::pair<u64, u64>>* written = nullptr) const;

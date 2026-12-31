@@ -136,6 +136,10 @@ private:
     std::vector<u32> wide;
 };
 
+/// Test build: what EDEN_NX2_NVN_DRAWS_AB switches. 1: mirror checks, 2: write list, samplers and
+/// written words.
+inline u32 draws_ab = 3;
+
 struct WordBlock {
     static constexpr u32 SHIFT = 9;
     static constexpr u64 BYTES = u64{1} << SHIFT;
@@ -163,6 +167,13 @@ public:
     [[nodiscard]] bool TestAndSet(u64 begin, u64 end) noexcept {
         const u64 block = (begin >> WordBlock::SHIFT) + 1;
         const u64 mask = WordBlock::Mask(begin, end);
+        if ((draws_ab & 2) == 0) [[unlikely]] {
+            constexpr u64 Golden = 0x9e3779b97f4a7c15ULL;
+            Entry& old = entries[(block * Golden >> 32) & (MIN_SLOTS - 1)];
+            const bool known = old.block == block && (old.mask & mask) == mask;
+            old = {block, old.block == block ? old.mask | mask : mask};
+            return known;
+        }
         if (++asked > entries.size() * 8) {
             asked = replaced = 0;
         }
