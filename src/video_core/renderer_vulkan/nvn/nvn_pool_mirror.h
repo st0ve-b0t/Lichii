@@ -99,13 +99,15 @@ class MirrorHeat {
 public:
     static constexpr u8 REWRITES = 4;
     static constexpr u8 QUIET_HASHES = 5;
+    /// Test build: EDEN_NX2_NVN_DRAWS_AB switches this.
+    static inline bool enabled = true;
 
     [[nodiscard]] bool Hot() const noexcept {
         return quiet_left != 0;
     }
     /// The guest wrote to the page since it was protected.
     void NoteRewrite() noexcept {
-        if (!Hot() && ++rewrites >= REWRITES) {
+        if (enabled && !Hot() && ++rewrites >= REWRITES) {
             quiet_left = QUIET_HASHES;
         }
     }
@@ -114,7 +116,7 @@ public:
         if (!Hot()) {
             return false;
         }
-        quiet_left = changed ? QUIET_HASHES : static_cast<u8>(quiet_left - 1);
+        quiet_left = !enabled ? u8{0} : changed ? QUIET_HASHES : static_cast<u8>(quiet_left - 1);
         if (Hot()) {
             return false;
         }

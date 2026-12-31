@@ -163,11 +163,24 @@ struct Service::Impl {
     }
 
     /// EDEN_NX2_AUTOPILOT_PICTURE=<file.png>: what the game shows where the playback ended.
-    void SavePicture() {
+    /// EDEN_NX2_AUTOPILOT_BURST=<n>: as many pictures one after the other, <file.png>.00.png on.
+    void SavePictures(const std::stop_token& stop) {
         const char* const file = std::getenv("EDEN_NX2_AUTOPILOT_PICTURE");
         if (file == nullptr || *file == '\0') {
             return;
         }
+        SavePicture(file);
+        const char* const burst = std::getenv("EDEN_NX2_AUTOPILOT_BURST");
+        const int count = burst != nullptr ? std::atoi(burst) : 0;
+        for (int i = 0; i < count && !stop.stop_requested(); ++i) {
+            SavePicture(fmt::format("{}.{:02}.png", file, i));
+        }
+        if (count != 0) {
+            Say("BURST done");
+        }
+    }
+
+    void SavePicture(const std::string& file) {
         // The last small picture may still be on its way.
         for (int wait = 0; wait < 40 && system.GPU().Renderer().IsScreenshotPending(); ++wait) {
             std::this_thread::sleep_for(50ms);
@@ -306,7 +319,7 @@ struct Service::Impl {
             std::this_thread::sleep_for(4ms);
         }
         if (!stop.stop_requested()) {
-            SavePicture();
+            SavePictures(stop);
         }
         if (player.Current() == Player::State::Arrived) {
             Common::Autopilot::g_arrived.store(true, std::memory_order_release);

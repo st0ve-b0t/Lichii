@@ -2063,6 +2063,9 @@ static void CopyFromMirror(u8* to, const u8* from, u64 size) {
 
 /// The pool's book of pages that the guest doesn't have, or null when everything has to land.
 OwedLanding* Recorder::OwedFor(Pool& pool) {
+    if ((draws_ab & 4) == 0) [[unlikely]] {
+        return nullptr; // Test build: what is owed already stays right through Follow.
+    }
     if (pool.owed_tried && !pool.owed) {
         return nullptr;
     }
@@ -9727,7 +9730,8 @@ void Context::Impl::StepDrawsAb() {
         return;
     }
     // Forth and back, so a slow drift hits all of them alike.
-    constexpr std::array<u32, 8> Order{0, 1, 3, 2, 2, 3, 1, 0};
+    // 8 stands for hot pages. Nothing, draws, landings and hot pages, everything.
+    constexpr std::array<u32, 8> Order{0, 3, 12, 15, 15, 12, 3, 0};
     static u64 frame{}, phase{};
     static std::chrono::steady_clock::time_point begin;
     if (frame == Settle) {
@@ -9738,14 +9742,15 @@ void Context::Impl::StepDrawsAb() {
                               std::chrono::steady_clock::now() - begin)
                               .count();
         LOG_INFO(Render_Vulkan,
-                 "[nvn] draws ab phase {} mirror {} tables {}: {} frames, {:.3f} ms a frame", phase,
-                 draws_ab & 1, draws_ab >> 1, frame - Settle,
+                 "[nvn] draws ab phase {} draws {} landings {}: {} frames, {:.3f} ms a frame", phase,
+                 draws_ab & 1, draws_ab >> 2, frame - Settle,
                  ms / static_cast<double>(frame - Settle));
         frame = 0;
         ++phase;
     }
     if (frame == 0) {
-        draws_ab = Order[phase % Order.size()];
+        draws_ab = Order[phase % Order.size()] & 7;
+        MirrorHeat::enabled = (Order[phase % Order.size()] & 8) != 0;
     }
     ++frame;
 }

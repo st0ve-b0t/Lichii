@@ -137,8 +137,8 @@ private:
 };
 
 /// Test build: what EDEN_NX2_NVN_DRAWS_AB switches. 1: mirror checks, 2: write list, samplers and
-/// written words.
-inline u32 draws_ab = 3;
+/// written words, 4: landings page by page. MirrorHeat::enabled is the fourth switch.
+inline u32 draws_ab = 7;
 
 struct WordBlock {
     static constexpr u32 SHIFT = 9;
