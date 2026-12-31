@@ -333,10 +333,12 @@ private:
 /// they don't go through the traps.
 class OwedIndex {
 public:
-    void Add(u64 begin, u64 end, std::shared_ptr<OwedLanding> owed) {
+    /// backing is where the pool's memory lies in guest memory's backing.
+    void Add(u64 begin, u64 end, std::shared_ptr<OwedLanding> owed,
+             std::vector<OwedLanding::Range> backing = {}) {
         std::unique_lock lock{mutex};
         const auto at = std::ranges::upper_bound(entries, begin, {}, &Entry::begin);
-        entries.insert(at, {begin, end, std::move(owed)});
+        entries.insert(at, {begin, end, std::move(owed), std::move(backing)});
         largest = (std::max)(largest, end - begin);
         count.store(entries.size(), std::memory_order_release);
     }
@@ -349,6 +351,23 @@ public:
 
     [[nodiscard]] bool Empty() const {
         return count.load(std::memory_order_acquire) == 0;
+    }
+
+    /// Appends the backing of the pools that were refused while pages of theirs are still to come.
+    void AppendTrailing(std::vector<OwedLanding::Range>& ranges) const {
+        if (Empty()) {
+            return;
+        }
+        std::shared_lock lock{mutex};
+        for (const Entry& entry : entries) {
+            if (entry.owed->Trailing()) {
+                ranges.insert(ranges.end(), entry.backing.begin(), entry.backing.end());
+            }
+        }
+    }
+
+    [[nodiscard]] size_t Size() const {
+        return count.load(std::memory_order_acquire);
     }
 
     void HostAccess(u64 va, u64 size) const {
@@ -393,6 +412,7 @@ private:
         u64 begin;
         u64 end;
         std::shared_ptr<OwedLanding> owed;
+        std::vector<OwedLanding::Range> backing;
     };
 
     mutable std::shared_mutex mutex;

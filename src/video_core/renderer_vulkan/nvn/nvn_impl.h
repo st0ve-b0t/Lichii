@@ -1246,7 +1246,7 @@ struct Context::Impl {
     void InvalidatePendingInlineBytesOverlapping(u64 address, u64 size);
     void ErasePendingPoolWritesForSeq(u64 seq);
     /// Test build: EDEN_NX2_NVN_DRAWS_AB=<frames> switches the cheaper draws within a launch.
-    static void StepDrawsAb();
+    void StepDrawsAb();
     [[nodiscard]] bool NeedsGpuFlushForUniform(u64 begin, u64 end, u64 current_seq);
     void ApplyPendingInlineWrites(u64 base_address, u8* dst, u64 size, u64 current_seq,
                                   std::vector<std::pair<u64, u64>>* written = nullptr) const;
@@ -1670,6 +1670,34 @@ struct Context::Impl {
         VkSemaphore prior_semaphore{VK_NULL_HANDLE};
         u64 prior_value{};
     };
+    /// Test build only: what the submits cost, for each mode of StepDrawsAb.
+    struct SubmitCosts {
+        std::atomic<u64> calls{};
+        std::atomic<u64> infos{};
+        std::atomic<u64> waiting_infos{};
+        std::atomic<u64> cmds{};
+        std::atomic<u64> replay_ns{};
+        std::atomic<u64> encode_ns{};
+        std::atomic<u64> landing_ns{};
+        std::atomic<u64> fences{};
+        std::atomic<u64> idle_fences{};
+        std::atomic<u64> fence_ns{};
+        std::atomic<u64> fence_seq{};
+        std::atomic<s64> fence_ready{};
+
+        void Reset() {
+            for (std::atomic<u64>* const value :
+                 {&calls, &infos, &waiting_infos, &cmds, &replay_ns, &encode_ns, &landing_ns,
+                  &fences, &idle_fences, &fence_ns}) {
+                value->store(0, std::memory_order_relaxed);
+            }
+        }
+    } submit_costs;
+    /// A fence of the guest is recorded, with work of earlier submissions still in the batch.
+    void NoteGuestFence(u64 seq);
+    void NoteSubmitCosts(const SubmitJob& job, std::atomic<u64>& ns,
+                         std::chrono::steady_clock::time_point begin);
+    void LogSubmitCosts(u32 mode, u64 frames);
     std::atomic<VkResult> encode_error{VK_SUCCESS};
     std::unique_ptr<SubmitJob> failed_submits;
     bool async_submits_pending{};

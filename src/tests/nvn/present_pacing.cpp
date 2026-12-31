@@ -292,3 +292,23 @@ TEST_CASE("NVN present depth limit: EDEN_NX2_MAX_FRAMES_IN_FLIGHT parsing", "[nv
     REQUIRE(ParseMaxFramesInFlight("self") == 0u);
     REQUIRE_FALSE(ParseMaxFramesInFlight("Self").has_value());
 }
+
+TEST_CASE("NVN submit at a guest fence", "[nvn][present]") {
+    using Vulkan::Nvn::SubmitAtGuestFence;
+    STATIC_REQUIRE(SubmitAtGuestFence(false, true, true));
+    STATIC_REQUIRE_FALSE(SubmitAtGuestFence(false, true, false));
+    STATIC_REQUIRE_FALSE(SubmitAtGuestFence(false, false, true));
+    STATIC_REQUIRE(SubmitAtGuestFence(true, false, false));
+}
+
+TEST_CASE("NVN order of the compared modes", "[nvn][present]") {
+    using Vulkan::Nvn::ParseModeOrder;
+    using Order = std::vector<u32>;
+    CHECK(ParseModeOrder("0,15,271,783") == Order{0, 15, 271, 783});
+    CHECK(ParseModeOrder("15") == Order{15});
+    CHECK(ParseModeOrder("").empty());
+    CHECK(ParseModeOrder("15,,271").empty());
+    CHECK(ParseModeOrder("15, 271").empty());
+    CHECK(ParseModeOrder("15,x").empty());
+    CHECK(ParseModeOrder("99999999999").empty());
+}

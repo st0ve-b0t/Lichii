@@ -2154,7 +2154,7 @@ OwedLanding* Recorder::OwedFor(Pool& pool) {
         owed->Touch(va - address, va - address + size, true);
         stats->touches.fetch_add(1, std::memory_order_relaxed);
     });
-    impl.owed_index->Add(address, address + pool.size, owed);
+    impl.owed_index->Add(address, address + pool.size, owed, pool.backing_ranges);
     pool.owed = std::move(owed);
     return pool.owed.get();
 }
@@ -2184,6 +2184,11 @@ void Recorder::LogOwedLandings() {
              take(stats.touches), take(stats.copied_bytes) >> 10, take(stats.copy_ns) / 1000,
              take(stats.late_pages), take(stats.released_bytes) >> 10, take(stats.refused_pools),
              owed_pages);
+}
+
+/// Test build only: one of the changes that StepDrawsAb switches.
+static bool NvnMode(u32 bit) {
+    return (Common::Autopilot::g_nvn_mode.load(std::memory_order_relaxed) & bit) != 0;
 }
 
 void Recorder::CollectGuestLandings(
@@ -2287,9 +2292,13 @@ void Recorder::CollectGuestLandings(
     const auto add_trailing = [&shared](const std::vector<BackingPages::Range>& ranges) {
         shared.insert(shared.end(), ranges.begin(), ranges.end());
     };
-    for (const auto& [serial, pool] : impl.pools) {
-        if (pool->owed && pool->owed->Trailing()) {
-            add_trailing(pool->backing_ranges);
+    if (NvnMode(256)) {
+        impl.owed_index->AppendTrailing(shared);
+    } else {
+        for (const auto& [serial, pool] : impl.pools) {
+            if (pool->owed && pool->owed->Trailing()) {
+                add_trailing(pool->backing_ranges);
+            }
         }
     }
     std::erase_if(impl.owed_trailing, [](const auto& entry) { return !entry.second->Trailing(); });
@@ -2437,7 +2446,11 @@ void Recorder::WriteReadbacks() {
     std::vector<std::pair<VkBuffer, GuestLanding::Copy>> landings;
     if (impl.guest_landing) {
         // Even without readbacks: the CPU may still write reports that later landings wait for.
+        const auto begin = std::chrono::steady_clock::now();
         CollectGuestLandings(landings);
+        const std::chrono::nanoseconds spent = std::chrono::steady_clock::now() - begin;
+        impl.submit_costs.landing_ns.fetch_add(static_cast<u64>(spent.count()),
+                                               std::memory_order_relaxed);
     }
     if (readbacks.empty()) {
         return;
@@ -8879,8 +8892,17 @@ void Recorder::Finish(std::span<const VkSemaphore> binary_signals) {
     finished = true;
     if (impl.submit_batch.batching && binary_signals.empty() && !impl.submit_batch.entries.empty()) {
         impl.submit_batch.marks.push_back({&flight, *queue.timeline, segments.back().signal_value});
-        if (has_sync_fence && impl.mario_kart_world) {
-            impl.FlushSubmitBatchAsync();
+        if (has_sync_fence) {
+            const bool earlier_work =
+                std::ranges::any_of(impl.submit_batch.entries, [this](const auto& entry) {
+                    return entry.has_gpu_work && entry.flight_seq != flight.seq;
+                });
+            if (earlier_work) {
+                impl.NoteGuestFence(flight.seq);
+            }
+            if (SubmitAtGuestFence(impl.mario_kart_world, NvnMode(512), earlier_work)) {
+                impl.FlushSubmitBatchAsync();
+            }
         }
     } else {
         impl.MarkSubmitted(flight, *queue.timeline, segments.back().signal_value);
@@ -9567,10 +9589,73 @@ void Context::Impl::DeferEndCommandBuffer(VkCommandBuffer cmd) {
         this, cmd);
 }
 
+void Context::Impl::NoteGuestFence(u64 seq) {
+    submit_costs.fences.fetch_add(1, std::memory_order_relaxed);
+    // An idle GPU here means that the guest waits for the submit itself, not for earlier work.
+    u64 reached = 0;
+    if (last_replay_submit_semaphore != VK_NULL_HANDLE &&
+        dld.vkGetSemaphoreCounterValue(logical, last_replay_submit_semaphore, &reached) ==
+            VK_SUCCESS &&
+        reached >= last_replay_submit_value) {
+        submit_costs.idle_fences.fetch_add(1, std::memory_order_relaxed);
+    }
+    submit_costs.fence_ready.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                   std::memory_order_relaxed);
+    submit_costs.fence_seq.store(seq, std::memory_order_release);
+}
+
+void Context::Impl::NoteSubmitCosts(const SubmitJob& job, std::atomic<u64>& ns,
+                                    std::chrono::steady_clock::time_point begin) {
+    if (job.submits.empty()) {
+        return;
+    }
+    const auto add = [](std::atomic<u64>& to, u64 value) {
+        to.fetch_add(value, std::memory_order_relaxed);
+    };
+    const auto now = std::chrono::steady_clock::now();
+    add(ns, static_cast<u64>(std::chrono::nanoseconds{now - begin}.count()));
+    add(submit_costs.calls, 1);
+    add(submit_costs.infos, job.submits.size());
+    add(submit_costs.waiting_infos,
+        static_cast<u64>(std::ranges::count_if(
+            job.submits, [](const VkSubmitInfo& info) { return info.waitSemaphoreCount != 0; })));
+    add(submit_costs.cmds, job.cmds.size());
+    const u64 fence = submit_costs.fence_seq.load(std::memory_order_acquire);
+    if (fence != 0 && std::ranges::any_of(job.entries, [fence](const SubmitBatch::Entry& entry) {
+            return entry.flight_seq == fence;
+        })) {
+        const std::chrono::steady_clock::time_point ready{std::chrono::steady_clock::duration{
+            submit_costs.fence_ready.load(std::memory_order_relaxed)}};
+        add(submit_costs.fence_ns, static_cast<u64>(std::chrono::nanoseconds{now - ready}.count()));
+    }
+}
+
+void Context::Impl::LogSubmitCosts(u32 mode, u64 frames) {
+    const auto take = [](std::atomic<u64>& value) {
+        return static_cast<double>(value.exchange(0, std::memory_order_relaxed));
+    };
+    const double count = static_cast<double>(frames);
+    const double fences = take(submit_costs.fences);
+    const double each_fence = fences == 0 ? 1 : fences;
+    LOG_INFO(Render_Vulkan,
+             "[nvn] submit costs mode {}: a frame has {:.1f} submits, {:.1f} infos ({:.1f} with "
+             "waits), {:.1f} command buffers; ms a frame: {:.3f} on the encode thread, {:.3f} on "
+             "the replay thread, {:.3f} finding landings; {:.2f} fences, the GPU idle at {:.0f}% "
+             "of them, submitted after {:.3f} ms; {} pools, {} in the index",
+             mode, take(submit_costs.calls) / count, take(submit_costs.infos) / count,
+             take(submit_costs.waiting_infos) / count, take(submit_costs.cmds) / count,
+             take(submit_costs.encode_ns) / 1e6 / count, take(submit_costs.replay_ns) / 1e6 / count,
+             take(submit_costs.landing_ns) / 1e6 / count, fences / count,
+             100 * take(submit_costs.idle_fences) / each_fence,
+             take(submit_costs.fence_ns) / 1e6 / each_fence, pools.size(), owed_index->Size());
+}
+
 void Context::Impl::RunDeferredSubmit(std::unique_ptr<SubmitJob> job) noexcept {
     if (encode_error.load(std::memory_order_acquire) == VK_SUCCESS) {
         try {
+            const auto begin = std::chrono::steady_clock::now();
             RunSubmitJob(*job);
+            NoteSubmitCosts(*job, submit_costs.encode_ns, begin);
             return;
         } catch (const vk::Exception& exception) {
             NoteEncodeError(exception.GetResult());
@@ -9635,7 +9720,9 @@ void Context::Impl::FlushSubmitBatch() {
     const auto job = TakeSubmitBatch();
     try {
         PrepareSubmitJob(*job);
+        const auto begin = std::chrono::steady_clock::now();
         RunSubmitJob(*job);
+        NoteSubmitCosts(*job, submit_costs.replay_ns, begin);
     } catch (...) {
         RestoreLastSubmit(*job);
         FailSubmitJob(*job);
@@ -9767,14 +9854,24 @@ void Context::Impl::StepDrawsAb() {
             return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 15u;
         }();
         set(fixed);
+        static u64 presents{};
+        if (++presents % 600 == 0) {
+            LogSubmitCosts(fixed, 600);
+        }
         return;
     }
     // Forth and back, so a slow drift hits all of them alike. One change at a time.
-    constexpr std::array<u32, 10> Order{0, 3, 4, 8, 15, 15, 8, 4, 3, 0};
+    // EDEN_NX2_NVN_ORDER=<mask>,<mask>,... replaces the order.
+    static const std::vector<u32> Order = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_ORDER");
+        std::vector<u32> order = ParseModeOrder(value != nullptr ? value : "");
+        return order.empty() ? std::vector<u32>{0, 3, 4, 8, 15, 15, 8, 4, 3, 0} : order;
+    }();
     static u64 frame{}, phase{};
     static std::chrono::steady_clock::time_point begin;
     if (frame == Settle) {
         begin = std::chrono::steady_clock::now();
+        submit_costs.Reset();
     }
     if (frame >= frames) {
         const double ms = std::chrono::duration<double, std::milli>(
@@ -9783,6 +9880,7 @@ void Context::Impl::StepDrawsAb() {
         LOG_INFO(Render_Vulkan, "[nvn] mode phase {} mode {}: {} frames, {:.3f} ms a frame", phase,
                  Order[phase % Order.size()], frame - Settle,
                  ms / static_cast<double>(frame - Settle));
+        LogSubmitCosts(Order[phase % Order.size()], frame - Settle);
         frame = 0;
         ++phase;
     }

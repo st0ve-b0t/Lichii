@@ -48,7 +48,8 @@ inline void NoteDraw() {
 inline std::atomic<bool> g_arrived{};
 
 /// Test build: which NVN changes are on. 1 and 2: draws, 4: owed landings, 8: hot pages, 16: no
-/// landings by the GPU at all, 32: clear new colour targets.
+/// landings by the GPU at all, 32: clear new colour targets, 256: look for refused pools only among
+/// those with owed landings, 512: submit fences of the guest without waiting for the present.
 inline std::atomic<u32> g_nvn_mode{15};
 
 } // namespace Common::Autopilot

@@ -216,6 +216,51 @@ TEST_CASE("NVN owed landing: the emulator's own accesses find the pool", "[nvn][
     REQUIRE(index.Empty());
 }
 
+TEST_CASE("NVN owed landing: the index finds refused pools with pages to come",
+          "[nvn][owed_landing]") {
+    using Ranges = std::vector<OwedLanding::Range>;
+    Rig refused;
+    Rig owing;
+    Rig plain;
+    OwedIndex index;
+    const auto trailing = [&index] {
+        Ranges ranges{{1, 2}};
+        index.AppendTrailing(ranges);
+        ranges.erase(ranges.begin());
+        return ranges;
+    };
+    CHECK(trailing().empty());
+    index.Add(0x100000, 0x100000 + Rig::Pages * Page, refused.owed,
+              {{0, Page}, {8 * Page, 9 * Page}});
+    index.Add(0x200000, 0x200000 + Rig::Pages * Page, owing.owed, {{16 * Page, 17 * Page}});
+    index.Add(0x300000, 0x300000 + Rig::Pages * Page, plain.owed, {{32 * Page, 33 * Page}});
+    const auto land = [](Rig& rig, u64 seq) {
+        Ranges ranges;
+        rig.owed->Land(0, 4 * Page, seq, [](u64) { return true; }, ranges);
+        CHECK(ranges.empty());
+    };
+    land(refused, 5);
+    land(owing, 5);
+    CHECK(trailing().empty());
+
+    // Refused before submission 5 is done: its pages come with Complete.
+    refused.owed->Refuse();
+    plain.owed->Refuse();
+    CHECK(trailing() == Ranges{{0, Page}, {8 * Page, 9 * Page}});
+    CHECK(refused.owed->Complete(4) == 4);
+    CHECK(trailing().size() == 2);
+    CHECK(refused.owed->Complete(5) == 4);
+    CHECK(trailing().empty());
+
+    land(owing, 6);
+    owing.owed->Refuse();
+    CHECK(trailing() == Ranges{{16 * Page, 17 * Page}});
+    index.Remove(owing.owed.get());
+    CHECK(trailing().empty());
+    index.DropAll();
+    CHECK(trailing().empty());
+}
+
 TEST_CASE("NVN owed landing: pages of two pools are known", "[nvn][owed_landing]") {
     BackingPages pages;
     const std::vector<BackingPages::Range> a{{0, 2 * Page}, {8 * Page, 9 * Page}};
