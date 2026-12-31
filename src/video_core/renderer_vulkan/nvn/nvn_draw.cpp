@@ -3500,6 +3500,7 @@ BufferRef DrawContext::TryCopyMirrorRangeToArena(Pool& pool, u64 pool_offset, u6
         return {};
     }
     if (pool.host) {
+        pool.HostAccess(pool_offset, size);
         std::memcpy(pointer, pool.host + pool_offset, size);
     } else if (const u8* source = impl.GuestPointer(address, size)) {
         std::memcpy(pointer, source, size);
@@ -3577,6 +3578,7 @@ std::optional<u32> DrawContext::ReadUniformWord(u32 stage, u32 slot, u32 byte_of
         const Pool* const pool = cached.ref.pool;
         if (!pool->pending.load(std::memory_order_acquire) && pool->host != nullptr &&
             cached.ref.pool_offset + byte_offset + sizeof(u32) <= pool->size) {
+            pool->HostAccess(cached.ref.pool_offset + byte_offset, sizeof(value));
             std::memcpy(&value, pool->host + cached.ref.pool_offset + byte_offset, sizeof(value));
             read_ok = true;
         }

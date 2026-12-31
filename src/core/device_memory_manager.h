@@ -112,6 +112,12 @@ public:
         }
     }
 
+    /// Whether the page has a device address, or is no emulated memory.
+    bool HasDeviceAddress(const u8* p) const {
+        const size_t page = GetRawPhysicalAddr(p) >> page_bits;
+        return page >= compressed_device_addr.size() || compressed_device_addr[page] != 0;
+    }
+
     /// Whether p points into the emulated physical memory, the only memory with device addresses.
     bool IsPhysicalPointer(const u8* p) const {
         return (GetRawPhysicalAddr(p) >> page_bits) < compressed_device_addr.size();

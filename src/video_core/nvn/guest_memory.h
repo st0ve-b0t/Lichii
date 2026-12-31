@@ -25,6 +25,15 @@ public:
     virtual bool Read(u64 va, void* dst, size_t size) = 0;
     virtual bool Write(u64 va, const void* src, size_t size) = 0;
     virtual u8* Pointer(u64 va) = 0;
+    /// Where the bytes are, for a caller that doesn't need what the GPU still owes there.
+    [[nodiscard]] virtual u8* RawPointer(u64 va) {
+        return Pointer(va);
+    }
+    /// Called before the emulator itself accesses guest memory through this. Can be set once.
+    void SetHostAccessHook(std::function<void(u64 va, u64 size)> hook) {
+        host_access = std::move(hook);
+        host_access_set.store(true, std::memory_order_release);
+    }
     [[nodiscard]] virtual u8* GetSpan(u64, size_t) {
         return nullptr;
     }
@@ -87,6 +96,15 @@ public:
         static_cast<void>(id);
         static_cast<void>(callback);
     }
+    /// Called before a mapping, its permissions or its device addresses change, from any thread.
+    virtual void SetRemapCallback(u64 id, std::function<void(u64 va, u64 size)> callback) {
+        static_cast<void>(id);
+        static_cast<void>(callback);
+    }
+    /// Whether something besides the guest's CPU can reach this memory, past access traps.
+    [[nodiscard]] virtual bool SeenByDevice(u64, u64) {
+        return true;
+    }
     virtual void ArmAccessTrap(u64 id, u64 va, u64 size) {
         static_cast<void>(id);
         static_cast<void>(va);
@@ -105,6 +123,17 @@ public:
     [[nodiscard]] virtual bool TryReadNormalPage(u64, void*, size_t) {
         return false;
     }
+
+protected:
+    void HostAccess(u64 va, u64 size) const {
+        if (host_access_set.load(std::memory_order_acquire)) {
+            host_access(va, size);
+        }
+    }
+
+private:
+    std::function<void(u64 va, u64 size)> host_access;
+    std::atomic<bool> host_access_set{};
 };
 
 enum class ObjectKind : u32 {
