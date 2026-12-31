@@ -853,6 +853,7 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_exec.cpp
         renderer_vulkan/nvn/nvn_format.cpp
         renderer_vulkan/nvn/nvn_format.h
+        renderer_vulkan/nvn/nvn_gpu_dirty.h
         renderer_vulkan/nvn/nvn_gpu_profile.cpp
         renderer_vulkan/nvn/nvn_gpu_profile.h
         renderer_vulkan/nvn/nvn_gpu_writes.h
