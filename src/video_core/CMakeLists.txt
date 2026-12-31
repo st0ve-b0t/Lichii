@@ -898,6 +898,7 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_program_warmup.h
         renderer_vulkan/nvn/nvn_quad_indirect.cpp
         renderer_vulkan/nvn/nvn_quad_indirect.h
+        renderer_vulkan/nvn/nvn_readback_order.h
         renderer_vulkan/nvn/nvn_recipe_schedule.cpp
         renderer_vulkan/nvn/nvn_recipe_schedule.h
         renderer_vulkan/nvn/nvn_rescale.cpp

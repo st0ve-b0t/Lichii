@@ -1073,8 +1073,10 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/compute_legacy.cpp
         nvn/condition_lookahead.cpp
         nvn/condition_prefetch.cpp
+        nvn/cpu_landings.cpp
         nvn/draw.cpp
         nvn/gpu_conversions.cpp
+        nvn/gpu_dirty.cpp
         nvn/gpu_writes.cpp
         nvn/handle_storage_memo.cpp
         nvn/hle_cmdbuf.cpp
@@ -1093,13 +1095,12 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/lifecycle.cpp
         nvn/line_guard.cpp
         nvn/pass_state.cpp
-        nvn/cpu_landings.cpp
-        nvn/gpu_dirty.cpp
         nvn/pending_write_index.cpp
         nvn/pipeline_cache.cpp
         nvn/pool_mirror.cpp
         nvn/present_pacing.cpp
         nvn/queue_sync.cpp
+        nvn/readback_order.cpp
         nvn/recorder.cpp
         nvn/sampler_aniso.cpp
         nvn/screenshot.cpp

@@ -40,6 +40,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_condition_prefetch.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
+#include "video_core/renderer_vulkan/nvn/nvn_readback_order.h"
 #include "video_core/renderer_vulkan/nvn/nvn_sparse.h"
 #include "video_core/renderer_vulkan/nvn/nvn_submit_policy.h"
 #include "video_core/renderer_vulkan/nvn/nvn_untile_staging.h"
@@ -848,7 +849,6 @@ private:
     void FlushLinearWritebacks(const Pool* filter_pool = nullptr, u64 filter_begin = 0,
                                u64 filter_end = 0);
     void CollectGuestLandings(std::vector<std::pair<VkBuffer, GuestLanding::Copy>>& landings);
-    void MergeReadbackWrites();
     void WriteReadbacks();
 
     void Unsupported(std::string_view op, const std::string& reason);
@@ -1049,12 +1049,7 @@ private:
     u8* chunk_pointer{};
 
     u64 download_size{};
-    struct ReadbackWrite {
-        Pool* pool;
-        u64 begin;
-        u64 end;
-    };
-    /// Writes of whole ranges, as they came; those by rows go straight to readbacks.
+    /// Writes to mirrors, in order. WriteReadbacks turns them into readbacks.
     std::vector<ReadbackWrite> readback_writes;
     std::vector<InFlight::Readback> readbacks;
     std::unordered_set<Pool*> dirty_pool_set;
@@ -1969,50 +1964,29 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
             if (size == 0) {
                 break;
             }
-            // Merged once, in WriteReadbacks.
+            // Sorted out once, in WriteReadbacks. Most writes follow on from the last one.
             if (!readback_writes.empty()) {
                 ReadbackWrite& last = readback_writes.back();
-                if (last.pool == &pool && offset <= last.end && last.begin <= offset + size) {
+                if (last.pool == pool.serial && last.row_count == 0 && offset <= last.end &&
+                    last.begin <= offset + size) {
                     last.begin = (std::min)(last.begin, offset);
                     last.end = (std::max)(last.end, offset + size);
                     break;
                 }
             }
-            readback_writes.push_back({&pool, offset, offset + size});
+            readback_writes.push_back({pool.serial, offset, offset + size});
             break;
         }
-        for (const InFlight::Readback& existing : readbacks) {
-            if (existing.pool.get() == &pool && existing.pool_offset == offset &&
-                existing.size == size && existing.row_bytes == row_bytes &&
-                existing.row_stride == row_stride && existing.row_count == row_count) {
-                return;
-            }
+        const ReadbackWrite rows{pool.serial, offset, offset + size,
+                                 row_bytes, row_stride, row_count};
+        if (readback_writes.empty() || readback_writes.back() != rows) {
+            readback_writes.push_back(rows);
         }
-        readbacks.push_back({impl.pools.at(pool.serial), offset, size, 0, row_bytes, row_stride,
-                             row_count});
         break;
     }
     default:
         break;
     }
-}
-
-void Recorder::MergeReadbackWrites() {
-    std::ranges::sort(readback_writes, [](const ReadbackWrite& a, const ReadbackWrite& b) {
-        return a.pool != b.pool ? a.pool->serial < b.pool->serial : a.begin < b.begin;
-    });
-    for (size_t i = 0; i < readback_writes.size();) {
-        const ReadbackWrite& first = readback_writes[i];
-        u64 end = first.end;
-        for (++i; i < readback_writes.size() && readback_writes[i].pool == first.pool &&
-                  readback_writes[i].begin <= end;
-             ++i) {
-            end = (std::max)(end, readback_writes[i].end);
-        }
-        readbacks.push_back(
-            {impl.pools.at(first.pool->serial), first.begin, end - first.begin, 0, 0, 0, 0});
-    }
-    readback_writes.clear();
 }
 
 void Recorder::CollectGuestLandings(
@@ -2147,7 +2121,12 @@ void Recorder::CollectGuestLandings(
 }
 
 void Recorder::WriteReadbacks() {
-    MergeReadbackWrites();
+    KeepLastWrites(readback_writes);
+    for (const ReadbackWrite& write : readback_writes) {
+        readbacks.push_back({impl.pools.at(write.pool), write.begin, write.end - write.begin, 0,
+                             write.row_bytes, write.row_stride, write.row_count});
+    }
+    readback_writes.clear();
     std::vector<std::pair<VkBuffer, GuestLanding::Copy>> landings;
     if (impl.guest_landing) {
         // Even without readbacks: the CPU may still write reports that later landings wait for.
