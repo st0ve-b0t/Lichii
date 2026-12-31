@@ -560,6 +560,20 @@ public:
     /// draws every frame, rather than one it fills once (Eglantine #874).
     [[nodiscard]] bool ColorTargetWrittenBeforeThisFrame(u32 index) noexcept;
 
+    /// Lock-free / zero-lend variant for GPUBack: queries the render-target history table
+    /// maintained by GPURender without parking GPURender via LendRender.
+    [[nodiscard]] bool ColorTargetWrittenBeforeThisFrameFromRegs(
+        const Tegra::Engines::Maxwell3D::Regs& regs, u32 index) const noexcept;
+
+    /// Whether the bound depth target was first written in an earlier frame, so skipping a
+    /// depth-only draw (shadow map / Z-prepass) leaves last frame's depth rather than baking
+    /// into an unwritten target.
+    [[nodiscard]] bool DepthTargetWrittenBeforeThisFrame() noexcept;
+
+    /// Zero-lend variant of DepthTargetWrittenBeforeThisFrame for GPUBack.
+    [[nodiscard]] bool DepthTargetWrittenBeforeThisFrameFromRegs(
+        const Tegra::Engines::Maxwell3D::Regs& regs) const noexcept;
+
     [[nodiscard]] const RenderTargets& GetRenderTargets() const noexcept {
         return render_targets;
     }
@@ -1281,6 +1295,20 @@ private:
     /// True while a draw binds its render targets (UpdateRenderTargets(false)): only these writes
     /// set first_written_frame, not blits, copies or DMA.
     bool drawing_render_targets = false;
+
+    struct RtHistoryEntry {
+        ImageId image_id;
+        GPUVAddr gpu_addr;
+        PixelFormat format;
+        u32 width;
+        u32 height;
+        u64 first_written_frame;
+    };
+    void RecordRtHistory(ImageId image_id, ImageBase& image) noexcept;
+    void ClearRtHistory(ImageId image_id, ImageBase& image) noexcept;
+    mutable std::mutex rt_history_mutex;
+    std::vector<RtHistoryEntry> rt_history;
+    std::atomic<u64> rt_history_frame_tick{0};
     bool is_rescaling = false;
     /// The bound depth target is wider than tall by padding only (see FindDepthBuffer).
     bool depth_target_padded = false;

@@ -54,6 +54,27 @@ struct DataTransferProgress {
     std::atomic<bool> cancelled{false};
 };
 
+std::function<std::function<void()>()> scan_pause;
+
+class ScanPauseGuard {
+public:
+    ScanPauseGuard() {
+        if (scan_pause) {
+            resume = scan_pause();
+        }
+    }
+    ~ScanPauseGuard() {
+        if (resume) {
+            resume();
+        }
+    }
+    ScanPauseGuard(const ScanPauseGuard&) = delete;
+    ScanPauseGuard& operator=(const ScanPauseGuard&) = delete;
+
+private:
+    std::function<void()> resume;
+};
+
 bool HasNoSymlinkEntries(const QString& archive_path) {
     QuaZip zip(archive_path);
     if (!zip.open(QuaZip::mdUnzip)) {
@@ -110,6 +131,10 @@ void RunDataTransfer(Frontend::QtProgressDialog* progress,
 }
 
 } // namespace
+
+void SetScanPause(std::function<std::function<void()>()> pause) {
+    scan_pause = std::move(pause);
+}
 
 void InstallFirmware(const QString& location, bool recursive) {
     // Initialize a progress dialog.
@@ -170,6 +195,8 @@ void InstallFirmware(const QString& location, bool recursive) {
         ShowMessage();
         return;
     }
+
+    const ScanPauseGuard pause;
 
     // Locate and erase the content of nand/system/Content/registered/*.nca, if any.
     auto sysnand_content_vdir = system->GetFileSystemController().GetSystemNANDContentDirectory();
@@ -325,6 +352,8 @@ bool InstallKeys() {
 
     if (key_source_location.isEmpty())
         return false;
+
+    const ScanPauseGuard pause;
 
     FirmwareManager::KeyInstallResult result =
         FirmwareManager::InstallKeys(key_source_location.toStdString(), "keys");

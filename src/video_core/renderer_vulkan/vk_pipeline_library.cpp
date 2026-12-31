@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <exception>
+#include <new>
 
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
@@ -20,7 +21,12 @@ double Ms(u64 ns) {
     return static_cast<double>(ns) / 1'000'000.0;
 }
 
-constexpr std::array<const char*, 2> PART_NAMES{"pre-rasterization", "fragment"};
+constexpr std::array<const char*, static_cast<size_t>(GplPart::Count)> PART_NAMES{
+    "pre-rasterization",
+    "fragment",
+    "vertex-input",
+    "fragment-output",
+};
 } // Anonymous namespace
 
 std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
@@ -43,16 +49,36 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
             waited[index].fetch_add(1, std::memory_order_relaxed);
             entry->condition.wait(lock, [&] { return entry->done; });
         }
+        if (entry->device_lost) {
+            throw vk::Exception{VK_ERROR_DEVICE_LOST};
+        }
         hits[index].fetch_add(1, std::memory_order_relaxed);
         return entry->library;
     }
     const auto begin = std::chrono::steady_clock::now();
     std::shared_ptr<const GplLibrary> library;
+    bool retryable_failure = false;
+    bool device_lost = false;
     try {
         library = std::make_shared<const GplLibrary>(build());
         if (!library->pipeline) {
             library.reset();
         }
+    } catch (const vk::Exception& exception) {
+        if (exception.GetResult() == VK_ERROR_DEVICE_LOST) {
+            device_lost = true;
+        } else if (exception.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                   exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            retryable_failure = true;
+        }
+        LOG_ERROR(Render_Vulkan, "GPL {} library {:016x} failed: {}", PART_NAMES[index], name,
+                  exception.what());
+        library.reset();
+    } catch (const std::bad_alloc& exception) {
+        retryable_failure = true;
+        LOG_ERROR(Render_Vulkan, "GPL {} library {:016x} failed: {}", PART_NAMES[index], name,
+                  exception.what());
+        library.reset();
     } catch (const std::exception& exception) {
         LOG_ERROR(Render_Vulkan, "GPL {} library {:016x} failed: {}", PART_NAMES[index], name,
                   exception.what());
@@ -75,13 +101,23 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
         }
     } else {
         failed[index].fetch_add(1, std::memory_order_relaxed);
+        if (retryable_failure) {
+            std::scoped_lock map_lock{mutex};
+            if (const auto it = entries.find(key); it != entries.end() && it->second == entry) {
+                entries.erase(it);
+            }
+        }
     }
     {
         std::scoped_lock lock{entry->mutex};
         entry->library = library;
+        entry->device_lost = device_lost;
         entry->done = true;
     }
     entry->condition.notify_all();
+    if (device_lost) {
+        throw vk::Exception{VK_ERROR_DEVICE_LOST};
+    }
     return library;
 }
 
@@ -105,22 +141,35 @@ void GraphicsPipelineLibraryCache::Report() {
     const auto take = [](auto& counter) { return counter.exchange(0, std::memory_order_relaxed); };
     const u32 pre_built = take(built[0]);
     const u32 frag_built = take(built[1]);
+    const u32 vi_built = take(built[2]);
+    const u32 fo_built = take(built[3]);
     const u32 pre_hits = take(hits[0]);
     const u32 frag_hits = take(hits[1]);
+    const u32 vi_hits = take(hits[2]);
+    const u32 fo_hits = take(hits[3]);
     const u32 fast_links = take(link_count);
     const u32 pre_failed = take(failed[0]);
     const u32 frag_failed = take(failed[1]);
+    const u32 vi_failed = take(failed[2]);
+    const u32 fo_failed = take(failed[3]);
     const u32 fallback_count = take(fallbacks);
-    if (pre_built == 0 && frag_built == 0 && pre_hits == 0 && frag_hits == 0 && fast_links == 0 &&
-        pre_failed == 0 && frag_failed == 0 && fallback_count == 0) {
+    if (pre_built == 0 && frag_built == 0 && vi_built == 0 && fo_built == 0 && pre_hits == 0 &&
+        frag_hits == 0 && vi_hits == 0 && fo_hits == 0 && fast_links == 0 && pre_failed == 0 &&
+        frag_failed == 0 && vi_failed == 0 && fo_failed == 0 && fallback_count == 0) {
         return;
     }
     const u32 pre_waited = take(waited[0]);
     const u32 frag_waited = take(waited[1]);
+    const u32 vi_waited = take(waited[2]);
+    const u32 fo_waited = take(waited[3]);
     const u64 pre_ns = take(build_ns[0]);
     const u64 frag_ns = take(build_ns[1]);
+    const u64 vi_ns = take(build_ns[2]);
+    const u64 fo_ns = take(build_ns[3]);
     const u64 pre_max = take(build_max_ns[0]);
     const u64 frag_max = take(build_max_ns[1]);
+    const u64 vi_max = take(build_max_ns[2]);
+    const u64 fo_max = take(build_max_ns[3]);
     const u64 fast_ns = take(link_ns);
     const u64 fast_max = take(link_max_ns);
     const auto mean = [](u64 total, u32 count) {
@@ -128,13 +177,16 @@ void GraphicsPipelineLibraryCache::Report() {
     };
     LOG_INFO(Render_Vulkan,
              "GPL in the last 10 s: libraries built pre-raster {} ({:.0f} ms, max {:.1f} ms), "
-             "fragment {} ({:.0f} ms, max {:.1f} ms); cache hits pre-raster {} (waited {}), "
-             "fragment {} (waited {}); failed {}/{}; fast links {} (mean {:.3f} ms, max {:.3f} "
-             "ms); monolithic fallbacks {}; {} libraries cached",
-             pre_built, Ms(pre_ns), Ms(pre_max), frag_built, Ms(frag_ns), Ms(frag_max), pre_hits,
-             pre_waited, frag_hits, frag_waited, pre_failed, frag_failed, fast_links,
-             mean(fast_ns, fast_links), Ms(fast_max), fallback_count,
-             total_libraries.load(std::memory_order_relaxed));
+             "fragment {} ({:.0f} ms, max {:.1f} ms), vertex-input {} ({:.0f} ms, max {:.1f} ms), "
+             "fragment-output {} ({:.0f} ms, max {:.1f} ms); cache hits pre-raster {} (waited {}), "
+             "fragment {} (waited {}), vertex-input {} (waited {}), fragment-output {} (waited {}); "
+             "failed {}/{}/{}/{}; fast links {} (mean {:.3f} ms, max {:.3f} ms); monolithic "
+             "fallbacks {}; {} libraries cached",
+             pre_built, Ms(pre_ns), Ms(pre_max), frag_built, Ms(frag_ns), Ms(frag_max), vi_built,
+             Ms(vi_ns), Ms(vi_max), fo_built, Ms(fo_ns), Ms(fo_max), pre_hits, pre_waited,
+             frag_hits, frag_waited, vi_hits, vi_waited, fo_hits, fo_waited, pre_failed,
+             frag_failed, vi_failed, fo_failed, fast_links, mean(fast_ns, fast_links), Ms(fast_max),
+             fallback_count, total_libraries.load(std::memory_order_relaxed));
 }
 
 size_t GraphicsPipelineLibraryCache::PruneUnused() {

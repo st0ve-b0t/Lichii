@@ -146,3 +146,30 @@ TEST_CASE("Kirby Air Riders always waits for the program that empties a particle
     CHECK_FALSE(Vulkan::DispatchMustRun(MarioKartWorldProgramId, Reset));
     CHECK_FALSE(Vulkan::DispatchMustRun(0, Reset));
 }
+
+TEST_CASE("WaitWithinCappedBudget caps a single pipeline wait below the remaining frame budget",
+          "[video_core][async_draw][native_pending]") {
+    using namespace std::chrono_literals;
+    BudgetClock::current = {};
+    s64 remaining = 8000;
+    s64 used = 0;
+    CHECK_FALSE(Vulkan::WaitWithinCappedBudget<BudgetClock>(
+        remaining, used, Vulkan::MaxSinglePipelineWaitUs, [&](auto timeout) {
+            CHECK(timeout == 500us);
+            BudgetClock::current += 500us;
+            return false;
+        }));
+    CHECK(remaining == 7500);
+    CHECK(used == 500);
+
+    // When remaining budget is smaller than the per-pipeline cap, use remaining budget.
+    remaining = 300;
+    CHECK(Vulkan::WaitWithinCappedBudget<BudgetClock>(
+        remaining, used, Vulkan::MaxSinglePipelineWaitUs, [&](auto timeout) {
+            CHECK(timeout == 300us);
+            BudgetClock::current += 200us;
+            return true;
+        }));
+    CHECK(remaining == 100);
+    CHECK(used == 700);
+}

@@ -96,6 +96,11 @@ constexpr bool DispatchMustRun(u64 program_id, u64 shader_hash) {
            shader_hash == 0x7d63fb0c018396d9ULL;
 }
 
+/// Maximum time spent waiting on a single cold/unbuilt pipeline during a Bounded wait.
+/// Fast GPL links (~0.17 ms) and tiny shaders finish well within 0.5 ms, while capping a single
+/// cold miss at 0.5 ms prevents bursts of new shaders from stalling the GPU thread.
+inline constexpr s64 MaxSinglePipelineWaitUs = 500;
+
 /// Waits for a pending pipeline at most what is left of this frame's wait budget, and takes the
 /// time spent from it.
 /// @param budget_left_us Microseconds left of this frame's wait budget.
@@ -109,6 +114,23 @@ bool WaitWithinBudget(s64& budget_left_us, s64& used_us, WaitFor&& wait_for) {
     }
     const auto begin = Clock::now();
     const bool built = wait_for(std::chrono::microseconds{budget_left_us});
+    const s64 spent =
+        std::chrono::ceil<std::chrono::microseconds>(Clock::now() - begin).count();
+    budget_left_us -= spent;
+    used_us += spent;
+    return built;
+}
+
+/// Like WaitWithinBudget, but also caps a single pipeline wait at `max_single_wait_us`.
+template <typename Clock = std::chrono::steady_clock, typename WaitFor>
+bool WaitWithinCappedBudget(s64& budget_left_us, s64& used_us, s64 max_single_wait_us,
+                            WaitFor&& wait_for) {
+    if (budget_left_us <= 0 || max_single_wait_us <= 0) {
+        return false;
+    }
+    const s64 timeout_us = budget_left_us < max_single_wait_us ? budget_left_us : max_single_wait_us;
+    const auto begin = Clock::now();
+    const bool built = wait_for(std::chrono::microseconds{timeout_us});
     const s64 spent =
         std::chrono::ceil<std::chrono::microseconds>(Clock::now() - begin).count();
     budget_left_us -= spent;

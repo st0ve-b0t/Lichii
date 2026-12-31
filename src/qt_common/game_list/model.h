@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 #include <QFileSystemWatcher>
@@ -69,6 +70,9 @@ public:
     void PopulateAsync(QVector<UISettings::GameDir>& game_dirs);
     void WorkerEvent();
     void SetScanEnabled(bool enabled, bool stop_worker = true);
+    /// Stops the running scan and waits for it, returning a callback that resumes the scan when it
+    /// was running.
+    std::function<void()> PauseScanAndWait();
     bool IsScanEnabled() const {
         return scan_enabled;
     }

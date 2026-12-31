@@ -2372,6 +2372,7 @@ void TextureCache<P>::TickFrame() {
 
     runtime.TickFrame();
     ++frame_tick;
+    rt_history_frame_tick.store(frame_tick, std::memory_order_release);
     RetryRefusedLayers();
 
     if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
@@ -3312,6 +3313,169 @@ typename P::Framebuffer* TextureCache<P>::GetFramebuffer(u8 color_slots) {
 }
 
 template <class P>
+void TextureCache<P>::RecordRtHistory(ImageId image_id, ImageBase& image) noexcept {
+    image.in_rt_history = true;
+    std::scoped_lock lock{rt_history_mutex};
+    for (auto& entry : rt_history) {
+        if (entry.image_id == image_id) {
+            entry.gpu_addr = image.gpu_addr;
+            entry.format = image.info.format;
+            entry.width = image.info.size.width;
+            entry.height = image.info.size.height;
+            entry.first_written_frame = image.first_written_frame;
+            return;
+        }
+    }
+    rt_history.push_back({
+        .image_id = image_id,
+        .gpu_addr = image.gpu_addr,
+        .format = image.info.format,
+        .width = image.info.size.width,
+        .height = image.info.size.height,
+        .first_written_frame = image.first_written_frame,
+    });
+}
+
+template <class P>
+void TextureCache<P>::ClearRtHistory(ImageId image_id, ImageBase& image) noexcept {
+    if (!image.in_rt_history) {
+        return;
+    }
+    image.in_rt_history = false;
+    std::scoped_lock lock{rt_history_mutex};
+    std::erase_if(rt_history, [image_id](const RtHistoryEntry& entry) {
+        return entry.image_id == image_id;
+    });
+}
+
+template <class P>
+bool TextureCache<P>::ColorTargetWrittenBeforeThisFrameFromRegs(
+    const Tegra::Engines::Maxwell3D::Regs& regs, u32 index) const noexcept {
+    if (index >= NUM_RT) {
+        return false;
+    }
+    const auto& rt = regs.rt[index];
+    const GPUVAddr gpu_addr = rt.Address();
+    if (gpu_addr == 0 || rt.format == Tegra::RenderTargetFormat::NONE || rt.width == 0 ||
+        rt.height == 0 ||
+        !VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(rt.format).has_value()) {
+        return false;
+    }
+    if (rt.tile_mode.is_pitch_linear &&
+        rt.tile_mode.dim_control !=
+            Tegra::Engines::Maxwell3D::Regs::TileMode::DimensionControl::DefineArraySize) {
+        return false;
+    }
+    ImageInfo info(rt, regs.anti_alias_samples_mode);
+    if (UsePaddedTargetWidths()) {
+        const auto& clip = regs.surface_clip;
+        info.size.width = PaddedTargetWidth(info, clip.x.Value() + clip.width.Value());
+    }
+    if (info.format == PixelFormat::Invalid) {
+        return false;
+    }
+    const u64 tick = rt_history_frame_tick.load(std::memory_order_acquire);
+    std::scoped_lock lock{rt_history_mutex};
+    for (const auto& entry : rt_history) {
+        if (entry.gpu_addr == gpu_addr && entry.format == info.format &&
+            entry.width == info.size.width && entry.height == info.size.height &&
+            entry.first_written_frame != 0 && entry.first_written_frame < tick + 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <class P>
+bool TextureCache<P>::DepthTargetWrittenBeforeThisFrameFromRegs(
+    const Tegra::Engines::Maxwell3D::Regs& regs) const noexcept {
+    if (!regs.zeta_enable) {
+        return false;
+    }
+    const GPUVAddr gpu_addr = regs.zeta.Address();
+    if (gpu_addr == 0 || regs.zeta_size.width == 0 || regs.zeta_size.height == 0) {
+        return false;
+    }
+    using DimControl = Tegra::Engines::Maxwell3D::Regs::TileMode::DimensionControl;
+    using ZetaDimControl = Tegra::Engines::Maxwell3D::Regs::ZetaSize::DimensionControl;
+    if (regs.zeta.tile_mode.is_pitch_linear &&
+        regs.zeta.tile_mode.dim_control != DimControl::DefineArraySize) {
+        return false;
+    }
+    if (!regs.zeta.tile_mode.is_pitch_linear &&
+        regs.zeta.tile_mode.dim_control == DimControl::DefineDepthSize &&
+        regs.zeta_size.dim_control != ZetaDimControl::ArraySizeIsOne) {
+        return false;
+    }
+    ImageInfo info(regs.zeta, regs.zeta_size, regs.anti_alias_samples_mode);
+    const bool padded = IsPaddedSquare(info);
+    const u32 clip_right = regs.surface_clip.x.Value() + regs.surface_clip.width.Value();
+    if (padded && clip_right <= info.size.height) {
+        info.size.width = info.size.height;
+    } else if (!padded && UsePaddedTargetWidths()) {
+        info.size.width = PaddedTargetWidth(info, clip_right);
+    }
+    if (info.format == PixelFormat::Invalid) {
+        return false;
+    }
+    const u64 tick = rt_history_frame_tick.load(std::memory_order_acquire);
+    std::scoped_lock lock{rt_history_mutex};
+    for (const auto& entry : rt_history) {
+        if (entry.gpu_addr == gpu_addr && entry.format == info.format &&
+            entry.width == info.size.width && entry.height == info.size.height &&
+            entry.first_written_frame != 0 && entry.first_written_frame < tick + 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <class P>
+bool TextureCache<P>::DepthTargetWrittenBeforeThisFrame() noexcept {
+    if (!maxwell3d) {
+        return false;
+    }
+    const auto& regs = maxwell3d->regs;
+    if (!regs.zeta_enable) {
+        return false;
+    }
+    const GPUVAddr gpu_addr = regs.zeta.Address();
+    if (gpu_addr == 0) {
+        return false;
+    }
+    std::scoped_lock lock{mutex};
+    ImageId image_id{};
+    if (!maxwell3d->dirty.flags[Dirty::RenderTargets] &&
+        !maxwell3d->dirty.flags[Dirty::ZetaBuffer] && !depth_target_padded) {
+        image_id = rt_depth_image_id;
+    } else {
+        ImageInfo info(regs.zeta, regs.zeta_size, regs.anti_alias_samples_mode);
+        const bool padded = IsPaddedSquare(info);
+        const u32 clip_right = regs.surface_clip.x.Value() + regs.surface_clip.width.Value();
+        if (padded && clip_right <= info.size.height) {
+            info.size.width = info.size.height;
+        } else if (!padded) {
+            ClipPaddedTarget(info);
+        }
+        if (info.format == PixelFormat::Invalid || info.size.width == 0 || info.size.height == 0 ||
+            info.size.depth == 0 || info.size.width > 65536 || info.size.height > 65536 ||
+            info.size.depth > 2048 || info.resources.layers <= 0 ||
+            info.resources.layers > 2048) {
+            return false;
+        }
+        image_id = FindImage(info, gpu_addr, RelaxedOptions{});
+    }
+    if (!image_id) {
+        return false;
+    }
+    const ImageBase& image = slot_images[image_id];
+    if (True(image.flags & ImageFlagBits::CpuModified)) {
+        return false;
+    }
+    return image.first_written_frame != 0 && image.first_written_frame < frame_tick + 1;
+}
+
+template <class P>
 bool TextureCache<P>::ColorTargetWrittenBeforeThisFrame(u32 index) noexcept {
     if (!maxwell3d || index >= rt_image_id.size()) {
         return false;
@@ -3506,6 +3670,7 @@ void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size) {
 template <class P>
 void TextureCache<P>::MarkImageWritten(ImageId image_id, Image& image, DAddr cpu_addr,
                                        size_t size) {
+    ClearRtHistory(image_id, image);
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
     InvalidateXenobladeGobViews(image);
     const bool replaces_whole =
@@ -4203,6 +4368,7 @@ bool TextureCache<P>::TryUnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t 
     }
     for (const ImageId id : deleted_images) {
         Image& image = slot_images[id];
+        ClearRtHistory(id, image);
         image.gpu_written = false;
         image.cpu_replaced_layers.clear();
         image.cpu_replaced_ranges.clear();
@@ -5310,6 +5476,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     }
     if (True(image.flags & ImageFlagBits::SparseTiles)) {
         RefreshSparseTiles(image);
+        ClearRtHistory(image_id, image);
         return;
     }
 
@@ -5319,6 +5486,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     image.load_tick = modification_tick;
     image.storage_written_levels = 0;
     image.first_written_frame = 0;
+    ClearRtHistory(image_id, image);
 
     // Made where a dropped GPU-written image left stale bytes (MarkStale): nothing to upload.
     // Pages the buffer cache wrote on the GPU may hold data written back since: upload those.
@@ -8167,6 +8335,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     ++image_structure_serial;
     const StutterTrace::SiteScope site{StutterTrace::Site::ImageDelete};
     ImageBase& image = slot_images[image_id];
+    ClearRtHistory(image_id, image);
     // Whether others may be kept at their own size by its refusal, or by one it passed on: with a
     // single alias it passed none on.
     const bool lifts_refusals = image.scale_refused
@@ -8853,6 +9022,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         if (True(image.flags & ImageFlagBits::CpuModified)) {
             // The clear stands in for the upload of a guest write (RefreshContents).
             image.first_written_frame = 0;
+            ClearRtHistory(image_id, image);
         }
         image.flags &= ~(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
         if (False(image.flags & ImageFlagBits::Tracked)) {
@@ -8874,6 +9044,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                 if (BackSparseTilesWhole(image)) {
                     image.dirty_ranges.clear();
                     RefreshSparseTiles(image);
+                    ClearRtHistory(image_id, image);
                 } else {
                     LOG_ERROR(HW_GPU,
                               "Sparse tiled image {:#x}: out of memory backing it whole, the GPU "
@@ -8897,12 +9068,14 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                         image.gpu_addr);
             Tegra::Nx2SparseMarkWritten(image.gpu_addr, image.guest_size_bytes);
             image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Remapped;
+            ClearRtHistory(image_id, image);
             NoteSamplingChange();
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
         }
         MarkModification(image);
         if (drawing_render_targets && image.first_written_frame == 0) {
             image.first_written_frame = frame_tick + 1;
+            RecordRtHistory(image_id, image);
         }
     }
     if (image.last_lru_tick != frame_tick) [[unlikely]] {

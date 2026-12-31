@@ -292,6 +292,7 @@ private:
     struct AsyncRuntimeBuild {
         GraphicsPipelineCacheKey key{};
         std::unique_ptr<GraphicsEnvironments> environments;
+        std::shared_ptr<const std::vector<u8>> tex_pool_snapshot;
         std::shared_ptr<AsyncTranslationActivity> activity;
         VideoCommon::ShaderJobHandle job;
         std::unique_ptr<GraphicsPipeline> pipeline;
@@ -300,9 +301,10 @@ private:
         std::chrono::steady_clock::duration translate_wait{};
         VideoCommon::EvictedPointerSlots::Slots keep_pointers;
         VideoCommon::DepthFeedback depth_feedback{VideoCommon::DepthFeedback::None};
-        size_t snapshot_bytes{};
+        size_t cbuf_snapshot_bytes{};
         bool requires_synchronous_retry{false};
         bool evicted{false};
+        bool wait_timed_out{false};
     };
 
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();
@@ -347,6 +349,11 @@ private:
 
     void ApplyKeepPointers(GraphicsEnvironments& environments, const GraphicsPipelineCacheKey& key,
                            const VideoCommon::EvictedPointerSlots::Slots* keep_pointers) const;
+
+    /// Total unique bytes pinned by live async runtime build snapshots (cbufs + unique TIC pools).
+    [[nodiscard]] size_t PendingAsyncSnapshotBytes(
+        const std::vector<u8>* incoming_pool_ptr = nullptr,
+        size_t incoming_pool_bytes = 0) const noexcept;
 
     [[nodiscard]] bool TryFlushTexturePoolForWorkers(
         GraphicsEnvironments& environments, const GraphicsPipelineCacheKey& key,
@@ -552,7 +559,10 @@ private:
     ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
     ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<AsyncRuntimeBuild>>
         async_runtime_builds;
-    size_t pending_async_snapshot_bytes{};
+    mutable std::vector<u8> tex_pool_scratch;
+    mutable std::shared_ptr<const std::vector<u8>> cached_tex_pool_snapshot;
+    mutable GPUVAddr cached_tex_pool_addr{};
+    mutable u64 cached_tex_pool_bytes{};
 
     ShaderPools main_pools;
     std::mutex spare_pools_mutex;

@@ -184,6 +184,14 @@ public:
         return !std::exchange(wait_logged, true);
     }
 
+    [[nodiscard]] bool WaitTimedOut() const noexcept {
+        return wait_timed_out;
+    }
+
+    void MarkWaitTimedOut() noexcept {
+        wait_timed_out = true;
+    }
+
     /// Storage images written by the last configured dispatch
     [[nodiscard]] std::span<const VideoCommon::ImageViewId> WrittenImages() const noexcept {
         return written_images;
@@ -244,6 +252,7 @@ private:
     boost::container::small_vector<HandleCbufRange, 16> handle_cbuf_ranges;
     boost::container::small_vector<VideoCommon::ImageViewId, 8> written_images;
     bool wait_logged{};
+    bool wait_timed_out{};
     std::vector<SampledImage> sampled_images;
 
     VideoCommon::ComputeUniformBufferSizes uniform_buffer_sizes{};

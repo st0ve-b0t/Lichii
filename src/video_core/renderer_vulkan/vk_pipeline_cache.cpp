@@ -95,6 +95,7 @@
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/shader_environment.h"
 #include "video_core/shader_notify.h"
+#include "video_core/spirv_inline_control.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "video_core/surface.h"
 #include "video_core/vulkan_common/push_descriptor_policy.h"
@@ -471,6 +472,14 @@ std::vector<u32> EmitStageSpirv(const Device& device, const Shader::Profile& pro
                                 u64 shader_hash, size_t stage_index,
                                 std::span<const u32> reference = {}) {
     auto code = EmitPipelineShader(profile, runtime_info, program, binding, shader_hash, reference);
+    // Avoid DontInline on Task/Mesh on NVIDIA (upstream #907: function calls in OoT's tree task
+    // shader caused consecutive global loads to return 0).
+    const bool skip_nvidia_mesh_inline_control =
+        device.GetDriverID() == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+        (program.stage == Shader::Stage::Task || program.stage == Shader::Stage::Mesh);
+    if (!skip_nvidia_mesh_inline_control) {
+        VideoCommon::MarkSharedFunctionsDontInline(code, 32, 2);
+    }
     device.SaveShader(code);
 
     // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
@@ -498,10 +507,12 @@ std::vector<u32> EmitStageSpirv(const Device& device, const Shader::Profile& pro
 /// Also keeps the SPIR-V, compressed, for frame dumps.
 vk::ShaderModule MakeComputeModule(const Device& device, std::span<const u32> code, u64 shader_hash,
                                    std::vector<u8>& kept_spirv) {
-    kept_spirv = Common::Compression::CompressDataZSTD(reinterpret_cast<const u8*>(code.data()),
-                                                       code.size() * sizeof(u32), 1);
-    device.SaveShader(code);
-    vk::ShaderModule spv_module{BuildGuestShader(device, code, shader_hash)};
+    std::vector<u32> module_code(code.begin(), code.end());
+    VideoCommon::MarkSharedFunctionsDontInline(module_code, 32, 2);
+    kept_spirv = Common::Compression::CompressDataZSTD(
+        reinterpret_cast<const u8*>(module_code.data()), module_code.size() * sizeof(u32), 1);
+    device.SaveShader(module_code);
+    vk::ShaderModule spv_module{BuildGuestShader(device, module_code, shader_hash)};
 
     // Text log + .spv dump. Same split as the graphics path.
     const bool should_log = GPU::Logging::IsActive();
@@ -510,12 +521,12 @@ vk::ShaderModule MakeComputeModule(const Device& device, std::span<const u32> co
         const std::string shader_name = fmt::format("shader_{:016x}_compute", shader_hash);
         if (should_log) {
             const std::string shader_info = fmt::format("SPIR-V size: {} bytes, hash: {:016x}",
-                code.size() * sizeof(u32), shader_hash);
+                module_code.size() * sizeof(u32), shader_hash);
             GPU::Logging::GPULogger::GetInstance().LogShaderCompilation(shader_name, shader_info);
         }
         if (should_dump) {
             GPU::Logging::DumpSpirvShader(shader_hash,
-                                          std::span<const u32>(code.data(), code.size()));
+                                          std::span<const u32>(module_code.data(), module_code.size()));
         }
     }
     return spv_module;
@@ -546,6 +557,8 @@ struct DeferredStages {
     std::array<Shader::IR::Program, Maxwell::MaxShaderProgram> programs;
     std::array<std::optional<Shader::RuntimeInfo>, Maxwell::MaxShaderStage> runtime_infos;
     std::array<std::vector<u32>, Maxwell::MaxShaderStage> reference_spirv;
+    std::array<std::vector<u32>, Maxwell::MaxShaderStage> prefilled_spirv;
+    Shader::Backend::Bindings initial_binding;
     /// Translations of the stages whose SPIR-V goes into the stage cache once emitted
     std::array<std::shared_ptr<const VideoCommon::StageCache::Translation>, Maxwell::MaxShaderStage>
         translations;
@@ -3197,7 +3210,6 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     };
     const auto take_async_entry = [&](auto async_it) {
         auto entry = std::move(async_it->second);
-        pending_async_snapshot_bytes -= entry->snapshot_bytes;
         async_runtime_builds.erase(async_it);
         return entry;
     };
@@ -3220,16 +3232,20 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
                 return true;
             }
             const NativeDrawAction action = EvaluatePendingDrawAction(nullptr);
-            if (action == NativeDrawAction::Skip) {
+            if (action == NativeDrawAction::Skip ||
+                (action == NativeDrawAction::WaitTimed && async_it->second->wait_timed_out)) {
                 return false;
             }
             const auto begin = std::chrono::steady_clock::now();
             bool ready = true;
             if (action == NativeDrawAction::WaitTimed) {
-                ready = WaitWithinBudget(
-                    native_wait_budget_us, native_wait_used_us,
+                ready = WaitWithinCappedBudget(
+                    native_wait_budget_us, native_wait_used_us, MaxSinglePipelineWaitUs,
                     [&](auto timeout) { return shader_jobs->WaitFor(job, timeout); });
                 LogBoundedWaits();
+                if (!ready) {
+                    async_it->second->wait_timed_out = true;
+                }
             } else {
                 shader_jobs->RunOrWait(job);
             }
@@ -3297,9 +3313,10 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
                     ? StartAsyncGraphicsPipeline(keep ? &*keep : nullptr, evicted)
                     : AsyncSubmitResult::Unsupported;
             if (async_result == AsyncSubmitResult::DeferredQueueFull &&
-                pending_action == NativeDrawAction::Skip) {
-                // Frame budget is already exhausted and async queue is saturated: defer without
-                // stalling the GPU thread, preserving eviction/pointer metadata for the retry.
+                (pending_action == NativeDrawAction::Skip ||
+                 pending_action == NativeDrawAction::WaitTimed)) {
+                // Async queue is saturated on a skippable draw: defer without stalling the GPU
+                // thread, preserving eviction/pointer metadata for the retry.
                 if (keep) {
                     evicted_pointer_slots.Remember(graphics_key.Hash(), *keep);
                 }
@@ -3317,13 +3334,15 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
                 }
                 const auto async_it = async_runtime_builds.find(graphics_key);
                 const auto begin = std::chrono::steady_clock::now();
-                const bool ready = WaitWithinBudget(
-                    native_wait_budget_us, native_wait_used_us, [&](auto timeout) {
+                const bool ready = WaitWithinCappedBudget(
+                    native_wait_budget_us, native_wait_used_us, MaxSinglePipelineWaitUs,
+                    [&](auto timeout) {
                         return shader_jobs->WaitFor(async_it->second->job, timeout);
                     });
                 LogBoundedWaits();
                 async_it->second->translate_wait += std::chrono::steady_clock::now() - begin;
                 if (!ready) {
+                    async_it->second->wait_timed_out = true;
                     LogSkippedPipelineLookup(maxwell3d->regs.IsMeshEnabled());
                     return nullptr;
                 }
@@ -3579,60 +3598,75 @@ NativeDrawAction PipelineCache::EvaluatePendingDrawAction(
     const bool native = maxwell3d->GetNativeMacroEngine().native_turing;
     const NativePendingMode mode = native ? NativeMode() : NativePendingMode::Wait;
     const auto& regs = maxwell3d->regs;
-    const bool mesh = regs.IsMeshEnabled();
-    if (native && mesh && mode != NativePendingMode::Wait) {
-        if (!pipeline) {
-            // Before translation we do not know whether the mesh pipeline is emulated or writes
-            // storage, so keep non-forced mesh draws on the synchronous path.
-            return NativeDrawAction::Wait;
-        }
-        const bool emulated_mesh = pipeline->IsEmulatedMesh();
-        const bool writes_storage = pipeline->WritesStorage();
-        const bool counts_samples = regs.zpass_pixel_count_enable != 0;
-        if (!NativeMeshAllowsSkip(emulated_mesh, writes_storage, counts_samples)) {
-            if (!emulated_mesh) {
-                static std::atomic<u32> logged{};
-                if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    LOG_INFO(Render_Vulkan,
-                             "Mesh pipeline {:016x} is still building and {}: its draw waits",
-                             pipeline->Key().Hash(),
-                             writes_storage ? "writes storage" : "the Z-pass counter is on");
-                }
-            }
-            return NativeDrawAction::Wait;
-        }
-    }
-    // A native draw counts as depth-tested only when every render target it writes color into
-    // was first written in an earlier frame, which the title redraws every frame: Mario Kart World
-    // bakes terrain once with depth-tested draws (b7980efd7), and a bound depth buffer alone
-    // doesn't test (Eglantine #874).
     const auto writes_color = [&regs](u32 rt_index) {
         return rt_index < Maxwell::NumRenderTargets &&
                regs.rt[rt_index].format != Tegra::RenderTargetFormat::NONE &&
                regs.color_mask[regs.color_mask_common ? 0 : rt_index].raw != 0;
     };
+    const u32 rt_count =
+        std::min<u32>(regs.rt_control.count, static_cast<u32>(Maxwell::NumRenderTargets));
+    bool writes_any_color = false;
+    for (u32 i = 0; i < rt_count; ++i) {
+        if (writes_color(regs.rt_control.Map(i))) {
+            writes_any_color = true;
+            break;
+        }
+    }
+    const bool mesh = regs.IsMeshEnabled();
+    if (native && mesh && mode != NativePendingMode::Wait) {
+        if (!pipeline) {
+            if (!device.IsExtMeshShaderSupported()) {
+                return NativeDrawAction::Wait;
+            }
+        } else {
+            const bool emulated_mesh = pipeline->IsEmulatedMesh();
+            const bool writes_storage = pipeline->WritesStorage();
+            // Visible scene meshes and depth-writing shadow/prepass meshes follow the same skip
+            // policy as vertex draws; pure occlusion-query bounding boxes write neither color nor
+            // depth and continue waiting.
+            const bool counts_samples = regs.zpass_pixel_count_enable != 0 && !writes_any_color &&
+                                        regs.depth_write_enabled == 0;
+            if (!NativeMeshAllowsSkip(emulated_mesh, writes_storage, counts_samples)) {
+                if (!emulated_mesh) {
+                    static std::atomic<u32> logged{};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                        LOG_INFO(Render_Vulkan,
+                                 "Mesh pipeline {:016x} is still building and {}: its draw waits",
+                                 pipeline->Key().Hash(),
+                                 writes_storage ? "writes storage" : "the Z-pass counter is on");
+                    }
+                }
+                return NativeDrawAction::Wait;
+            }
+        }
+    }
+    // A native draw counts as depth-tested only when every render target it writes color into
+    // (or its depth target for a depth-only shadow/prepass draw) was first written in an earlier
+    // frame, which the title redraws every frame: Mario Kart World bakes terrain once with
+    // depth-tested draws (b7980efd7), and a bound depth buffer alone doesn't test (Eglantine #874).
+    const auto has_target_history = [&]() {
+        if (writes_any_color) {
+            return ColorWritesHaveHistory(
+                rt_count, [&regs](u32 i) { return regs.rt_control.Map(i); }, writes_color,
+                [this, &regs](u32 rt_index) {
+                    if (!VideoCommon::GpuSplit::LendsToRender()) {
+                        return texture_cache.ColorTargetWrittenBeforeThisFrame(rt_index);
+                    }
+                    return texture_cache.ColorTargetWrittenBeforeThisFrameFromRegs(regs, rt_index);
+                });
+        }
+        if (regs.depth_write_enabled == 0) {
+            return false;
+        }
+        if (!VideoCommon::GpuSplit::LendsToRender()) {
+            return texture_cache.DepthTargetWrittenBeforeThisFrame();
+        }
+        return texture_cache.DepthTargetWrittenBeforeThisFrameFromRegs(regs);
+    };
     const bool depth_tested =
-        native
-            ? mode != NativePendingMode::Wait && regs.zeta_enable != 0 &&
-                  regs.depth_test_enable != 0 &&
-                  ColorWritesHaveHistory(
-                      std::min<u32>(regs.rt_control.count,
-                                    static_cast<u32>(Maxwell::NumRenderTargets)),
-                      [&regs](u32 i) { return regs.rt_control.Map(i); }, writes_color,
-                      [this](u32 rt_index) {
-                          if (!VideoCommon::GpuSplit::LendsToRender()) {
-                              return texture_cache.ColorTargetWrittenBeforeThisFrame(rt_index);
-                          }
-                          // An unlent draw's lookup asks GPURender's texture cache.
-                          auto& split = VideoCommon::GpuSplit::Get();
-                          split.NoteLookupLend();
-                          bool written{};
-                          split.LendRender([&] {
-                              written = texture_cache.ColorTargetWrittenBeforeThisFrame(rt_index);
-                          });
-                          return written;
-                      })
-            : regs.zeta_enable != 0;
+        native ? mode != NativePendingMode::Wait && regs.zeta_enable != 0 &&
+                     regs.depth_test_enable != 0 && has_target_history()
+               : regs.zeta_enable != 0;
     // Native draws are judged by the heuristic only when a mode other than Wait is chosen.
     const bool can_discard = CanDiscardPendingDraw(
         native, depth_tested, draw_state.draw_element_count, draw_state.draw_element_count,
@@ -3661,13 +3695,18 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexc
         LogSkippedPipelineLookup(mesh);
         return nullptr;
     case NativeDrawAction::WaitTimed: {
-        const bool built = WaitWithinBudget(
-            native_wait_budget_us, native_wait_used_us,
+        if (pipeline->WaitTimedOut()) {
+            LogSkippedPipelineLookup(mesh);
+            return nullptr;
+        }
+        const bool built = WaitWithinCappedBudget(
+            native_wait_budget_us, native_wait_used_us, MaxSinglePipelineWaitUs,
             [&](std::chrono::microseconds timeout) { return pipeline->WaitBuilt(timeout); });
         LogBoundedWaits();
         if (built) {
             return pipeline;
         }
+        pipeline->MarkWaitTimedOut();
         LogSkippedPipelineLookup(mesh);
         return nullptr;
     }
@@ -3691,14 +3730,17 @@ bool PipelineCache::SkipUnbuiltDispatch(ComputePipeline& pipeline, bool outputs_
         }
         return false;
     case NativeDrawAction::WaitTimed: {
-        const bool built = WaitWithinBudget(native_wait_budget_us, native_wait_used_us,
-                                            [&](std::chrono::microseconds timeout) {
-                                                return pipeline.WaitBuilt(timeout);
-                                            });
+        if (pipeline.WaitTimedOut()) {
+            break;
+        }
+        const bool built = WaitWithinCappedBudget(
+            native_wait_budget_us, native_wait_used_us, MaxSinglePipelineWaitUs,
+            [&](std::chrono::microseconds timeout) { return pipeline.WaitBuilt(timeout); });
         LogBoundedWaits();
         if (built) {
             return false;
         }
+        pipeline.MarkWaitTimedOut();
         break;
     }
     case NativeDrawAction::Skip:
@@ -4280,13 +4322,41 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     const bool has_partial_found{
         !from_cache && !verify &&
         std::ranges::any_of(found, [](const auto& item) { return item != nullptr; })};
+    bool can_defer_partial = true;
+    if (has_partial_found) {
+        // Defer emission when cached stages form a single leading prefix (e.g. VS hits StageCache
+        // while FS misses). If an uncached stage precedes a cached stage, the cached stage's
+        // lookup needs its incoming bindings on this thread.
+        size_t found_count{};
+        bool seen_uncached = false;
+        for (size_t index = uses_vertex_a && uses_vertex_b ? 1 : 0;
+             index < Maxwell::MaxShaderProgram; ++index) {
+            const bool is_emulated_stage =
+                layer_source_program != nullptr &&
+                index == static_cast<u32>(Maxwell::ShaderType::Geometry);
+            if (key.unique_hashes[index] == 0 && !is_emulated_stage) {
+                continue;
+            }
+            if (found[index]) {
+                ++found_count;
+                if (seen_uncached || found_count > 1) {
+                    can_defer_partial = false;
+                    break;
+                }
+            } else {
+                seen_uncached = true;
+            }
+        }
+    }
     u64 deferred_ir_bytes = 0;
     std::unique_ptr<QueuedIrBudget::Reservation> ir_reservation;
-    if (owned_emit_pools && !from_cache && !has_partial_found) {
+    if (owned_emit_pools && !from_cache && can_defer_partial) {
         deferred_ir_bytes = IrBytes(programs);
         ir_reservation = queued_ir.TryReserve(deferred_ir_bytes);
     }
     const bool defer_emission = ir_reservation != nullptr;
+    bool deferred_any = false;
+    Shader::Backend::Bindings deferred_initial_binding;
     std::array<const Shader::Info*, Maxwell::MaxShaderStage> infos{};
     std::array<std::vector<u32>, Maxwell::MaxShaderStage> stage_spirv;
     std::array<std::optional<Shader::RuntimeInfo>, Maxwell::MaxShaderStage> deferred_runtime_infos;
@@ -4415,6 +4485,10 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             }
         }
         if (defer_emission) {
+            if (!deferred_any) {
+                deferred_initial_binding = binding;
+                deferred_any = true;
+            }
             deferred_runtime_infos[stage_index] = runtime_info;
             deferred_translations[stage_index] = recorded[index];
             if (verify) {
@@ -4455,7 +4529,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         stage_cache.CountReusedStages(partial_reused_stages);
     }
     std::function<std::array<std::vector<u32>, Maxwell::MaxShaderStage>()> emit_stages;
-    if (defer_emission) {
+    if (defer_emission && deferred_any) {
         auto job = std::make_shared<DeferredStages>();
         job->reservation = std::move(ir_reservation);
         job->pools = std::move(owned_emit_pools);
@@ -4464,6 +4538,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         job->programs = std::move(programs);
         job->runtime_infos = std::move(deferred_runtime_infos);
         job->reference_spirv = std::move(reference_spirv);
+        job->prefilled_spirv = std::move(stage_spirv);
+        job->initial_binding = deferred_initial_binding;
         job->translations = std::move(deferred_translations);
         for (size_t stage = 0; stage < infos.size(); ++stage) {
             if (infos[stage]) {
@@ -4472,8 +4548,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         }
         emit_stages = [this, job = std::move(job), hashes = key.unique_hashes]() mutable {
             const auto begin = std::chrono::steady_clock::now();
-            std::array<std::vector<u32>, Maxwell::MaxShaderStage> spirv;
-            Shader::Backend::Bindings stage_binding;
+            std::array<std::vector<u32>, Maxwell::MaxShaderStage> spirv =
+                std::move(job->prefilled_spirv);
+            Shader::Backend::Bindings stage_binding = job->initial_binding;
             for (size_t stage = 0; stage < spirv.size(); ++stage) {
                 if (job->runtime_infos[stage]) {
                     const Shader::Backend::Bindings bindings_in{stage_binding};
@@ -4752,6 +4829,33 @@ void PipelineCache::ApplyKeepPointers(
     }
 }
 
+size_t PipelineCache::PendingAsyncSnapshotBytes(const std::vector<u8>* incoming_pool_ptr,
+                                                size_t incoming_pool_bytes) const noexcept {
+    size_t total = 0;
+    boost::container::small_vector<const std::vector<u8>*, 8> seen_pools;
+    const auto add_pool = [&](const std::vector<u8>* ptr, size_t bytes) {
+        if (!ptr || bytes == 0) {
+            return;
+        }
+        if (std::ranges::find(seen_pools, ptr) == seen_pools.end()) {
+            seen_pools.push_back(ptr);
+            total += bytes;
+        }
+    };
+    for (const auto& [k, entry] : async_runtime_builds) {
+        total += entry->cbuf_snapshot_bytes;
+        if (entry->tex_pool_snapshot) {
+            add_pool(entry->tex_pool_snapshot.get(), entry->tex_pool_snapshot->size());
+        }
+    }
+    if (incoming_pool_ptr) {
+        add_pool(incoming_pool_ptr, incoming_pool_bytes);
+    } else if (incoming_pool_bytes != 0) {
+        total += incoming_pool_bytes;
+    }
+    return total;
+}
+
 bool PipelineCache::TryFlushTexturePoolForWorkers(
     GraphicsEnvironments& environments, const GraphicsPipelineCacheKey& key,
     std::shared_ptr<const std::vector<u8>>* tex_pool_snapshot) const {
@@ -4775,9 +4879,30 @@ bool PipelineCache::TryFlushTexturePoolForWorkers(
     }
     gpu_memory->FlushRegion(tex_header.Address(), pool_bytes);
     if (tex_pool_snapshot != nullptr) {
-        auto snapshot = std::make_shared<std::vector<u8>>(pool_bytes);
-        gpu_memory->ReadBlockUnsafe(tex_header.Address(), snapshot->data(), pool_bytes);
-        *tex_pool_snapshot = std::move(snapshot);
+        try {
+            tex_pool_scratch.resize(pool_bytes);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        gpu_memory->ReadBlockUnsafe(tex_header.Address(), tex_pool_scratch.data(), pool_bytes);
+        if (cached_tex_pool_snapshot && cached_tex_pool_addr == tex_header.Address() &&
+            cached_tex_pool_bytes == pool_bytes &&
+            std::memcmp(cached_tex_pool_snapshot->data(), tex_pool_scratch.data(), pool_bytes) ==
+                0) {
+            *tex_pool_snapshot = cached_tex_pool_snapshot;
+        } else {
+            std::shared_ptr<std::vector<u8>> snapshot;
+            try {
+                snapshot = std::make_shared<std::vector<u8>>(tex_pool_scratch.begin(),
+                                                             tex_pool_scratch.end());
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+            cached_tex_pool_snapshot = snapshot;
+            cached_tex_pool_addr = tex_header.Address();
+            cached_tex_pool_bytes = pool_bytes;
+            *tex_pool_snapshot = std::move(snapshot);
+        }
     }
     for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
         if (key.unique_hashes[index] != 0) {
@@ -4834,18 +4959,17 @@ PipelineCache::AsyncSubmitResult PipelineCache::StartAsyncGraphicsPipeline(
     }
     HarvestReadyAsyncGraphicsBuilds();
     if (async_runtime_builds.size() >= MaxPendingBuilds ||
-        pending_async_snapshot_bytes >= MaxPendingSnapshotBytes) {
+        PendingAsyncSnapshotBytes() >= MaxPendingSnapshotBytes) {
         return AsyncSubmitResult::DeferredQueueFull;
     }
     const auto& tex_header = maxwell3d->regs.tex_header;
-    const u64 incoming_pool_bytes = VideoCommon::TexturePoolBytes(tex_header.limit);
     const std::optional<u64> pool_last =
         VideoCommon::TexturePoolLastAddress(tex_header.Address(), tex_header.limit);
     if (!VideoCommon::CanFlushTexturePool(tex_header.limit) || !pool_last ||
         !gpu_memory->IsWithinGPUAddressRange(*pool_last)) {
         return AsyncSubmitResult::Unsupported;
     }
-    size_t incoming_snapshot_bytes = static_cast<size_t>(incoming_pool_bytes);
+    size_t incoming_cbuf_bytes = 0;
     for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
         if (graphics_key.unique_hashes[index] == 0) {
             continue;
@@ -4858,12 +4982,8 @@ PipelineCache::AsyncSubmitResult PipelineCache::StartAsyncGraphicsPipeline(
             if (cbuf.size > Tegra::Engines::Maxwell3D::Regs::MaxConstBufferSize) {
                 return AsyncSubmitResult::Unsupported;
             }
-            incoming_snapshot_bytes += cbuf.size;
+            incoming_cbuf_bytes += cbuf.size;
         }
-    }
-    if (incoming_snapshot_bytes > MaxPendingSnapshotBytes ||
-        pending_async_snapshot_bytes > MaxPendingSnapshotBytes - incoming_snapshot_bytes) {
-        return AsyncSubmitResult::DeferredQueueFull;
     }
     const auto setup_begin = std::chrono::steady_clock::now();
     // Heap-allocate before filling so `environments->env_ptrs` never dangles when moved.
@@ -4874,7 +4994,14 @@ PipelineCache::AsyncSubmitResult PipelineCache::StartAsyncGraphicsPipeline(
     if (!TryFlushTexturePoolForWorkers(*environments, graphics_key, &tex_pool_snapshot)) {
         return AsyncSubmitResult::Unsupported;
     }
-    size_t snapshot_bytes = tex_pool_snapshot ? tex_pool_snapshot->size() : 0;
+    const size_t projected_bytes =
+        PendingAsyncSnapshotBytes(tex_pool_snapshot ? tex_pool_snapshot.get() : nullptr,
+                                  tex_pool_snapshot ? tex_pool_snapshot->size() : 0) +
+        incoming_cbuf_bytes;
+    if (projected_bytes > MaxPendingSnapshotBytes) {
+        return AsyncSubmitResult::DeferredQueueFull;
+    }
+    size_t cbuf_snapshot_bytes = 0;
     std::vector<AsyncRange> tracked_ranges;
     bool unbounded_reads = false;
     for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
@@ -4885,7 +5012,7 @@ PipelineCache::AsyncSubmitResult PipelineCache::StartAsyncGraphicsPipeline(
         if (!env.DetachFromLiveState(tex_pool_snapshot)) {
             return AsyncSubmitResult::Unsupported;
         }
-        snapshot_bytes += env.DetachedCbufBytes();
+        cbuf_snapshot_bytes += env.DetachedCbufBytes();
         if (env.HasUnboundInstructions()) {
             unbounded_reads = true;
         }
@@ -4906,9 +5033,10 @@ PipelineCache::AsyncSubmitResult PipelineCache::StartAsyncGraphicsPipeline(
     auto entry = std::make_unique<AsyncRuntimeBuild>();
     entry->key = graphics_key;
     entry->environments = std::move(environments);
+    entry->tex_pool_snapshot = std::move(tex_pool_snapshot);
     entry->evicted = evicted;
     entry->depth_feedback = CurrentDepthFeedback();
-    entry->snapshot_bytes = snapshot_bytes;
+    entry->cbuf_snapshot_bytes = cbuf_snapshot_bytes;
     if (keep_pointers) {
         entry->keep_pointers = *keep_pointers;
     }
@@ -4974,7 +5102,6 @@ PipelineCache::AsyncSubmitResult PipelineCache::StartAsyncGraphicsPipeline(
     const VideoCommon::ShaderJobHandle job_handle = entry->job;
     entry->activity->SetCancelCallback(
         [scheduler_ptr, job_handle] { scheduler_ptr->Cancel(job_handle); });
-    pending_async_snapshot_bytes += entry->snapshot_bytes;
     async_runtime_builds.emplace(graphics_key, std::move(entry));
     return AsyncSubmitResult::Submitted;
 }
@@ -5012,6 +5139,9 @@ GraphicsPipeline* PipelineCache::HarvestAsyncRuntimeBuild(AsyncRuntimeBuild& ent
     }
     if (entry.pipeline) {
         entry.pipeline->SetDepthFeedback(entry.depth_feedback);
+        if (entry.wait_timed_out) {
+            entry.pipeline->MarkWaitTimedOut();
+        }
     }
     GraphicsPipeline* const built_ptr = entry.pipeline.get();
     graphics_cache.insert_or_assign(entry.key, std::move(entry.pipeline));
@@ -5040,7 +5170,6 @@ void PipelineCache::HarvestReadyAsyncGraphicsBuilds() {
             continue;
         }
         auto entry = std::move(it->second);
-        pending_async_snapshot_bytes -= entry->snapshot_bytes;
         async_runtime_builds.erase(it);
         HarvestAsyncRuntimeBuild(*entry);
     }
@@ -5050,7 +5179,6 @@ void PipelineCache::DrainAsyncRuntimeBuilds() {
     ClearAsyncTranslationCallbacks();
     if (!shader_jobs) {
         async_runtime_builds.clear();
-        pending_async_snapshot_bytes = 0;
         return;
     }
     for (auto& [key, entry] : async_runtime_builds) {
@@ -5058,7 +5186,6 @@ void PipelineCache::DrainAsyncRuntimeBuilds() {
         HarvestAsyncRuntimeBuild(*entry);
     }
     async_runtime_builds.clear();
-    pending_async_snapshot_bytes = 0;
 }
 
 std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(

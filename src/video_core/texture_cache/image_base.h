@@ -196,6 +196,7 @@ struct ImageBase {
     /// frame_tick + 1 of the first frame a render pass other than a clear wrote it since the guest
     /// last did, or 0.
     u64 first_written_frame = 0;
+    bool in_rt_history = false;
     bool xenoblade_gob_view = false;
     /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest
     /// memory keeps it: those bytes stay in this image's GOB order.

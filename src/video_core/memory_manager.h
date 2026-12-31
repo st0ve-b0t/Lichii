@@ -390,7 +390,7 @@ private:
         Mapped = 2,
     };
 
-    std::vector<u64> entries;
+    Common::SparseLargeVector<u64> entries;
     std::vector<u64> big_entries;
 
     void NotifyMappingChanges(GPUVAddr gpu_addr, DAddr dev_addr, size_t size, EntryType entry_type,

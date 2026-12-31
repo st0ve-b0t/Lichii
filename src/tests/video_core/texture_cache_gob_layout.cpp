@@ -778,6 +778,12 @@ struct TextureCacheTestAccess {
         cache.PrepareImage(id, true, false);
     }
     template <class C>
+    static void PrepareRenderTargetWrite(C& cache, ImageId id) {
+        cache.drawing_render_targets = true;
+        cache.PrepareImage(id, true, false);
+        cache.drawing_render_targets = false;
+    }
+    template <class C>
     static void ScheduleDecode(C& cache, ImageId id, size_t bytes) {
         cache.slot_images[id].flags |= ImageFlagBits::IsDecoding;
         cache.slot_images[id].flags &= ~ImageFlagBits::CpuModified;
@@ -6405,4 +6411,88 @@ TEST_CASE("Only colour images of one format share a multisampled target's sample
     REQUIRE(read);
     CHECK(f.runtime.msaa_copies->empty());
     CHECK(Access::Image(cache, read).aliased_images.empty());
+}
+
+TEST_CASE("Render-target history query reflects prior-frame draws and clears on CPU write or delete",
+          "[video_core][texture_cache][rt_history]") {
+    using namespace VideoCommon;
+    constexpr GPUVAddr gpu_addr = 0x200000;
+    constexpr DAddr cpu_addr = 0x20000;
+    Fixture f;
+    auto& cache = *f.cache;
+
+    ImageInfo rt_info = MakeInfo();
+    rt_info.size = {128, 64, 1};
+    rt_info.block = {0, 0, 0};
+    const ImageId rt_id = Access::Insert(cache, rt_info, gpu_addr, cpu_addr);
+
+    Tegra::Engines::Maxwell3D::Regs regs{};
+    regs.rt[0].address_high = static_cast<u32>(gpu_addr >> 32);
+    regs.rt[0].address_low = static_cast<u32>(gpu_addr);
+    regs.rt[0].width = 128;
+    regs.rt[0].height = 64;
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].depth.Assign(1);
+
+    // Not written yet.
+    CHECK_FALSE(cache.ColorTargetWrittenBeforeThisFrameFromRegs(regs, 0));
+
+    // A draw writes the render target in the current frame: no prior-frame history yet.
+    Access::Image(cache, rt_id).flags &= ~ImageFlagBits::CpuModified;
+    Access::PrepareRenderTargetWrite(cache, rt_id);
+    CHECK_FALSE(cache.ColorTargetWrittenBeforeThisFrameFromRegs(regs, 0));
+
+    // Next frame: now the render target has history from a prior frame.
+    cache.TickFrame();
+    CHECK(cache.ColorTargetWrittenBeforeThisFrameFromRegs(regs, 0));
+
+    // Wrong dimensions or format do not falsely match.
+    auto wrong_size = regs;
+    wrong_size.rt[0].width = 256;
+    CHECK_FALSE(cache.ColorTargetWrittenBeforeThisFrameFromRegs(wrong_size, 0));
+    auto wrong_fmt = regs;
+    wrong_fmt.rt[0].format = Tegra::RenderTargetFormat::R32_FLOAT;
+    CHECK_FALSE(cache.ColorTargetWrittenBeforeThisFrameFromRegs(wrong_fmt, 0));
+
+    // CPU write clears the history immediately.
+    cache.WriteMemory(cpu_addr, CalculateGuestSizeInBytes(rt_info));
+    CHECK_FALSE(cache.ColorTargetWrittenBeforeThisFrameFromRegs(regs, 0));
+
+    // Re-draw, advance frame, then delete: delete also clears history.
+    Access::Image(cache, rt_id).flags &= ~ImageFlagBits::CpuModified;
+    Access::Image(cache, rt_id).first_written_frame = 0;
+    Access::PrepareRenderTargetWrite(cache, rt_id);
+    cache.TickFrame();
+    CHECK(cache.ColorTargetWrittenBeforeThisFrameFromRegs(regs, 0));
+    Access::Delete(cache, rt_id);
+    CHECK_FALSE(cache.ColorTargetWrittenBeforeThisFrameFromRegs(regs, 0));
+
+    // Depth-only shadow target (including padded-square normalization like OoT's 800x793 -> 793x793).
+    constexpr GPUVAddr depth_gpu = 0x400000;
+    constexpr DAddr depth_cpu = 0x40000;
+    ImageInfo depth_info = MakeInfo();
+    depth_info.format = VideoCore::Surface::PixelFormat::D32_FLOAT;
+    depth_info.size = {793, 793, 1};
+    depth_info.block = {0, 0, 0};
+    const ImageId depth_id = Access::Insert(cache, depth_info, depth_gpu, depth_cpu);
+
+    Tegra::Engines::Maxwell3D::Regs depth_regs{};
+    depth_regs.zeta_enable = 1;
+    depth_regs.zeta.address_high = static_cast<u32>(depth_gpu >> 32);
+    depth_regs.zeta.address_low = static_cast<u32>(depth_gpu);
+    depth_regs.zeta.format = Tegra::DepthFormat::Z32_FLOAT;
+    depth_regs.zeta_size.width = 800;
+    depth_regs.zeta_size.height = 793;
+    depth_regs.zeta_size.depth.Assign(1);
+    depth_regs.surface_clip.x.Assign(0);
+    depth_regs.surface_clip.width.Assign(793);
+
+    CHECK_FALSE(cache.DepthTargetWrittenBeforeThisFrameFromRegs(depth_regs));
+    Access::Image(cache, depth_id).flags &= ~ImageFlagBits::CpuModified;
+    Access::PrepareRenderTargetWrite(cache, depth_id);
+    CHECK_FALSE(cache.DepthTargetWrittenBeforeThisFrameFromRegs(depth_regs));
+    cache.TickFrame();
+    CHECK(cache.DepthTargetWrittenBeforeThisFrameFromRegs(depth_regs));
+    Access::Delete(cache, depth_id);
+    CHECK_FALSE(cache.DepthTargetWrittenBeforeThisFrameFromRegs(depth_regs));
 }

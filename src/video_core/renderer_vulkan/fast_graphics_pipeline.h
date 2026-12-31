@@ -8,7 +8,10 @@
 #include <chrono>
 #include <future>
 #include <memory>
+#include <span>
 #include <string>
+
+#include <boost/container/static_vector.hpp>
 
 #include "common/scope_exit.h"
 #include "common/thread_worker.h"
@@ -18,10 +21,8 @@
 namespace Vulkan {
 
 struct FastLinkedGraphicsPipeline {
-    /// Vertex-input and fragment-output interface libraries (cheap, per-pipeline).
-    std::array<vk::Pipeline, 2> interface_libraries;
-    /// Cached pre-rasterization and fragment shader libraries (shared across pipelines).
-    std::array<std::shared_ptr<const GplLibrary>, 2> shader_libraries;
+    /// Cached libraries: [VertexInput (null for mesh), PreRasterization, Fragment, FragmentOutput].
+    std::array<std::shared_ptr<const GplLibrary>, 4> libraries;
     vk::Pipeline pipeline;
 };
 
@@ -35,6 +36,18 @@ namespace Detail {
     const auto* begin = dynamic_ci->pDynamicStates;
     const auto* end = begin + dynamic_ci->dynamicStateCount;
     return std::find(begin, end, state) != end;
+}
+
+inline void HashDynamicStates(GplKeyWriter& writer,
+                              const VkPipelineDynamicStateCreateInfo* dynamic_ci) {
+    if (!dynamic_ci) {
+        writer.Add(u32{0});
+        return;
+    }
+    writer.Add(dynamic_ci->dynamicStateCount);
+    for (u32 i = 0; i < dynamic_ci->dynamicStateCount; ++i) {
+        writer.Add(dynamic_ci->pDynamicStates[i]);
+    }
 }
 
 inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStageCreateInfo& stage,
@@ -56,16 +69,67 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
     writer.Add(required_subgroup_size);
 }
 
-[[nodiscard]] inline std::string MakePreRasterLibraryKey(const VkGraphicsPipelineCreateInfo& whole,
-                                                         const VkPipelineRasterizationStateCreateInfo& raster,
-                                                         const u128& vs_spirv_hash) {
+[[nodiscard]] inline std::string MakeVertexInputLibraryKey(
+    const VkGraphicsPipelineCreateInfo& whole,
+    const VkPipelineInputAssemblyStateCreateInfo& input_assembly) {
+    GplKeyWriter writer;
+    writer.Add(static_cast<u32>(GplPart::VertexInput));
+    writer.Add(whole.flags);
+    const bool dynamic_vi = HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_VERTEX_INPUT_EXT);
+    const bool dynamic_stride =
+        HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT);
+    writer.Add(dynamic_vi ? u8{1} : u8{0});
+    if (!dynamic_vi && whole.pVertexInputState) {
+        const auto& vi = *whole.pVertexInputState;
+        writer.Add(vi.vertexBindingDescriptionCount);
+        for (u32 i = 0; i < vi.vertexBindingDescriptionCount; ++i) {
+            const auto& b = vi.pVertexBindingDescriptions[i];
+            writer.Add(b.binding);
+            writer.Add(dynamic_stride ? u32{0} : b.stride);
+            writer.Add(b.inputRate);
+        }
+        writer.Add(vi.vertexAttributeDescriptionCount);
+        for (u32 i = 0; i < vi.vertexAttributeDescriptionCount; ++i) {
+            const auto& a = vi.pVertexAttributeDescriptions[i];
+            writer.Add(a.location);
+            writer.Add(a.binding);
+            writer.Add(a.format);
+            writer.Add(a.offset);
+        }
+        for (const auto* next = static_cast<const VkBaseInStructure*>(vi.pNext); next != nullptr;
+             next = next->pNext) {
+            writer.Add(next->sType);
+            if (next->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT) {
+                const auto* div =
+                    reinterpret_cast<const VkPipelineVertexInputDivisorStateCreateInfoEXT*>(next);
+                writer.Add(div->vertexBindingDivisorCount);
+                for (u32 i = 0; i < div->vertexBindingDivisorCount; ++i) {
+                    writer.Add(div->pVertexBindingDivisors[i].binding);
+                    writer.Add(div->pVertexBindingDivisors[i].divisor);
+                }
+            }
+        }
+    }
+    writer.Add(input_assembly.topology);
+    writer.Add(input_assembly.primitiveRestartEnable);
+    HashDynamicStates(writer, whole.pDynamicState);
+    return writer.Data();
+}
+
+[[nodiscard]] inline std::string MakePreRasterLibraryKey(
+    const VkGraphicsPipelineCreateInfo& whole, const VkPipelineRasterizationStateCreateInfo& raster,
+    u32 pre_raster_stage_count, std::span<const u128> stage_spirv_hashes) {
     GplKeyWriter writer;
     writer.Add(static_cast<u32>(GplPart::PreRasterization));
     writer.Add(whole.flags);
     writer.Add(whole.layout);
     writer.Add(whole.renderPass);
     writer.Add(whole.subpass);
-    HashStageCreateInfo(writer, whole.pStages[0], vs_spirv_hash);
+    writer.Add(pre_raster_stage_count);
+    for (u32 i = 0; i < pre_raster_stage_count; ++i) {
+        HashStageCreateInfo(writer, whole.pStages[i], stage_spirv_hashes[i]);
+    }
     if (whole.pViewportState) {
         writer.Add(whole.pViewportState->viewportCount);
         writer.Add(whole.pViewportState->scissorCount);
@@ -100,30 +164,14 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
     writer.Add(raster.depthBiasClamp);
     writer.Add(raster.depthBiasSlopeFactor);
     writer.Add(raster.lineWidth);
-    bool dynamic_conservative_mode = false;
-    bool dynamic_line_rasterization_mode = false;
-    bool dynamic_line_stipple_enable = false;
-    bool dynamic_line_stipple = false;
-    if (whole.pDynamicState) {
-        for (u32 i = 0; i < whole.pDynamicState->dynamicStateCount; ++i) {
-            switch (whole.pDynamicState->pDynamicStates[i]) {
-            case VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT:
-                dynamic_conservative_mode = true;
-                break;
-            case VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT:
-                dynamic_line_rasterization_mode = true;
-                break;
-            case VK_DYNAMIC_STATE_LINE_STIPPLE_ENABLE_EXT:
-                dynamic_line_stipple_enable = true;
-                break;
-            case VK_DYNAMIC_STATE_LINE_STIPPLE_EXT:
-                dynamic_line_stipple = true;
-                break;
-            default:
-                break;
-            }
-        }
-    }
+    const bool dynamic_conservative_mode =
+        HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT);
+    const bool dynamic_line_rasterization_mode =
+        HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT);
+    const bool dynamic_line_stipple_enable =
+        HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_LINE_STIPPLE_ENABLE_EXT);
+    const bool dynamic_line_stipple =
+        HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_LINE_STIPPLE_EXT);
     for (const auto* next = static_cast<const VkBaseInStructure*>(raster.pNext); next != nullptr;
          next = next->pNext) {
         writer.Add(next->sType);
@@ -151,26 +199,22 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
             writer.Add(pv->provokingVertexMode);
         }
     }
-    if (whole.pDynamicState) {
-        writer.Add(whole.pDynamicState->dynamicStateCount);
-        for (u32 i = 0; i < whole.pDynamicState->dynamicStateCount; ++i) {
-            writer.Add(whole.pDynamicState->pDynamicStates[i]);
-        }
-    }
+    HashDynamicStates(writer, whole.pDynamicState);
     return writer.Data();
 }
 
 [[nodiscard]] inline std::string MakeFragmentLibraryKey(
     const VkGraphicsPipelineCreateInfo& whole,
     const VkPipelineMultisampleStateCreateInfo& multisample,
-    const VkPipelineDepthStencilStateCreateInfo& depth, const u128& fs_spirv_hash) {
+    const VkPipelineDepthStencilStateCreateInfo& depth, u32 fragment_stage_index,
+    const u128& fs_spirv_hash) {
     GplKeyWriter writer;
     writer.Add(static_cast<u32>(GplPart::Fragment));
     writer.Add(whole.flags);
     writer.Add(whole.layout);
     writer.Add(whole.renderPass);
     writer.Add(whole.subpass);
-    HashStageCreateInfo(writer, whole.pStages[1], fs_spirv_hash);
+    HashStageCreateInfo(writer, whole.pStages[fragment_stage_index], fs_spirv_hash);
     writer.Add(multisample.rasterizationSamples);
     writer.Add(multisample.sampleShadingEnable);
     writer.Add(multisample.minSampleShading);
@@ -192,12 +236,48 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
     }
     writer.Add(depth.minDepthBounds);
     writer.Add(depth.maxDepthBounds);
-    if (whole.pDynamicState) {
-        writer.Add(whole.pDynamicState->dynamicStateCount);
-        for (u32 i = 0; i < whole.pDynamicState->dynamicStateCount; ++i) {
-            writer.Add(whole.pDynamicState->pDynamicStates[i]);
-        }
+    HashDynamicStates(writer, whole.pDynamicState);
+    return writer.Data();
+}
+
+[[nodiscard]] inline std::string MakeFragmentOutputLibraryKey(
+    const VkGraphicsPipelineCreateInfo& whole,
+    const VkPipelineMultisampleStateCreateInfo& multisample,
+    const VkPipelineColorBlendStateCreateInfo& color_blend) {
+    GplKeyWriter writer;
+    writer.Add(static_cast<u32>(GplPart::FragmentOutput));
+    writer.Add(whole.flags);
+    writer.Add(whole.renderPass);
+    writer.Add(whole.subpass);
+    writer.Add(multisample.rasterizationSamples);
+    writer.Add(multisample.sampleShadingEnable);
+    writer.Add(multisample.minSampleShading);
+    writer.Add(multisample.alphaToCoverageEnable);
+    writer.Add(multisample.alphaToOneEnable);
+    writer.Add(color_blend.logicOpEnable);
+    writer.Add(color_blend.logicOp);
+    writer.Add(color_blend.attachmentCount);
+    const bool dynamic_blend_enable =
+        HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
+    const bool dynamic_blend_eq =
+        HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT);
+    const bool dynamic_write_mask =
+        HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT);
+    for (u32 i = 0; i < color_blend.attachmentCount; ++i) {
+        const auto& att = color_blend.pAttachments[i];
+        writer.Add(dynamic_blend_enable ? VkBool32{VK_FALSE} : att.blendEnable);
+        writer.Add(dynamic_blend_eq ? VK_BLEND_FACTOR_ZERO : att.srcColorBlendFactor);
+        writer.Add(dynamic_blend_eq ? VK_BLEND_FACTOR_ZERO : att.dstColorBlendFactor);
+        writer.Add(dynamic_blend_eq ? VK_BLEND_OP_ADD : att.colorBlendOp);
+        writer.Add(dynamic_blend_eq ? VK_BLEND_FACTOR_ZERO : att.srcAlphaBlendFactor);
+        writer.Add(dynamic_blend_eq ? VK_BLEND_FACTOR_ZERO : att.dstAlphaBlendFactor);
+        writer.Add(dynamic_blend_eq ? VK_BLEND_OP_ADD : att.alphaBlendOp);
+        writer.Add(dynamic_write_mask ? VkColorComponentFlags{0} : att.colorWriteMask);
     }
+    for (const float c : color_blend.blendConstants) {
+        writer.Add(c);
+    }
+    HashDynamicStates(writer, whole.pDynamicState);
     return writer.Data();
 }
 
@@ -205,9 +285,9 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
 
 [[nodiscard]] inline FastLinkedGraphicsPipeline BuildFastLinkedGraphicsPipeline(
     const vk::Device& device, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& whole,
-    Common::ThreadWorker& fragment_workers, GraphicsPipelineLibraryCache* library_cache = nullptr,
-    const std::array<u128, 2>& stage_spirv_hashes = {},
-    const std::array<u64, 2>& stage_shader_names = {}) {
+    Common::ThreadWorker& fragment_workers, GraphicsPipelineLibraryCache* library_cache,
+    std::span<const u128> stage_spirv_hashes, std::span<const u64> stage_shader_names,
+    bool is_mesh = false) {
     FastLinkedGraphicsPipeline result;
     const auto create = [&](const VkGraphicsPipelineCreateInfo& ci) {
         auto pipeline = device.CreateGraphicsPipeline(ci, cache);
@@ -217,8 +297,38 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
         return pipeline;
     };
 
+    const u32 pre_raster_count = whole.stageCount - 1;
+    const u32 fragment_index = pre_raster_count;
+
     // Normalize static values of dynamic states so pipelines differing only in dynamic state
-    // share the same cached shader libraries.
+    // share the same cached shader and interface libraries.
+    VkPipelineInputAssemblyStateCreateInfo input_assembly{};
+    if (!is_mesh && whole.pInputAssemblyState) {
+        input_assembly = *whole.pInputAssemblyState;
+        if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT)) {
+            // Keep topology class (point/line/triangle/patch) when dynamic topology is used.
+            input_assembly.topology = [&] {
+                switch (input_assembly.topology) {
+                case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+                    return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+                case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+                case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+                case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+                case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+                    return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+                case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST:
+                    return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+                default:
+                    return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                }
+            }();
+        }
+        if (Detail::HasDynamicState(whole.pDynamicState,
+                                    VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT)) {
+            input_assembly.primitiveRestartEnable = VK_FALSE;
+        }
+    }
+
     auto rasterization = *whole.pRasterizationState;
     rasterization.rasterizerDiscardEnable = VK_FALSE;
     if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_CULL_MODE_EXT)) {
@@ -230,9 +340,18 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
     if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT)) {
         rasterization.depthBiasEnable = VK_FALSE;
     }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_DEPTH_BIAS)) {
+        rasterization.depthBiasConstantFactor = 0.0f;
+        rasterization.depthBiasClamp = 0.0f;
+        rasterization.depthBiasSlopeFactor = 0.0f;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_LINE_WIDTH)) {
+        rasterization.lineWidth = 1.0f;
+    }
     if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT)) {
         rasterization.depthClampEnable = VK_FALSE;
     }
+
     auto multisample = *whole.pMultisampleState;
     if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT)) {
         multisample.alphaToCoverageEnable = VK_FALSE;
@@ -240,10 +359,59 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
     if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT)) {
         multisample.alphaToOneEnable = VK_FALSE;
     }
+
     auto depth_stencil = *whole.pDepthStencilState;
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT)) {
+        depth_stencil.depthTestEnable = VK_FALSE;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT)) {
+        depth_stencil.depthWriteEnable = VK_FALSE;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT)) {
+        depth_stencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState,
+                                VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT)) {
+        depth_stencil.depthBoundsTestEnable = VK_FALSE;
+    }
     if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_DEPTH_BOUNDS)) {
         depth_stencil.minDepthBounds = 0.0f;
         depth_stencil.maxDepthBounds = 0.0f;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT)) {
+        depth_stencil.stencilTestEnable = VK_FALSE;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_STENCIL_OP_EXT)) {
+        for (VkStencilOpState* face : {&depth_stencil.front, &depth_stencil.back}) {
+            face->failOp = VK_STENCIL_OP_KEEP;
+            face->passOp = VK_STENCIL_OP_KEEP;
+            face->depthFailOp = VK_STENCIL_OP_KEEP;
+            face->compareOp = VK_COMPARE_OP_ALWAYS;
+        }
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK)) {
+        depth_stencil.front.compareMask = 0;
+        depth_stencil.back.compareMask = 0;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK)) {
+        depth_stencil.front.writeMask = 0;
+        depth_stencil.back.writeMask = 0;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_STENCIL_REFERENCE)) {
+        depth_stencil.front.reference = 0;
+        depth_stencil.back.reference = 0;
+    }
+
+    auto color_blend = *whole.pColorBlendState;
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT)) {
+        color_blend.logicOpEnable = VK_FALSE;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_LOGIC_OP_EXT)) {
+        color_blend.logicOp = VK_LOGIC_OP_COPY;
+    }
+    if (Detail::HasDynamicState(whole.pDynamicState, VK_DYNAMIC_STATE_BLEND_CONSTANTS)) {
+        std::fill(std::begin(color_blend.blendConstants), std::end(color_blend.blendConstants),
+                  0.0f);
     }
 
     const auto build_library = [&](VkGraphicsPipelineLibraryFlagBitsEXT subset) {
@@ -262,15 +430,17 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
             .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
             .pNext = &library_ci,
             .flags = whole.flags | VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
-            .stageCount = pre_raster || fragment ? 1U : 0U,
-            .pStages = pre_raster ? &whole.pStages[0] : fragment ? &whole.pStages[1] : nullptr,
+            .stageCount = pre_raster ? pre_raster_count : fragment ? 1U : 0U,
+            .pStages = pre_raster ? &whole.pStages[0]
+                       : fragment ? &whole.pStages[fragment_index]
+                                  : nullptr,
             .pVertexInputState = vertex_input ? whole.pVertexInputState : nullptr,
-            .pInputAssemblyState = vertex_input ? whole.pInputAssemblyState : nullptr,
+            .pInputAssemblyState = vertex_input ? &input_assembly : nullptr,
             .pViewportState = pre_raster ? whole.pViewportState : nullptr,
             .pRasterizationState = pre_raster ? &rasterization : nullptr,
             .pMultisampleState = fragment || output ? &multisample : nullptr,
             .pDepthStencilState = fragment ? &depth_stencil : nullptr,
-            .pColorBlendState = output ? whole.pColorBlendState : nullptr,
+            .pColorBlendState = output ? &color_blend : nullptr,
             .pDynamicState = whole.pDynamicState,
             .layout = pre_raster || fragment ? whole.layout : VK_NULL_HANDLE,
             .renderPass = vertex_input ? VK_NULL_HANDLE : whole.renderPass,
@@ -278,13 +448,28 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
         });
     };
 
-    const auto get_pre_raster = [&]() -> std::shared_ptr<const GplLibrary> {
+    const auto get_vertex_input = [&]() -> std::shared_ptr<const GplLibrary> {
         if (!library_cache) {
             return std::make_shared<const GplLibrary>(
-                GplLibrary{build_library(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT)});
+                GplLibrary{build_library(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT)});
         }
-        const std::string key =
-            Detail::MakePreRasterLibraryKey(whole, rasterization, stage_spirv_hashes[0]);
+        const std::string key = Detail::MakeVertexInputLibraryKey(whole, input_assembly);
+        return library_cache->GetOrCreate(
+            GplPart::VertexInput, key,
+            [&] {
+                return GplLibrary{
+                    build_library(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT)};
+            },
+            0ULL);
+    };
+
+    const auto get_pre_raster = [&]() -> std::shared_ptr<const GplLibrary> {
+        if (!library_cache) {
+            return std::make_shared<const GplLibrary>(GplLibrary{
+                build_library(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT)});
+        }
+        const std::string key = Detail::MakePreRasterLibraryKey(
+            whole, rasterization, pre_raster_count, stage_spirv_hashes);
         return library_cache->GetOrCreate(
             GplPart::PreRasterization, key,
             [&] {
@@ -299,19 +484,33 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
             return std::make_shared<const GplLibrary>(
                 GplLibrary{build_library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)});
         }
-        const std::string key =
-            Detail::MakeFragmentLibraryKey(whole, multisample, depth_stencil, stage_spirv_hashes[1]);
+        const std::string key = Detail::MakeFragmentLibraryKey(
+            whole, multisample, depth_stencil, fragment_index, stage_spirv_hashes[fragment_index]);
         return library_cache->GetOrCreate(
             GplPart::Fragment, key,
             [&] {
                 return GplLibrary{
                     build_library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)};
             },
-            stage_shader_names[1]);
+            stage_shader_names[fragment_index]);
     };
 
-    result.interface_libraries[0] =
-        build_library(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT);
+    const auto get_fragment_output = [&]() -> std::shared_ptr<const GplLibrary> {
+        if (!library_cache) {
+            return std::make_shared<const GplLibrary>(GplLibrary{
+                build_library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)});
+        }
+        const std::string key =
+            Detail::MakeFragmentOutputLibraryKey(whole, multisample, color_blend);
+        return library_cache->GetOrCreate(
+            GplPart::FragmentOutput, key,
+            [&] {
+                return GplLibrary{
+                    build_library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)};
+            },
+            0ULL);
+    };
+
     auto task = std::make_shared<std::packaged_task<std::shared_ptr<const GplLibrary>()>>(
         get_fragment);
     auto fragment = task->get_future();
@@ -323,20 +522,28 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
             fragment.wait();
         }
     };
-    result.shader_libraries[0] = get_pre_raster();
-    result.shader_libraries[1] = fragment.valid() ? fragment.get() : get_fragment();
-    if (!result.shader_libraries[0] || !result.shader_libraries[1]) {
+
+    if (!is_mesh) {
+        result.libraries[0] = get_vertex_input();
+        if (!result.libraries[0]) {
+            throw vk::Exception{VK_ERROR_INITIALIZATION_FAILED};
+        }
+    }
+    result.libraries[1] = get_pre_raster();
+    result.libraries[2] = fragment.valid() ? fragment.get() : get_fragment();
+    result.libraries[3] = get_fragment_output();
+    if (!result.libraries[1] || !result.libraries[2] || !result.libraries[3]) {
         throw vk::Exception{VK_ERROR_INITIALIZATION_FAILED};
     }
-    result.interface_libraries[1] =
-        build_library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
 
-    const std::array handles{
-        *result.interface_libraries[0],
-        *result.shader_libraries[0]->pipeline,
-        *result.shader_libraries[1]->pipeline,
-        *result.interface_libraries[1],
-    };
+    boost::container::static_vector<VkPipeline, 4> handles;
+    if (!is_mesh) {
+        handles.push_back(*result.libraries[0]->pipeline);
+    }
+    handles.push_back(*result.libraries[1]->pipeline);
+    handles.push_back(*result.libraries[2]->pipeline);
+    handles.push_back(*result.libraries[3]->pipeline);
+
     const VkPipelineLibraryCreateInfoKHR link_ci{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
         .libraryCount = static_cast<u32>(handles.size()),

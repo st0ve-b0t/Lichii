@@ -561,6 +561,11 @@ void GameList::SetScanEnabled(bool enabled, bool stop_worker) {
     item_model->SetScanEnabled(enabled, stop_worker);
 }
 
+std::function<void()> GameList::PauseScanAndWait() {
+    CancelPendingContextMenu();
+    return item_model->PauseScanAndWait();
+}
+
 void GameList::CancelPendingContextMenu() {
     pending_context_menu.reset();
     pending_context_menu_path.clear();

@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "common/memory_numbers.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "tests/core/system_test_context.h"
@@ -53,6 +54,31 @@ TEST_CASE("A 40-bit address space maps Switch 2 VA past 128 GiB", "[memory_manag
     // released backing after this would free memory the page table still points at.
     memory.Unmap(last_page, 0x2000);
     REQUIRE(memory.GpuToCpuAddress(last_page) == last_dev);
+}
+
+TEST_CASE("A 40-bit GPU address space does not commit its whole page table", "[memory_manager]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    NullRasterizer rasterizer;
+    const auto used = [] { return Common::MemoryNumbers::Now().pc_lichii.value_or(0); };
+    const u64 before = used();
+    REQUIRE(before != 0);
+    Tegra::MemoryManager memory{system, device_memory, 40, 1ULL << 34, 16};
+    memory.BindRasterizer(&rasterizer);
+    const u64 created = used();
+    CAPTURE(before, created);
+    // The small-page entries table alone is 64 MiB for a 40-bit space; the big-page tables are 6.
+    CHECK(created - before < 32 * 1024 * 1024);
+
+    constexpr GPUVAddr gpu = 0x2109ec0000ULL;
+    constexpr DAddr dev = 0x1000;
+    memory.Map(gpu, dev, 64ULL << 20, Tegra::PTEKind::PITCH, false);
+    REQUIRE(memory.GpuToCpuAddress(gpu) == dev);
+    const u64 mapped = used();
+    CAPTURE(created, mapped);
+    CHECK(mapped - created < 32 * 1024 * 1024);
 }
 
 TEST_CASE("Device space freed and mapped again every frame stays in place", "[memory_manager]") {

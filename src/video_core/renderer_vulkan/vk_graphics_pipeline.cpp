@@ -4229,7 +4229,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
     if (!vertex_binding_divisors.empty()) {
         vertex_input_ci.pNext = &input_divisor_ci;
     }
-    const bool has_tess_stages = spv_modules[1] || spv_modules[2];
+    const bool is_mesh{IsMeshPipeline()};
+    const bool has_tess_stages = !is_mesh && !mesh_emulation && (spv_modules[1] || spv_modules[2]);
     auto input_assembly_topology = MaxwellToVK::PrimitiveTopology(device, key.state.topology);
     if (input_assembly_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
         if (!has_tess_stages) {
@@ -4536,7 +4537,6 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         }
     }
 
-    const bool is_mesh{IsMeshPipeline()};
     if (is_mesh) {
         // Mesh pipelines have no vertex input or input assembly.
         dynamic_states.erase(std::remove_if(dynamic_states.begin(), dynamic_states.end(),
@@ -4562,6 +4562,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .requiredSubgroupSize = GuestWarpSize,
     };
     static_vector<VkPipelineShaderStageCreateInfo, 5> shader_stages;
+    static_vector<u128, 5> stage_spirv_hashes;
+    static_vector<u64, 5> stage_shader_names;
     for (size_t stage = 0; stage < Maxwell::MaxShaderStage; ++stage) {
         if (!spv_modules[stage]) {
             continue;
@@ -4593,6 +4595,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
             .pName = "main",
             .pSpecializationInfo = nullptr,
         });
+        stage_spirv_hashes.push_back(spirv_hashes[stage]);
+        stage_shader_names.push_back(key.unique_hashes[stage + 1]);
     }
     // Mesh emulation draws a plain point, line or triangle list without vertex attributes.
     const VkPipelineVertexInputStateCreateInfo emulation_vertex_input{
@@ -4653,21 +4657,27 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .basePipelineIndex = 0,
     };
     const auto& logical = device.GetLogical();
-    if (fragment_workers && !binaries && !is_mesh && !mesh_emulation &&
-        key.state.xfb_enabled == 0 &&
+    const bool gpl_vertex_fragment =
+        !is_mesh && shader_stages.size() == 2 &&
+        shader_stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
+        shader_stages[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+    const bool gpl_mesh_fragment =
+        is_mesh && !mesh_emulation &&
+        ((shader_stages.size() == 2 && shader_stages[0].stage == VK_SHADER_STAGE_MESH_BIT_EXT &&
+          shader_stages[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT) ||
+         (shader_stages.size() == 3 && shader_stages[0].stage == VK_SHADER_STAGE_TASK_BIT_EXT &&
+          shader_stages[1].stage == VK_SHADER_STAGE_MESH_BIT_EXT &&
+          shader_stages[2].stage == VK_SHADER_STAGE_FRAGMENT_BIT));
+    if (fragment_workers && !binaries && !mesh_emulation && key.state.xfb_enabled == 0 &&
         (!rasterization_ci.rasterizerDiscardEnable || key.state.extended_dynamic_state_2) &&
-        shader_stages.size() == 2 && shader_stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
-        shader_stages[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+        (gpl_vertex_fragment || gpl_mesh_fragment)) {
         try {
-            const std::array<u128, 2> stage_spirv_hashes{spirv_hashes[0],
-                                                         spirv_hashes[NUM_STAGES - 1]};
-            const std::array<u64, 2> stage_shader_names{key.unique_hashes[1],
-                                                        key.unique_hashes[5]};
-            auto linked = BuildFastLinkedGraphicsPipeline(logical, *pipeline_cache, pipeline_ci,
-                                                          *fragment_workers, library_cache,
-                                                          stage_spirv_hashes, stage_shader_names);
-            interface_libraries = std::move(linked.interface_libraries);
-            shader_libraries = std::move(linked.shader_libraries);
+            auto linked = BuildFastLinkedGraphicsPipeline(
+                logical, *pipeline_cache, pipeline_ci, *fragment_workers, library_cache,
+                std::span<const u128>{stage_spirv_hashes.data(), stage_spirv_hashes.size()},
+                std::span<const u64>{stage_shader_names.data(), stage_shader_names.size()},
+                is_mesh);
+            gpl_libraries = std::move(linked.libraries);
             pipeline = std::move(linked.pipeline);
         } catch (const vk::Exception& exception) {
             if (exception.GetResult() == VK_ERROR_DEVICE_LOST) {

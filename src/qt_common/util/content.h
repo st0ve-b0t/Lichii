@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <QObject>
 #include "common/common_types.h"
 #include "frontend_common/data_manager.h"
@@ -31,6 +32,10 @@ inline const QString GetFirmwareInstallResultString(FirmwareInstallResult result
 inline const QString GetKeyInstallResultString(FirmwareManager::KeyInstallResult result) {
     return LOOKUP_ENUM(result, KeyInstallSuccess);
 }
+
+/// Stops the game list scan and waits for it, returning a callback that resumes the scan when it
+/// was running. Set by the frontend while its game list exists.
+void SetScanPause(std::function<std::function<void()>()> pause);
 
 void InstallFirmware(const QString& location, bool recursive);
 QString UnzipFirmwareToTmp(const QString& location);

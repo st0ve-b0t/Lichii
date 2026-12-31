@@ -405,6 +405,14 @@ public:
         return last_use_frame;
     }
 
+    [[nodiscard]] bool WaitTimedOut() const noexcept {
+        return wait_timed_out;
+    }
+
+    void MarkWaitTimedOut() noexcept {
+        wait_timed_out = true;
+    }
+
     /// Whether the cache has handed this pipeline out at all (frame 0 included), as opposed to a
     /// pipeline prebuilt from the disk cache that no draw has used yet.
     [[nodiscard]] bool WasUsed() const noexcept {
@@ -827,9 +835,9 @@ private:
     vk::DescriptorUpdateTemplate descriptor_update_template;
     GraphicsPipelineLibraryCache* const library_cache;
     std::array<u128, NUM_STAGES> spirv_hashes{};
-    std::array<vk::Pipeline, 2> interface_libraries;
-    std::array<std::shared_ptr<const GplLibrary>, 2> shader_libraries;
+    std::array<std::shared_ptr<const GplLibrary>, 4> gpl_libraries;
     vk::Pipeline pipeline;
+    bool wait_timed_out{false};
 
     DescriptorBufferLayout descriptor_buffer_layout;
     std::vector<DescriptorUpdateEntry> last_descriptor_payload;
