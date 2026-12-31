@@ -47,4 +47,7 @@ inline void NoteDraw() {
 /// Playback stands at the recorded spot. Until then no timed test or A/B cycle sees a frame.
 inline std::atomic<bool> g_arrived{};
 
+/// Test build: 4 with owed landings, 0 without. The flash counter sorts its pictures by it.
+inline std::atomic<u32> g_nvn_mode{};
+
 } // namespace Common::Autopilot

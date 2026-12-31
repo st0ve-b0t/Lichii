@@ -1,10 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <stop_token>
 #include <thread>
@@ -46,6 +50,128 @@ SaveCopy& Copy() {
 }
 std::mutex copy_mutex;
 
+/// A screenshot as it came from the renderer, BGRA.
+struct Colours {
+    std::vector<u8> bgra;
+    u32 width{};
+    u32 height{};
+    bool invert_y{};
+};
+using SharedColours = std::shared_ptr<const Colours>;
+
+/// EDEN_NX2_AUTOPILOT_FLASHES=1: counts pictures that differ from those around them, by NVN mode.
+class Flashes {
+public:
+    static bool On() {
+        static const bool on = std::getenv("EDEN_NX2_AUTOPILOT_FLASHES") != nullptr;
+        return on;
+    }
+
+    void See(const Picture& picture, SharedColours colours) {
+        if (!On()) {
+            return;
+        }
+        const u32 mode = Common::Autopilot::g_nvn_mode.load(std::memory_order_relaxed);
+        if (!seen.empty() && mode != seen.back().mode) {
+            Report();
+        }
+        seen.push_back({picture, mode, g_nx2_present_count.load(std::memory_order_relaxed),
+                        std::move(colours)});
+        if (seen.size() < Window) {
+            return;
+        }
+        Judge();
+        seen.pop_front();
+    }
+
+    void Report() const {
+        for (const auto& [mode, count] : counts) {
+            Say(fmt::format("FLASHES mode {}: {} pictures judged, {} flashes", mode, count.judged,
+                            count.flashes));
+        }
+    }
+
+private:
+    static constexpr size_t Window = 11;
+    static constexpr double Still = 3.0;
+    static constexpr double Flash = 5.0;
+    struct Seen {
+        Picture picture;
+        u32 mode;
+        u64 present;
+        SharedColours colours;
+    };
+    struct Count {
+        u64 judged{};
+        u64 flashes{};
+    };
+
+    void Judge() {
+        const Seen& middle = seen[Window / 2];
+        Picture usual;
+        for (size_t at = 0; at < usual.luma.size(); ++at) {
+            std::array<u8, Window> values;
+            for (size_t i = 0; i < Window; ++i) {
+                values[i] = seen[i].picture.luma[at];
+            }
+            std::ranges::nth_element(values, values.begin() + Window / 2);
+            usual.luma[at] = values[Window / 2];
+        }
+        // Only where the view stands still: most of the others have to look alike.
+        const auto alike = std::ranges::count_if(
+            seen, [&](const Seen& s) { return Difference(s.picture, usual) < Still; });
+        if (alike < static_cast<std::ptrdiff_t>(Window) - 4) {
+            return;
+        }
+        Count& count = counts[middle.mode];
+        ++count.judged;
+        if (const double away = Difference(middle.picture, usual); away > Flash) {
+            ++count.flashes;
+            if (++said <= 400) {
+                Say(fmt::format("FLASH at present {} in mode {}: differs by {:.1f}",
+                                middle.present, middle.mode, away));
+            }
+            if (count.flashes <= 24) {
+                Save(middle);
+            }
+        }
+    }
+
+    /// Three pictures below each other: the one before, the flash, the one after.
+    void Save(const Seen& middle) const {
+        static const char* const folder = std::getenv("EDEN_NX2_AUTOPILOT_FLASH_DIR");
+        if (folder == nullptr) {
+            return;
+        }
+        std::string rgb;
+        u32 width{}, height{};
+        for (size_t at = Window / 2 - 1; at <= Window / 2 + 1; ++at) {
+            const SharedColours& c = seen[at].colours;
+            if (!c || c->bgra.size() < size_t{c->width} * c->height * 4) {
+                return;
+            }
+            width = c->width;
+            height += c->height;
+            for (u32 y = 0; y < c->height; ++y) {
+                const u32 row = c->invert_y ? c->height - 1 - y : y;
+                const u8* pixel = c->bgra.data() + size_t{row} * c->width * 4;
+                for (u32 x = 0; x < c->width; ++x, pixel += 4) {
+                    rgb.push_back(static_cast<char>(pixel[2]));
+                    rgb.push_back(static_cast<char>(pixel[1]));
+                    rgb.push_back(static_cast<char>(pixel[0]));
+                }
+            }
+        }
+        std::ofstream file{fmt::format("{}/flash-m{}-{}.ppm", folder, middle.mode, middle.present),
+                           std::ios::binary};
+        file << fmt::format("P6\n{} {}\n255\n", width, height) << rgb;
+    }
+
+    std::deque<Seen> seen;
+    std::map<u32, Count> counts;
+    u64 said{};
+};
+
 /// Asks the renderer for small screenshots and never waits for one.
 class Camera {
 public:
@@ -55,10 +181,14 @@ public:
         std::optional<Picture> picture;
         if (shot && shot->done.load(std::memory_order_acquire)) {
             picture = Shrink(shot->pixels, layout.width, layout.height, shot->invert_y);
+            if (Flashes::On()) {
+                last = std::make_shared<const Colours>(Colours{
+                    std::move(shot->pixels), layout.width, layout.height, shot->invert_y});
+            }
             shot.reset();
         }
         const auto now = Clock::now();
-        if (!shot && now - asked >= 200ms) {
+        if (!shot && now - asked >= (Flashes::On() ? 0ms : 200ms)) {
             auto& renderer = system.GPU().Renderer();
             if (!renderer.IsScreenshotPending()) {
                 asked = now;
@@ -76,7 +206,13 @@ public:
         return picture;
     }
 
+    /// The whole screenshot behind the last picture, if flashes are counted.
+    const SharedColours& Last() const {
+        return last;
+    }
+
 private:
+    SharedColours last;
     struct Shot {
         std::vector<u8> pixels;
         bool invert_y{};
@@ -163,11 +299,24 @@ struct Service::Impl {
     }
 
     /// EDEN_NX2_AUTOPILOT_PICTURE=<file.png>: what the game shows where the playback ended.
-    void SavePicture() {
+    /// EDEN_NX2_AUTOPILOT_BURST=<n>: as many pictures one after the other, <file.png>.00.png on.
+    void SavePictures(const std::stop_token& stop) {
         const char* const file = std::getenv("EDEN_NX2_AUTOPILOT_PICTURE");
         if (file == nullptr || *file == '\0') {
             return;
         }
+        SavePicture(file);
+        const char* const burst = std::getenv("EDEN_NX2_AUTOPILOT_BURST");
+        const int count = burst != nullptr ? std::atoi(burst) : 0;
+        for (int i = 0; i < count && !stop.stop_requested(); ++i) {
+            SavePicture(fmt::format("{}.{:02}.png", file, i));
+        }
+        if (count != 0) {
+            Say("BURST done");
+        }
+    }
+
+    void SavePicture(const std::string& file) {
         // The last small picture may still be on its way.
         for (int wait = 0; wait < 40 && system.GPU().Renderer().IsScreenshotPending(); ++wait) {
             std::this_thread::sleep_for(50ms);
@@ -270,8 +419,12 @@ struct Service::Impl {
         };
         HID::EmulatedController* controller{};
         double without{-1.0};
+        Flashes flashes;
         while (!stop.stop_requested()) {
             const Moment moment = Look(camera);
+            if (moment.picture) {
+                flashes.See(*moment.picture, camera.Last());
+            }
             if (auto* const now = Controller(); now != controller) {
                 if (controller != nullptr) {
                     controller->SetInputInjector({});
@@ -306,7 +459,19 @@ struct Service::Impl {
             std::this_thread::sleep_for(4ms);
         }
         if (!stop.stop_requested()) {
-            SavePicture();
+            SavePictures(stop);
+        }
+        // Whether it is the recorded spot or not, the view stands still now.
+        auto told = Clock::now();
+        while (Flashes::On() && !stop.stop_requested()) {
+            if (const auto picture = camera.Poll()) {
+                flashes.See(*picture, camera.Last());
+            }
+            if (Clock::now() - told >= 30s) {
+                told = Clock::now();
+                flashes.Report();
+            }
+            std::this_thread::sleep_for(2ms);
         }
         if (player.Current() == Player::State::Arrived) {
             Common::Autopilot::g_arrived.store(true, std::memory_order_release);

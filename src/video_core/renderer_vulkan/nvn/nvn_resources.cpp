@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <unordered_set>
 
 #include <fmt/format.h>
@@ -19,6 +20,7 @@
 
 #include "common/frame_stats.h"
 #include "common/logging.h"
+#include "common/nx2_autopilot_state.h"
 #include "shader_recompiler/vtx/profile.h"
 #include "shader_recompiler/vtx/raw_coverage_layout.h"
 #include "video_core/nvn/shader/nvn_driver_layout.h"
@@ -108,7 +110,14 @@ constexpr VkMemoryPropertyFlags MappedMirrorFlags = VK_MEMORY_PROPERTY_DEVICE_LO
 
 bool Context::Impl::OwedLandingsSupported() const {
 #if defined(ARCHITECTURE_x86_64)
-    if (!guest_landing) {
+    static const bool wanted = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_OWED_LANDINGS");
+        const bool on = value == nullptr || std::string_view{value} != "0";
+        Common::Autopilot::g_nvn_mode.store(on ? 4 : 0, std::memory_order_relaxed);
+        LOG_INFO(Render_Vulkan, "[nvn] owed landings: {}", on ? "on" : "off");
+        return on;
+    }();
+    if (!guest_landing || !wanted) {
         return false;
     }
     const VkPhysicalDeviceMemoryProperties* properties{};
