@@ -166,7 +166,7 @@ TEST_CASE("NVN condition prefetch: clearing, dropping and adding again keep the 
 }
 
 TEST_CASE("NVN condition prefetch: predicates no operation used are counted", "[nvn]") {
-    const Pool pool{};
+    Pool pool;
     ConditionPrefetch prefetch;
     prefetch.Add(Make(0x100, 0, pool, 0x100));
     prefetch.Add(Make(0x200, 0, pool, 0x200));
