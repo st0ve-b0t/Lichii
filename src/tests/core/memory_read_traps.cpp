@@ -356,17 +356,18 @@ TEST_CASE("PageTracker: reads past the traps and remaps reach their callbacks",
     REQUIRE(memory.GetSpan(base, page_size) != nullptr);
     REQUIRE(accesses == 3);
 
+    // Once before the change and once after it.
     REQUIRE(remaps == 0);
     memory.ProtectRegion(table, base + page_size, page_size, Common::MemoryPermission::Read);
-    REQUIRE(remaps == 1);
-    memory.UnmapRegion(table, base + page_size, page_size, false);
     REQUIRE(remaps == 2);
+    memory.UnmapRegion(table, base + page_size, page_size, false);
+    REQUIRE(remaps == 4);
     memory.MapMemoryRegion(table, base + page_size, page_size,
                            Core::DramMemoryMap::Base + 0x40000,
                            Common::MemoryPermission::ReadWrite, false);
-    REQUIRE(remaps == 3);
+    REQUIRE(remaps == 6);
     tracker.Unregister(id);
     memory.UnmapRegion(table, base, page_size * 2, false);
-    REQUIRE(remaps == 3);
+    REQUIRE(remaps == 6);
 }
 #endif
