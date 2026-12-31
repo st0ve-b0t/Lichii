@@ -1089,6 +1089,9 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 
     graphics_queue = logical.GetQueue(graphics_family);
     present_queue = logical.GetQueue(present_family);
+    if (sparse_family) {
+        sparse_queue = logical.GetQueue(*sparse_family);
+    }
 
 #ifdef EGLANTINE_STREAMLINE
     if (streamline_extensions) {
@@ -2636,6 +2639,14 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
     graphics_family_sparse_binding =
         (queue_family_properties[*graphics].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
     present_family = *present;
+    if (!graphics_family_sparse_binding) {
+        const auto it = std::ranges::find_if(queue_family_properties, [](const auto& family) {
+            return (family.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
+        });
+        if (it != queue_family_properties.end()) {
+            sparse_family = static_cast<u32>(it - queue_family_properties.begin());
+        }
+    }
 }
 
 bool Device::TryReserveCustomBorderColorSamplers(size_t count) const {
@@ -2888,6 +2899,9 @@ std::vector<VkDeviceQueueCreateInfo> Device::GetDeviceQueueCreateInfos() const {
     static constexpr float QUEUE_PRIORITY = 1.0f;
 
     ::Common::unordered_set<u32> unique_queue_families{graphics_family, present_family};
+    if (sparse_family) {
+        unique_queue_families.insert(*sparse_family);
+    }
     std::vector<VkDeviceQueueCreateInfo> queue_cis;
     queue_cis.reserve(unique_queue_families.size());
 
