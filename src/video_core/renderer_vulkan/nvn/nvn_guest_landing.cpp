@@ -16,6 +16,7 @@
 
 #include "common/host_memory.h"
 #include "common/logging.h"
+#include "common/nx2_autopilot_state.h"
 #include "video_core/renderer_vulkan/nvn/nvn_guest_landing.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
@@ -193,6 +194,9 @@ const GuestLanding::Chunk* GuestLanding::Find(u64 index) {
 }
 
 bool GuestLanding::Usable(Common::HostMemory& memory) {
+    if ((Common::Autopilot::g_nvn_mode.load(std::memory_order_relaxed) & 16) != 0) {
+        return false;
+    }
     if (!started) {
         started = true;
         std::string error;

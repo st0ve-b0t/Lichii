@@ -33,6 +33,7 @@
 #include "common/host_memory.h"
 #include "common/loading_signal.h"
 #include "common/logging.h"
+#include "common/nx2_autopilot_state.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/perf_stats.h"
@@ -2932,7 +2933,8 @@ bool Recorder::UpgradeImageCaps(Storage& s, bool need_storage, bool need_unrestr
 }
 
 bool Recorder::HostEnsureAttachmentContents(Storage& s) {
-    const bool fresh_color = impl.mario_kart_world && !s.contents_valid && !s.scale_owner &&
+    const bool clear_all = (Common::Autopilot::g_nvn_mode.load(std::memory_order_relaxed) & 32) != 0;
+    const bool fresh_color = (impl.mario_kart_world || clear_all) && !s.contents_valid && !s.scale_owner &&
                              !s.sparse && s.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
                              (s.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
     if (impl.ShouldReturnToDevice(s)) {
@@ -9726,17 +9728,27 @@ void Context::Impl::ProcessSubmit(CmdSubmit&& submit) {
 }
 
 void Context::Impl::StepDrawsAb() {
+    // EDEN_NX2_NVN_MODE=<mask> from the start, or EDEN_NX2_NVN_DRAWS_AB=<frames> to go through them.
     static const u64 frames = [] {
         const char* const value = std::getenv("EDEN_NX2_NVN_DRAWS_AB");
         return value != nullptr ? std::strtoull(value, nullptr, 10) : u64{0};
     }();
+    const auto set = [](u32 mode) {
+        draws_ab = mode & 7;
+        MirrorHeat::enabled = (mode & 8) != 0;
+        Common::Autopilot::g_nvn_mode.store(mode, std::memory_order_relaxed);
+    };
     constexpr u64 Settle = 40;
     if (frames <= Settle) {
+        static const u32 fixed = [] {
+            const char* const value = std::getenv("EDEN_NX2_NVN_MODE");
+            return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 15u;
+        }();
+        set(fixed);
         return;
     }
-    // Forth and back, so a slow drift hits all of them alike.
-    // 8 stands for hot pages. Nothing, draws, landings and hot pages, everything.
-    constexpr std::array<u32, 8> Order{0, 3, 12, 15, 15, 12, 3, 0};
+    // Forth and back, so a slow drift hits all of them alike. One change at a time.
+    constexpr std::array<u32, 10> Order{0, 3, 4, 8, 15, 15, 8, 4, 3, 0};
     static u64 frame{}, phase{};
     static std::chrono::steady_clock::time_point begin;
     if (frame == Settle) {
@@ -9746,16 +9758,14 @@ void Context::Impl::StepDrawsAb() {
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - begin)
                               .count();
-        LOG_INFO(Render_Vulkan,
-                 "[nvn] draws ab phase {} draws {} landings {}: {} frames, {:.3f} ms a frame", phase,
-                 draws_ab & 1, draws_ab >> 2, frame - Settle,
+        LOG_INFO(Render_Vulkan, "[nvn] mode phase {} mode {}: {} frames, {:.3f} ms a frame", phase,
+                 Order[phase % Order.size()], frame - Settle,
                  ms / static_cast<double>(frame - Settle));
         frame = 0;
         ++phase;
     }
     if (frame == 0) {
-        draws_ab = Order[phase % Order.size()] & 7;
-        MirrorHeat::enabled = (Order[phase % Order.size()] & 8) != 0;
+        set(Order[phase % Order.size()]);
     }
     ++frame;
 }

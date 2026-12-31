@@ -1,10 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <stop_token>
 #include <thread>
@@ -46,6 +50,84 @@ SaveCopy& Copy() {
 }
 std::mutex copy_mutex;
 
+/// EDEN_NX2_AUTOPILOT_FLASHES=1: counts pictures that differ from those around them, by NVN mode.
+class Flashes {
+public:
+    static bool On() {
+        static const bool on = std::getenv("EDEN_NX2_AUTOPILOT_FLASHES") != nullptr;
+        return on;
+    }
+
+    void See(const Picture& picture) {
+        if (!On()) {
+            return;
+        }
+        const u32 mode = Common::Autopilot::g_nvn_mode.load(std::memory_order_relaxed);
+        if (!seen.empty() && mode != seen.back().mode) {
+            Report();
+        }
+        seen.push_back({picture, mode, g_nx2_present_count.load(std::memory_order_relaxed)});
+        if (seen.size() < Window) {
+            return;
+        }
+        Judge();
+        seen.pop_front();
+    }
+
+    void Report() const {
+        for (const auto& [mode, count] : counts) {
+            Say(fmt::format("FLASHES mode {}: {} pictures judged, {} flashes", mode, count.judged,
+                            count.flashes));
+        }
+    }
+
+private:
+    static constexpr size_t Window = 11;
+    static constexpr double Still = 3.0;
+    static constexpr double Flash = 5.0;
+    struct Seen {
+        Picture picture;
+        u32 mode;
+        u64 present;
+    };
+    struct Count {
+        u64 judged{};
+        u64 flashes{};
+    };
+
+    void Judge() {
+        const Seen& middle = seen[Window / 2];
+        Picture usual;
+        for (size_t at = 0; at < usual.luma.size(); ++at) {
+            std::array<u8, Window> values;
+            for (size_t i = 0; i < Window; ++i) {
+                values[i] = seen[i].picture.luma[at];
+            }
+            std::ranges::nth_element(values, values.begin() + Window / 2);
+            usual.luma[at] = values[Window / 2];
+        }
+        // Only where the view stands still: most of the others have to look alike.
+        const auto alike = std::ranges::count_if(
+            seen, [&](const Seen& s) { return Difference(s.picture, usual) < Still; });
+        if (alike < static_cast<std::ptrdiff_t>(Window) - 4) {
+            return;
+        }
+        Count& count = counts[middle.mode];
+        ++count.judged;
+        if (const double away = Difference(middle.picture, usual); away > Flash) {
+            ++count.flashes;
+            if (++said <= 400) {
+                Say(fmt::format("FLASH at present {} in mode {}: differs by {:.1f}",
+                                middle.present, middle.mode, away));
+            }
+        }
+    }
+
+    std::deque<Seen> seen;
+    std::map<u32, Count> counts;
+    u64 said{};
+};
+
 /// Asks the renderer for small screenshots and never waits for one.
 class Camera {
 public:
@@ -58,7 +140,7 @@ public:
             shot.reset();
         }
         const auto now = Clock::now();
-        if (!shot && now - asked >= 200ms) {
+        if (!shot && now - asked >= (Flashes::On() ? 0ms : 200ms)) {
             auto& renderer = system.GPU().Renderer();
             if (!renderer.IsScreenshotPending()) {
                 asked = now;
@@ -283,8 +365,12 @@ struct Service::Impl {
         };
         HID::EmulatedController* controller{};
         double without{-1.0};
+        Flashes flashes;
         while (!stop.stop_requested()) {
             const Moment moment = Look(camera);
+            if (moment.picture) {
+                flashes.See(*moment.picture);
+            }
             if (auto* const now = Controller(); now != controller) {
                 if (controller != nullptr) {
                     controller->SetInputInjector({});
@@ -320,6 +406,18 @@ struct Service::Impl {
         }
         if (!stop.stop_requested()) {
             SavePictures(stop);
+        }
+        // Whether it is the recorded spot or not, the view stands still now.
+        auto told = Clock::now();
+        while (Flashes::On() && !stop.stop_requested()) {
+            if (const auto picture = camera.Poll()) {
+                flashes.See(*picture);
+            }
+            if (Clock::now() - told >= 30s) {
+                told = Clock::now();
+                flashes.Report();
+            }
+            std::this_thread::sleep_for(2ms);
         }
         if (player.Current() == Player::State::Arrived) {
             Common::Autopilot::g_arrived.store(true, std::memory_order_release);
