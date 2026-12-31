@@ -835,6 +835,8 @@ private:
     bool CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
                                   std::vector<std::pair<u64, u64>>& parts);
     bool MirrorNeedsUpload(Pool& pool, u64 offset, u64 size);
+    /// A page that the guest wrote after it was hashed may have been copied with other bytes.
+    void ForgetHashesWrittenSince(Pool& pool, u64 begin, u64 end, u32 gen);
     bool MirrorHasPendingGpuWrites(Pool& pool, u64 offset, u64 size);
     u64 GuestPageHash(const Pool& pool, u64 page) const;
     bool MirrorTakeCpuWrites(Pool& pool);
@@ -996,6 +998,7 @@ private:
         Pool* pool{};
         u64 begin{};
         u64 end{};
+        u32 write_gen{};
     };
     std::vector<MirrorBatchPart> mirror_batch_scratch;
     std::vector<MirrorUploadSpan> condition_upload_scratch;
@@ -1749,6 +1752,18 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
     return true;
 }
 
+void Recorder::ForgetHashesWrittenSince(Pool& pool, u64 begin, u64 end, u32 gen) {
+    if (!MirrorTakeCpuWrites(pool) || pool.cpu_write_gen == gen) {
+        return;
+    }
+    for (u64 page = begin / Pool::MIRROR_PAGE; page * Pool::MIRROR_PAGE < end; ++page) {
+        const size_t index = static_cast<size_t>(page);
+        if (index < pool.page_write_gen.size() && pool.page_write_gen[index] > gen) {
+            pool.mirror_pages[index].hash_valid = false;
+        }
+    }
+}
+
 void Recorder::UploadRanges(std::span<const MirrorUploadSpan> ranges) {
     if (ranges.empty()) {
         return;
@@ -1764,7 +1779,7 @@ void Recorder::UploadRanges(std::span<const MirrorUploadSpan> ranges) {
         ++dirty_spans;
         for (const auto& [begin, end] : mirror_parts_scratch) {
             copied += end - begin;
-            mirror_batch_scratch.push_back({span.pool, begin, end});
+            mirror_batch_scratch.push_back({span.pool, begin, end, span.pool->cpu_write_gen});
         }
     }
     if (mirror_batch_scratch.empty()) {
@@ -1783,6 +1798,7 @@ void Recorder::UploadRanges(std::span<const MirrorUploadSpan> ranges) {
             MirrorBatchPart& back = mirror_batch_scratch[merged_parts - 1];
             if (back.pool == part.pool && part.begin <= back.end) {
                 back.end = (std::max)(back.end, part.end);
+                back.write_gen = (std::min)(back.write_gen, part.write_gen);
                 continue;
             }
         }
@@ -1836,6 +1852,7 @@ void Recorder::UploadRanges(std::span<const MirrorUploadSpan> ranges) {
                 .size = length,
             };
             cmd.CopyBuffer(staging.buffer, part.pool->Handle(), region);
+            ForgetHashesWrittenSince(*part.pool, part.begin, part.end, part.write_gen);
         } else {
             u64 cursor = part.begin;
             for (const Pool::SplitRun& run : part.pool->split_runs) {
