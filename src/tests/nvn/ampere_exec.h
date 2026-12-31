@@ -280,28 +280,7 @@ public:
         return result;
     }
 
-private:
-    static constexpr u64 kPoolVa = 0x4000'0000;
-    static constexpr u64 kPoolSize = 16ull * 1024 * 1024;
-    static constexpr u64 kStorageOffset = 0x1000;
-    static constexpr u32 kStorageEntry = 0x20;
-    static constexpr u64 kPoolCpuCached = 4;
-
-    explicit Rig(std::unique_ptr<HeadlessVulkan> vulkan_) : vulkan(std::move(vulkan_)) {
-        data = memory.Add(kPoolVa, kPoolSize);
-        context = std::make_unique<Vulkan::Nvn::Context>(
-            *vulkan->device, vulkan->submit_mutex, nullptr,
-            Vulkan::Nvn::ContextOptions{.allow_host_import = true});
-        context->SetGuestMemory(&memory);
-        context->CreatePool({.serial = 1, .guest_address = kPoolVa, .size = kPoolSize,
-                             .flags = kPoolCpuCached});
-    }
-
-    static void Put32(std::vector<u8>& bytes, size_t offset, u32 value) {
-        std::memcpy(bytes.data() + offset, &value, sizeof(value));
-    }
-
-    VC::ProgramDesc MakeProgram(u64 serial, std::span<const Inst> program) {
+    static VC::ProgramDesc MakeProgram(u64 serial, std::span<const Inst> program) {
         const u32 inst_bytes = static_cast<u32>(program.size() * sizeof(Inst));
         const u32 c1_offset = (inst_bytes + 0xff) / 0x100 * 0x100;
         std::vector<u8> control(0x100, 0);
@@ -328,6 +307,27 @@ private:
         desc.code[5] = std::move(code);
         desc.stage_mask = 1u << 5;
         return desc;
+    }
+
+private:
+    static constexpr u64 kPoolVa = 0x4000'0000;
+    static constexpr u64 kPoolSize = 16ull * 1024 * 1024;
+    static constexpr u64 kStorageOffset = 0x1000;
+    static constexpr u32 kStorageEntry = 0x20;
+    static constexpr u64 kPoolCpuCached = 4;
+
+    explicit Rig(std::unique_ptr<HeadlessVulkan> vulkan_) : vulkan(std::move(vulkan_)) {
+        data = memory.Add(kPoolVa, kPoolSize);
+        context = std::make_unique<Vulkan::Nvn::Context>(
+            *vulkan->device, vulkan->submit_mutex, nullptr,
+            Vulkan::Nvn::ContextOptions{.allow_host_import = true});
+        context->SetGuestMemory(&memory);
+        context->CreatePool(
+            {.serial = 1, .guest_address = kPoolVa, .size = kPoolSize, .flags = kPoolCpuCached});
+    }
+
+    static void Put32(std::vector<u8>& bytes, size_t offset, u32 value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
     }
 
     std::unique_ptr<HeadlessVulkan> vulkan;

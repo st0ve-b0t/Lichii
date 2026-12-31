@@ -1089,6 +1089,7 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/input_use.cpp
         nvn/lifecycle.cpp
         nvn/line_guard.cpp
+        nvn/mirror_protect.cpp
         nvn/pass_state.cpp
         nvn/pending_write_index.cpp
         nvn/pipeline_cache.cpp
