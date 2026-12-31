@@ -1838,6 +1838,7 @@ void Recorder::UploadRanges(std::span<const MirrorUploadSpan> ranges) {
     }
     VC::GuestMemory* memory = impl.guest.load(std::memory_order_acquire);
     for (const MirrorBatchPart& part : mirror_batch_scratch) {
+        impl.CommitPoolRange(*part.pool, part.begin, part.end - part.begin);
         if (part.pool->split_runs.empty()) {
             const u64 length = part.end - part.begin;
             const StagingRange staging = AllocStaging(length, 64);
@@ -1896,6 +1897,7 @@ void Recorder::UploadRange(Pool& pool, u64 offset, u64 size) {
 void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_mirror,
                              u64 row_bytes, u64 row_stride, u32 row_count,
                              bool host_timestamp_write, bool direct_imported) {
+    impl.CommitPoolRange(pool, offset, size);
     impl.NoteNonInlinePoolWrite(pool.address + offset, size, flight.seq);
     if (impl.mario_kart_world && (pool.flags & PoolFlag::Physical) != 0 &&
         !impl.sparse_virtual_pools.empty()) {
@@ -2602,7 +2604,8 @@ bool Recorder::ResolvePoolRange(u64 address, u64 size, Pool*& pool, u64& offset,
         return false;
     }
     impl.EnsureBacking(*pool);
-    if (pool->backing == Pool::Backing::None) {
+    if (pool->backing == Pool::Backing::None ||
+        !impl.CommitPoolRange(*pool, offset, (std::max<u64>)(size, 1))) {
         Unsupported(op, fmt::format("pool {:#x} has no backing", pool->address));
         return false;
     }
@@ -7981,7 +7984,8 @@ bool Recorder::ResolveReportPairQuietly(u64 address, Pool*& pool_a, u64& offset_
             return false;
         }
         impl.EnsureBacking(*pool);
-        if (pool->backing == Pool::Backing::None) {
+        if (pool->backing == Pool::Backing::None ||
+            !impl.CommitPoolRange(*pool, offset, sizeof(u64))) {
             return false;
         }
         impl.NoteUse(*pool, flight.seq);
@@ -8998,6 +9002,7 @@ void Recorder::SubmitSegments(std::span<const VkSemaphore> binary_signals) {
     };
     std::vector<Info> infos(count);
     std::vector<VkSubmitInfo> submits(count);
+    impl.BindPoolMemory();
     const auto [sparse_wait, sparse_value] = impl.SparseSubmitWait();
     for (size_t k = 0; k < count; ++k) {
         Segment& segment = segments[first + k];
@@ -9429,6 +9434,7 @@ void Context::Impl::PrepareSubmitJob(SubmitJob& job) {
     auto& entries = job.entries;
     job.cmds.reserve(entries.size());
     job.submits.reserve(entries.size());
+    BindPoolMemory();
     const auto [sparse_wait, sparse_value] = SparseSubmitWait();
     size_t first = 0;
     while (first < entries.size()) {
