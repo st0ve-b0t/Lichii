@@ -344,8 +344,9 @@ public:
         u32 stage_mask, const VC::ComputeHandleTables* compute, TextureSource source) const;
 
     [[nodiscard]] BufferRef AllocArena(u64 size, u64 alignment, u8** pointer);
+    /// `current` is set when there is no copy because the mirror needs no upload.
     [[nodiscard]] BufferRef TryCopyMirrorRangeToArena(Pool& pool, u64 pool_offset, u64 address,
-                                                      u64 size, u64 alignment);
+                                                      u64 size, u64 alignment, bool& current);
 
     enum class ShadowPolicy { Flush, Defer, Ignore };
     bool ResolveBuffer(u64 address, u64 size, bool write, BufferRef& out,
@@ -1040,7 +1041,7 @@ private:
         VkSampler plain{};
         VkSampler boosted{};
     };
-    std::array<SamplerSlot, 256> sampler_slots{};
+    std::array<SamplerSlot, 512> sampler_slots{};
     [[nodiscard]] VkSampler SamplerOf(u32 id, u64 serial, bool boosted, VkFormat format);
     struct PipelineMemo {
         std::array<u64, GRAPHICS_STAGE_COUNT> programs{};

@@ -58,7 +58,14 @@ struct DrawPlan {
         bool redirected : 1 {};
         bool creates_mirror : 1 {};
         bool direct_imported : 1 {};
+        bool mirror_current : 1 {};
         u8 shadow_index{0xFF};
+        u32 stale_gen{};
+
+        /// The mirror needed no upload when the range was planned, and nothing changed that.
+        [[nodiscard]] bool StillCurrent() const noexcept {
+            return mirror_current && stale_gen == pool->mirror_stale_gen;
+        }
     };
     struct ImageBinding {
         u32 index;
@@ -223,7 +230,7 @@ struct DrawPlan {
     }
     void UseRange(Pool* pool, u64 offset, u64 size, bool write, u32 info_index = RangeUse::NO_INFO,
                   bool shadowable = false, bool creates_mirror = false,
-                  bool direct_imported = false) {
+                  bool direct_imported = false, bool mirror_current = false) {
         if (pool != nullptr) {
             if (write) {
                 if (!buffer_writes) {
@@ -242,6 +249,8 @@ struct DrawPlan {
             use.shadowable = shadowable;
             use.creates_mirror = creates_mirror;
             use.direct_imported = direct_imported;
+            use.mirror_current = mirror_current;
+            use.stale_gen = pool->mirror_stale_gen;
         }
     }
 };

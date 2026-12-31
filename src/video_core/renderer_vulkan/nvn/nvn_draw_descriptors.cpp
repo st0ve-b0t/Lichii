@@ -267,7 +267,11 @@ u64 DrawContext::SamplerSerialOfId(u32 id) const {
 }
 
 VkSampler DrawContext::SamplerOf(u32 id, u64 serial, bool boosted, VkFormat format) {
-    SamplerSlot& slot = sampler_slots[id % sampler_slots.size()];
+    // Games share one sampler between textures of several formats.
+    SamplerSlot& slot =
+        sampler_slots[(draws_ab & 2) != 0
+                          ? (id + static_cast<u32>(format) * 37) % sampler_slots.size()
+                          : id % 256];
     if (slot.id != id || slot.format != format || slot.serial != serial ||
         slot.epoch != resources.samplers_epoch) {
         slot = {id, format, serial, resources.samplers_epoch};
@@ -1301,10 +1305,12 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
             note(uniform ? DescReason::UniformUnresolved : DescReason::StorageUnresolved);
             return fallback();
         }
+        bool mirror_current = false;
         if (graphics && !write && !unsized && !ref.direct_imported &&
             ref.pool->backing == Pool::Backing::Mirror) {
             if (const BufferRef copy = TryCopyMirrorRangeToArena(
-                    *ref.pool, ref.pool_offset, binding.address, size, uniform ? 256 : 64);
+                    *ref.pool, ref.pool_offset, binding.address, size, uniform ? 256 : 64,
+                    mirror_current);
                 copy.buffer) {
                 if (cs_mode != CostSplit::Mode::Count) [[unlikely]] {
                     CostSplitNote(uniform ? CostSplit::Data::Uniform : CostSplit::Data::Storage,
@@ -1336,7 +1342,7 @@ bool DrawContext::BuildDescriptors(PipelineBase& pipe, DrawPlan& plan, bool grap
         plan.UseRange(ref.pool, ref.pool_offset, size, write,
                       static_cast<u32>(scratch_buffers.size()), shadowable || split_reader,
                       ubo_candidate,
-                      ref.direct_imported);
+                      ref.direct_imported, mirror_current);
         if (cs_mode != CostSplit::Mode::Count && !write) [[unlikely]] {
             CostSplitToRing(uniform ? CostSplit::Data::Uniform : CostSplit::Data::Storage, ref,
                             binding.address, size);
@@ -2736,6 +2742,7 @@ bool DrawContext::PrepareOutsidePass(DrawPlan& plan) {
     if (!need && plan.mirror_ranges) {
         for (const DrawPlan::RangeUse& use : plan.ranges) {
             if (use.pool->backing == Pool::Backing::Mirror && !use.direct_imported &&
+                !use.StillCurrent() &&
                 host->HostMirrorNeedsUpload(*use.pool, use.offset, use.size)) {
                 cause = BreakCause::MirrorUpload;
                 need = true;

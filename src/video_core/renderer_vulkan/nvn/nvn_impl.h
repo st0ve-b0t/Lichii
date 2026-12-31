@@ -163,8 +163,11 @@ struct Pool {
     std::vector<MirrorPage> mirror_pages;
     std::vector<u64> mirror_trusted_bits;
     u64 mirror_trusted_count{};
+    /// Counts what can make a current page need an upload.
+    u32 mirror_stale_gen{};
 
     void InitMirrorPages(size_t count) {
+        ++mirror_stale_gen;
         mirror_pages.assign(count, MirrorPage{});
         mirror_trusted_bits.assign((count + 63) / 64, 0);
         mirror_trusted_count = 0;
@@ -173,6 +176,7 @@ struct Pool {
     void SetMirrorPageTrusted(size_t index, bool trusted) noexcept {
         MirrorPage& page = mirror_pages[index];
         page.trusted = trusted;
+        mirror_stale_gen += trusted ? 0 : 1;
         const bool bit = trusted && page.valid;
         const u64 mask = u64{1} << (index & 63);
         u64& word = mirror_trusted_bits[index >> 6];
@@ -193,6 +197,7 @@ struct Pool {
         if (mirror_trusted_count == 0) {
             return;
         }
+        ++mirror_stale_gen;
         for (size_t w = 0; w < mirror_trusted_bits.size(); ++w) {
             u64 word = mirror_trusted_bits[w];
             mirror_trusted_bits[w] = 0;
@@ -1211,6 +1216,8 @@ struct Context::Impl {
     void InvalidatePendingInlineBytes(u64 seq);
     void InvalidatePendingInlineBytesOverlapping(u64 address, u64 size);
     void ErasePendingPoolWritesForSeq(u64 seq);
+    /// Test build: EDEN_NX2_NVN_DRAWS_AB=<frames> switches the cheaper draws within a launch.
+    static void StepDrawsAb();
     [[nodiscard]] bool NeedsGpuFlushForUniform(u64 begin, u64 end, u64 current_seq);
     void ApplyPendingInlineWrites(u64 base_address, u8* dst, u64 size, u64 current_seq,
                                   std::vector<std::pair<u64, u64>>* written = nullptr) const;

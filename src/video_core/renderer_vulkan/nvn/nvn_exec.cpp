@@ -9717,8 +9717,42 @@ void Context::Impl::ProcessSubmit(CmdSubmit&& submit) {
     PumpStreams(false);
 }
 
+void Context::Impl::StepDrawsAb() {
+    static const u64 frames = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_DRAWS_AB");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : u64{0};
+    }();
+    constexpr u64 Settle = 40;
+    if (frames <= Settle) {
+        return;
+    }
+    // Forth and back, so a slow drift hits all of them alike.
+    constexpr std::array<u32, 8> Order{0, 1, 3, 2, 2, 3, 1, 0};
+    static u64 frame{}, phase{};
+    static std::chrono::steady_clock::time_point begin;
+    if (frame == Settle) {
+        begin = std::chrono::steady_clock::now();
+    }
+    if (frame >= frames) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - begin)
+                              .count();
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] draws ab phase {} mirror {} tables {}: {} frames, {:.3f} ms a frame", phase,
+                 draws_ab & 1, draws_ab >> 1, frame - Settle,
+                 ms / static_cast<double>(frame - Settle));
+        frame = 0;
+        ++phase;
+    }
+    if (frame == 0) {
+        draws_ab = Order[phase % Order.size()];
+    }
+    ++frame;
+}
+
 void Context::Impl::ProcessPresent(CmdPresent&& present) {
     const u64 presented = stats.presents.fetch_add(1, std::memory_order_relaxed);
+    StepDrawsAb();
     if (presented % 900 == 899 && Debug::Get().storage_census) {
         LogStorageCensus();
     }

@@ -45,3 +45,39 @@ TEST_CASE("NVN binding repeats compare one draw in 64 with the one before it",
     CHECK(checked == 6);
     CHECK(repeated == 2);
 }
+
+TEST_CASE("NVN draw plan: a range counts as current until its mirror may need an upload",
+          "[nvn]") {
+    Pool pool;
+    Pool other;
+    pool.InitMirrorPages(130);
+    other.InitMirrorPages(4);
+    for (Pool::MirrorPage& page : pool.mirror_pages) {
+        page.valid = true;
+    }
+    pool.SetMirrorPageTrusted(3, true);
+    const auto planned = [&](bool current) {
+        DrawPlan plan;
+        plan.UseRange(&pool, 0, 64, false, DrawPlan::RangeUse::NO_INFO, false, false, false,
+                      current);
+        return plan.ranges.front();
+    };
+    CHECK_FALSE(planned(false).StillCurrent());
+    DrawPlan::RangeUse use = planned(true);
+    CHECK(use.StillCurrent());
+    pool.SetMirrorPageTrusted(5, true);
+    other.SetMirrorPageTrusted(0, false);
+    CHECK(use.StillCurrent());
+    pool.SetMirrorPageTrusted(3, false);
+    CHECK_FALSE(use.StillCurrent());
+    // A page that is only checked for this submission has no trust to lose.
+    use = planned(true);
+    pool.SetMirrorPageTrusted(3, false);
+    CHECK_FALSE(use.StillCurrent());
+    use = planned(true);
+    pool.ClearAllMirrorTrusted();
+    CHECK_FALSE(use.StillCurrent());
+    use = planned(true);
+    pool.InitMirrorPages(130);
+    CHECK_FALSE(use.StillCurrent());
+}

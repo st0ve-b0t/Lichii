@@ -3481,18 +3481,34 @@ BufferRef DrawContext::AllocArena(u64 size, u64 alignment, u8** pointer) {
 }
 
 BufferRef DrawContext::TryCopyMirrorRangeToArena(Pool& pool, u64 pool_offset, u64 address, u64 size,
-                                                u64 alignment) {
+                                                u64 alignment, bool& current) {
+    current = false;
     constexpr u64 MAX_INPASS_MIRROR_ARENA_BYTES = 65536;
     if (!pass_open || size == 0 || size > MAX_INPASS_MIRROR_ARENA_BYTES ||
         pool.backing != Pool::Backing::Mirror) {
         return {};
     }
+    // Most ranges are current, and that is the cheapest to find out.
+    if (InlineUpdatePending(address, size)) {
+        return {};
+    }
+    if ((draws_ab & 1) == 0) [[unlikely]] {
+        const u64 seq = host->HostFlight().seq;
+        if (HasOverlappingShadow(pool, pool_offset, pool_offset + size) ||
+            impl.NeedsGpuFlushForUniform(address, address + size, seq) ||
+            host->HostMirrorHasPendingGpuWrites(pool, pool_offset, size) ||
+            !host->HostMirrorNeedsUpload(pool, pool_offset, size)) {
+            return {};
+        }
+    } else if (!host->HostMirrorNeedsUpload(pool, pool_offset, size)) {
+        // Writes to imported runs are counted elsewhere.
+        current = pool.split_runs.empty();
+        return {};
+    }
     const u64 current_seq = host->HostFlight().seq;
-    if (InlineUpdatePending(address, size) ||
-        HasOverlappingShadow(pool, pool_offset, pool_offset + size) ||
+    if (HasOverlappingShadow(pool, pool_offset, pool_offset + size) ||
         impl.NeedsGpuFlushForUniform(address, address + size, current_seq) ||
-        host->HostMirrorHasPendingGpuWrites(pool, pool_offset, size) ||
-        !host->HostMirrorNeedsUpload(pool, pool_offset, size)) {
+        host->HostMirrorHasPendingGpuWrites(pool, pool_offset, size)) {
         return {};
     }
     u8* pointer = nullptr;
@@ -3529,6 +3545,7 @@ bool DrawContext::ResolveBuffer(u64 address, u64 size, bool write, BufferRef& ou
     out.pool = pool;
     out.pool_offset = offset;
     if (pool->backing == Pool::Backing::Mirror && size != 0 &&
+        (!pool->split_runs.empty() || (draws_ab & 2) == 0) &&
         !pool->HasPendingMirrorWrite(offset, size)) {
         if (const Pool::SplitRun* run = pool->FindSplitRun(offset, size)) {
             out.buffer = *run->imported.buffer;
@@ -3717,12 +3734,15 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
             }
         }
     }
+    bool mirror_current = false;
     const auto try_inpass_mirror_arena = [&](BufferRef& ref, u64 address, u64 size) -> bool {
+        mirror_current = false;
         if (ref.pool == nullptr || ref.direct_imported ||
             ref.pool->backing != Pool::Backing::Mirror) {
             return false;
         }
-        const BufferRef copy = TryCopyMirrorRangeToArena(*ref.pool, ref.pool_offset, address, size, 16);
+        const BufferRef copy = TryCopyMirrorRangeToArena(*ref.pool, ref.pool_offset, address, size,
+                                                         16, mirror_current);
         if (!copy.buffer) {
             return false;
         }
@@ -3767,7 +3787,8 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
             vertex_arena = true;
         } else {
             plan.UseRange(vertex[s].pool, vertex[s].pool_offset, range.size, false,
-                          DrawPlan::RangeUse::NO_INFO, false, false, vertex[s].direct_imported);
+                          DrawPlan::RangeUse::NO_INFO, false, false, vertex[s].direct_imported,
+                          mirror_current);
         }
         if (cs_mode != CostSplit::Mode::Count) [[unlikely]] {
             CostSplitNote(CostSplit::Data::Vertex, vertex[s], range.size, vertex_arena);
@@ -3790,7 +3811,8 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
                 index_arena = true;
             } else {
                 plan.UseRange(index_ref.pool, index_ref.pool_offset, index->bytes, false,
-                              DrawPlan::RangeUse::NO_INFO, false, false, index_ref.direct_imported);
+                              DrawPlan::RangeUse::NO_INFO, false, false, index_ref.direct_imported,
+                              mirror_current);
             }
         } else if (index_ref.pool->backing == Pool::Backing::Imported) {
             plan.UseRange(index_ref.pool, index_ref.pool_offset, index->bytes, false);
