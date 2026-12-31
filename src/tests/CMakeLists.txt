@@ -1094,6 +1094,7 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/pass_state.cpp
         nvn/cpu_landings.cpp
         nvn/owed_landing.cpp
+        nvn/gpu_dirty.cpp
         nvn/pending_write_index.cpp
         nvn/pipeline_cache.cpp
         nvn/pool_mirror.cpp

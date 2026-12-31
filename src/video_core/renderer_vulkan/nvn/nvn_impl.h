@@ -56,6 +56,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_writes.h"
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_profile.h"
 #include "video_core/renderer_vulkan/nvn/nvn_guest_landing.h"
+#include "video_core/renderer_vulkan/nvn/nvn_gpu_dirty.h"
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
 #include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
 #include "video_core/renderer_vulkan/nvn/nvn_owed_landing.h"
@@ -118,11 +119,6 @@ struct Pool {
         DeviceLocal,
         Virtual,
     };
-    struct Dirty {
-        u64 begin;
-        u64 end;
-        u64 seq;
-    };
     struct VirtualRun {
         u64 size;
         u64 physical_serial;
@@ -146,7 +142,7 @@ struct Pool {
     u64 takeover_track{};
     bool takeover_track_tried{false};
     std::mutex dirty_mutex;
-    std::vector<Dirty> gpu_dirty;
+    GpuDirtyRanges gpu_dirty;
     std::vector<std::pair<u64, u64>> landed_writebacks;
     std::atomic<bool> has_landed_writebacks{false};
     struct MirrorPage {
@@ -301,12 +297,7 @@ struct Pool {
             return true;
         }
         std::scoped_lock lock{dirty_mutex};
-        for (const Dirty& dirty : gpu_dirty) {
-            if (dirty.begin < end && offset < dirty.end) {
-                return true;
-            }
-        }
-        return false;
+        return gpu_dirty.Overlaps(offset, end);
     }
     u64 split_raw_epoch_seen{};
 
