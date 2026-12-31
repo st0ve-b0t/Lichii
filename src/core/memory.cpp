@@ -136,9 +136,16 @@ struct Memory::Impl {
         ASSERT_MSG(target >= DramMemoryMap::Base, "Out of bounds target: {:016X}",
                    GetInteger(target));
 #ifdef LICHII_ENABLE_VTX_HLE
-        if (&page_table == current_page_table) {
+        const bool remap = &page_table == current_page_table;
+        if (remap) {
             PrepareRemap(GetInteger(base), size);
         }
+        // Again once it is done, for who came in between and still saw the old mapping.
+        SCOPE_EXIT {
+            if (remap) {
+                PrepareRemap(GetInteger(base), size);
+            }
+        };
 #endif
 #ifdef HAS_NATIVE_PAGE_PROTECTION
         std::unique_lock lock{nce_page_mutex, std::defer_lock};
@@ -180,9 +187,16 @@ struct Memory::Impl {
         ASSERT_MSG((size & LICHII_PAGEMASK) == 0, "non-page aligned size: {:016X}", size);
         ASSERT_MSG((base & LICHII_PAGEMASK) == 0, "non-page aligned base: {:016X}", GetInteger(base));
 #ifdef LICHII_ENABLE_VTX_HLE
-        if (&page_table == current_page_table) {
+        const bool remap = &page_table == current_page_table;
+        if (remap) {
             PrepareRemap(GetInteger(base), size);
         }
+        // Again once it is done, for who came in between and still saw the old mapping.
+        SCOPE_EXIT {
+            if (remap) {
+                PrepareRemap(GetInteger(base), size);
+            }
+        };
 #endif
 #ifdef HAS_NATIVE_PAGE_PROTECTION
         std::unique_lock lock{nce_page_mutex, std::defer_lock};
@@ -225,9 +239,16 @@ struct Memory::Impl {
         ASSERT_MSG((size & LICHII_PAGEMASK) == 0, "non-page aligned size: {:016X}", size);
         ASSERT_MSG((vaddr & LICHII_PAGEMASK) == 0, "non-page aligned base: {:016X}", vaddr);
 #ifdef LICHII_ENABLE_VTX_HLE
-        if (&page_table == current_page_table) {
+        const bool remap = &page_table == current_page_table;
+        if (remap) {
             PrepareRemap(vaddr, size);
         }
+        // Again once it is done, for who came in between and still saw the old mapping.
+        SCOPE_EXIT {
+            if (remap) {
+                PrepareRemap(vaddr, size);
+            }
+        };
 #endif
         map_generation.fetch_add(1, std::memory_order_release);
 

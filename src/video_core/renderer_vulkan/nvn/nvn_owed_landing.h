@@ -57,6 +57,7 @@ public:
     template <typename MayOwe>
     void Land(u64 begin, u64 end, u64 seq, MayOwe&& may_owe, std::vector<Range>& land) {
         std::scoped_lock lock{mutex};
+        NoteSubmission(seq);
         if (!refused && ++landings % RelearnLandings == 0) {
             for (Page& page : pages) {
                 page.wanted = false;
@@ -104,6 +105,7 @@ public:
     /// copy of what was owed or late there could put older bytes on top, so it has to come after.
     void Follow(u64 begin, u64 end, u64 seq) {
         std::scoped_lock lock{mutex};
+        NoteSubmission(seq);
         if (owed_pages == 0 && late.empty()) {
             return;
         }
@@ -184,6 +186,28 @@ public:
         return copied;
     }
 
+    /// Replay thread. The submission seq failed after Land or Follow, so it never gets to Complete.
+    /// Its pages are owed by the submission before it again.
+    void Abandon(u64 seq) {
+        std::scoped_lock lock{mutex};
+        if (newest != seq + 1) {
+            return;
+        }
+        for (Page& page : pages) {
+            if (page.owed == newest) {
+                page.owed = previous;
+                owed_pages -= previous == 0 ? 1 : 0;
+            }
+            if (page.late == newest) {
+                page.late = previous > completed ? previous : 0;
+            }
+        }
+        std::erase_if(late, [this](u64 index) { return pages[index].late == 0; });
+        newest = previous;
+        trailing.store(refused && !late.empty(), std::memory_order_release);
+        any.store(owed_pages != 0, std::memory_order_release);
+    }
+
     /// Hands over everything that is owed, and lands normally from now on. What the GPU still
     /// writes comes with Complete. Returns whether this is the first time, and how many bytes were
     /// owed.
@@ -241,6 +265,13 @@ private:
         bool wanted{};
     };
 
+    void NoteSubmission(u64 seq) {
+        if (newest != seq + 1) {
+            previous = newest;
+            newest = seq + 1;
+        }
+    }
+
     void FollowPage(u64 index, u64 seq) {
         Page& page = pages[index];
         if (page.owed != 0) {
@@ -289,6 +320,9 @@ private:
     std::vector<u64> late;
     u64 owed_pages{};
     u64 completed{};
+    /// One more than the last two submissions that write here.
+    u64 newest{};
+    u64 previous{};
     u32 landings{};
     bool refused{};
     std::atomic<bool> any{};

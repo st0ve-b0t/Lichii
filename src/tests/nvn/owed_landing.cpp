@@ -352,3 +352,31 @@ TEST_CASE("NVN owed landing: two threads fault on the same pages", "[nvn][owed_l
     REQUIRE(wrong.load() == 0);
 }
 #endif
+
+TEST_CASE("NVN owed landing: a submission that fails leaves nothing behind", "[nvn][owed_landing]") {
+    Rig rig;
+    REQUIRE(rig.Land(0, 4, 1).empty());
+    rig.mirror[0] = rig.mirror[1] = 1;
+
+    // 2 fails after the guest has already touched page 1.
+    REQUIRE(rig.Land(0, 2, 2).empty());
+    REQUIRE(rig.Read(1) == 1);
+    rig.owed->Abandon(2);
+    rig.owed->Complete(1);
+    REQUIRE(rig.Read(1) == 1);
+    rig.guest[1] = 5;
+
+    // What 1 wrote is still owed, and nothing later puts the mirror over the guest's own write.
+    REQUIRE(rig.Read(0) == 1);
+    REQUIRE(rig.Land(8, 9, 3).empty());
+    rig.owed->Complete(3);
+    REQUIRE(rig.guest[1] == 5);
+    REQUIRE(rig.owed->OwedPages() == 3);
+
+    // The first one can fail as well.
+    Rig first;
+    REQUIRE(first.Land(0, 4, 1).empty());
+    first.owed->Abandon(1);
+    REQUIRE(first.owed->OwedPages() == 0);
+    REQUIRE_FALSE(first.owed->Any());
+}

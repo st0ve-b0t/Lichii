@@ -2207,9 +2207,11 @@ void Recorder::CollectGuestLandings(
     };
     std::vector<Run> runs;
     std::vector<size_t> first_run;
-    const auto note_owed = [this](const std::shared_ptr<OwedLanding>& owed) {
-        if (std::ranges::find(flight.owed, owed) == flight.owed.end()) {
-            flight.owed.push_back(owed);
+    const auto note_owed = [this](const Pool& pool) {
+        if (std::ranges::find(flight.owed, pool.owed) == flight.owed.end()) {
+            flight.owed.push_back(pool.owed);
+            // Its copies read the mirror.
+            flight.keepalive.push_back(impl.pools.at(pool.serial));
         }
     };
     std::vector<CpuLandings::Write> writes;
@@ -2267,7 +2269,7 @@ void Recorder::CollectGuestLandings(
             owed->Settle(inner_end, end, waiting);
         }
         owed->Follow(inner, inner_end, flight.seq);
-        note_owed(owed);
+        note_owed(*readback.pool);
         for (const u64 page : waiting) {
             u64 at = page * PageSize;
             for (const auto& [first, last] : readback.pool->backing_ranges) {
@@ -2378,7 +2380,7 @@ void Recorder::CollectGuestLandings(
                     impl.owed_stats->landed_bytes.fetch_add(landed, std::memory_order_relaxed);
                     impl.owed_stats->owed_bytes.fetch_add(inner_end - inner - landed,
                                                           std::memory_order_relaxed);
-                    note_owed(readback.pool->owed);
+                    note_owed(*readback.pool);
                 }
                 for (const GuestLanding::Copy& copy : copies) {
                     landings.emplace_back(readback.pool->Handle(), copy);
@@ -2432,7 +2434,15 @@ void Recorder::WriteReadbacks() {
         return;
     }
     if (download_size != 0) {
-        flight.download = impl.AcquireDownload(download_size);
+        try {
+            flight.download = impl.AcquireDownload(download_size);
+        } catch (...) {
+            for (const auto& owed : flight.owed) {
+                owed->Abandon(flight.seq);
+            }
+            flight.owed.clear();
+            throw;
+        }
     }
     if (download_size >= (u64{1} << 20)) {
         static std::atomic<u32> large_readback_logs{0};
