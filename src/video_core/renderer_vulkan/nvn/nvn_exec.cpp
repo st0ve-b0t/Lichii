@@ -1550,7 +1550,7 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
             no_epoch_check ||
             (pool.raw_written_through ? page.raw_epoch >= pool.split_raw_epoch_unaliased_seen
                                       : page.raw_epoch == pool.split_raw_epoch_seen);
-        if (page.valid && page.checked == stamp && current_epoch) {
+        if (impl.MirrorPageChecked(page, stamp) && current_epoch) {
             flush_arm();
             continue;
         }
@@ -1579,7 +1579,8 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
             page.hash_valid && (!pool.raw_mirror_enabled || !pool.split_runs.empty() || !tracked ||
                                 page.raw_epoch == impl.mirror_raw_write_epoch);
         if (page.valid && hash_fresh) {
-            if (settled) {
+            const bool hot = settled && impl.MirrorPageStaysUnarmed(pool, index, stamp);
+            if (settled && !hot) {
                 if (arm_first == ~u64{0}) {
                     arm_first = index;
                 }
@@ -1589,10 +1590,11 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
             }
             ++hashed;
             if (page.hash == GuestPageHash(pool, index)) {
-                page.checked = stamp;
+                page.checked = page.heat.NoteHash(false) ? 0 : stamp;
+                page.waits = impl.waits_passed;
                 page.raw_epoch = pool.split_runs.empty() ? impl.mirror_raw_write_epoch
                                                          : pool.split_raw_epoch_seen;
-                pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled);
+                pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled && !hot);
                 continue;
             }
         }
@@ -1651,7 +1653,7 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
         return false;
     }
     if (tracked) {
-        impl.ArmPoolMirrorPages(pool, first, last_page);
+        impl.ArmMirrorPagesForUpload(pool, first, last_page, stamp);
     }
     u64 hashed = 0;
     u64 trusted = 0;
@@ -1668,7 +1670,7 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
             no_epoch_check ||
             (pool.raw_written_through ? page.raw_epoch >= pool.split_raw_epoch_unaliased_seen
                                       : page.raw_epoch == pool.split_raw_epoch_seen);
-        if (page.valid && page.checked == stamp && current_epoch) {
+        if (impl.MirrorPageChecked(page, stamp) && current_epoch) {
             continue;
         }
         if (page.valid && page.trusted && current_epoch) {
@@ -1702,7 +1704,11 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
         page.checked = stamp;
         page.raw_epoch =
             pool.split_runs.empty() ? impl.mirror_raw_write_epoch : pool.split_raw_epoch_seen;
-        pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled);
+        pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled && !page.heat.Hot());
+        page.waits = impl.waits_passed;
+        if (page.heat.NoteHash(changed)) {
+            page.checked = 0;
+        }
         if (!changed) {
             continue;
         }
@@ -1949,6 +1955,7 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
                 const bool full_page = row_count == 0 && offset <= page_begin && page_end <= end;
                 Pool::MirrorPage& mirror_page = pool.mirror_pages[static_cast<size_t>(page)];
                 mirror_page.hash_valid = false;
+                mirror_page.heat = {};
                 if (tracked && (full_page || (mirror_page.valid && mirror_page.trusted))) {
                     mirror_page.valid = true;
                     mirror_page.checked = stamp;
@@ -7942,6 +7949,7 @@ bool Recorder::RecordList(std::span<const u64> list, size_t start, size_t& stop,
                     resumed_wait = true;
                     return false;
                 }
+                ++impl.waits_passed;
                 draw.OnEventWaitPassed(wait.event_address);
             }
             break;
@@ -7949,6 +7957,7 @@ bool Recorder::RecordList(std::span<const u64> list, size_t start, size_t& stop,
             ClearPrefetchedConditions(false);
             if (require(sizeof(VC::WaitSyncPayload))) {
                 WaitSync(*static_cast<const VC::WaitSyncPayload*>(payload));
+                ++impl.waits_passed;
             }
             break;
         case VC::Op::ReportValue:

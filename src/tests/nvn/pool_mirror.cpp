@@ -154,6 +154,34 @@ TEST_CASE("NVN pool mirror pages: a pool that ends inside a word keeps its last 
     CHECK(runs[0].second == 70 * PAGE - 100);
 }
 
+TEST_CASE("NVN pool mirror heat: a page that is rewritten often stays writable until it is quiet",
+          "[nvn][pool_mirror]") {
+    using Vulkan::Nvn::MirrorHeat;
+    MirrorHeat heat;
+    for (u32 i = 1; i < MirrorHeat::REWRITES; ++i) {
+        heat.NoteRewrite();
+        CHECK_FALSE(heat.NoteHash(true));
+        CHECK_FALSE(heat.Hot());
+    }
+    heat.NoteRewrite();
+    CHECK(heat.Hot());
+
+    for (u32 i = 1; i < MirrorHeat::QUIET_HASHES; ++i) {
+        CHECK_FALSE(heat.NoteHash(false));
+        CHECK(heat.Hot());
+    }
+    CHECK_FALSE(heat.NoteHash(true));
+    for (u32 i = 1; i < MirrorHeat::QUIET_HASHES; ++i) {
+        CHECK_FALSE(heat.NoteHash(false));
+        CHECK(heat.Hot());
+    }
+    CHECK(heat.NoteHash(false));
+    CHECK_FALSE(heat.Hot());
+
+    heat.NoteRewrite();
+    CHECK_FALSE(heat.Hot());
+}
+
 TEST_CASE("NVN vertex coverage: the vtxcov line is per present, vertex/index, reasons that happened",
           "[nvn]") {
     using Vulkan::Nvn::VtxCov;
