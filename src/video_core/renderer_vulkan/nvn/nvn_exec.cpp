@@ -1565,13 +1565,16 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
         pool.SetMirrorPageTrusted(static_cast<size_t>(index), trust);
         return true;
     };
+    // Test build: 1024 hashes first again, to see whether that is what makes the leaves flash.
+    const bool hash_first =
+        (Common::Autopilot::g_nvn_mode.load(std::memory_order_relaxed) & 1024) != 0;
     // Protects the pages before it hashes them, as nothing would tell of a write in between.
     const auto flush_arm = [&] {
         if (arm_first == ~u64{0}) {
             return;
         }
         impl.ArmPoolMirrorPages(pool, arm_first, arm_last);
-        for (u64 index = arm_first; index <= arm_last && !dirty; ++index) {
+        for (u64 index = arm_first; index <= arm_last && !dirty && !hash_first; ++index) {
             dirty = !unchanged(index, true);
         }
         arm_first = ~u64{0};
@@ -1623,7 +1626,11 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
                     arm_first = index;
                 }
                 arm_last = index;
-                continue;
+                if (!hash_first || unchanged(index, true)) {
+                    continue;
+                }
+                dirty = true;
+                break;
             }
             flush_arm();
             if (!dirty && unchanged(index, false)) {
