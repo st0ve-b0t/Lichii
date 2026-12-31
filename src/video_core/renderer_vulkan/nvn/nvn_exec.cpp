@@ -1552,13 +1552,31 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
     bool dirty = false;
     u64 arm_first = ~u64{0};
     u64 arm_last = 0;
-    const auto flush_arm = [&] {
-        if (arm_first != ~u64{0}) {
-            impl.ArmPoolMirrorPages(pool, arm_first, arm_last);
-            arm_first = ~u64{0};
+    const auto unchanged = [&](u64 index, bool trust) {
+        Pool::MirrorPage& page = pool.mirror_pages[static_cast<size_t>(index)];
+        ++hashed;
+        if (page.hash != GuestPageHash(pool, index)) {
+            return false;
         }
+        page.checked = page.heat.NoteHash(false) ? 0 : stamp;
+        page.waits = impl.waits_passed;
+        page.raw_epoch =
+            pool.split_runs.empty() ? impl.mirror_raw_write_epoch : pool.split_raw_epoch_seen;
+        pool.SetMirrorPageTrusted(static_cast<size_t>(index), trust);
+        return true;
     };
-    for (u64 index = first; index <= last_page; ++index) {
+    // Protects the pages before it hashes them, as nothing would tell of a write in between.
+    const auto flush_arm = [&] {
+        if (arm_first == ~u64{0}) {
+            return;
+        }
+        impl.ArmPoolMirrorPages(pool, arm_first, arm_last);
+        for (u64 index = arm_first; index <= arm_last && !dirty; ++index) {
+            dirty = !unchanged(index, true);
+        }
+        arm_first = ~u64{0};
+    };
+    for (u64 index = first; index <= last_page && !dirty; ++index) {
         if (no_epoch_check && (index & 63) == 0 && index + 63 <= last_page &&
             pool.mirror_trusted_bits[static_cast<size_t>(index >> 6)] == ~u64{0}) {
             flush_arm();
@@ -1600,22 +1618,15 @@ bool Recorder::MirrorNeedsUpload(Pool& pool, u64 offset, u64 size) {
             page.hash_valid && (!pool.raw_mirror_enabled || !pool.split_runs.empty() || !tracked ||
                                 page.raw_epoch == impl.mirror_raw_write_epoch);
         if (page.valid && hash_fresh) {
-            const bool hot = settled && impl.MirrorPageStaysUnarmed(pool, index, stamp);
-            if (settled && !hot) {
+            if (settled && !impl.MirrorPageStaysUnarmed(pool, index, stamp)) {
                 if (arm_first == ~u64{0}) {
                     arm_first = index;
                 }
                 arm_last = index;
-            } else {
-                flush_arm();
+                continue;
             }
-            ++hashed;
-            if (page.hash == GuestPageHash(pool, index)) {
-                page.checked = page.heat.NoteHash(false) ? 0 : stamp;
-                page.waits = impl.waits_passed;
-                page.raw_epoch = pool.split_runs.empty() ? impl.mirror_raw_write_epoch
-                                                         : pool.split_raw_epoch_seen;
-                pool.SetMirrorPageTrusted(static_cast<size_t>(index), settled && !hot);
+            flush_arm();
+            if (!dirty && unchanged(index, false)) {
                 continue;
             }
         }
