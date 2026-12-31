@@ -563,11 +563,15 @@ public:
         return properties.driver.driverID;
     }
 
+    /// Test build: EDEN_NX2_NVN_SPARSE=1.
+    static bool WantsSparsePools();
+
     /// The queue that binds memory to sparse buffers, null without one. RADV has no sparse binding
     /// on its graphics queue, only on a queue of its own. Guarded by the submit mutex like the
     /// others, for vkDeviceWaitIdle.
     const vk::Queue* GetSparseBufferQueue() const {
-        if (!features.features.sparseBinding || !features.features.sparseResidencyBuffer) {
+        if (!WantsSparsePools() || !features.features.sparseBinding ||
+            !features.features.sparseResidencyBuffer) {
             return nullptr;
         }
         if (graphics_family_sparse_binding) {

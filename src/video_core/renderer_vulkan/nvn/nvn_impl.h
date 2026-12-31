@@ -1139,6 +1139,7 @@ struct Context::Impl {
         std::shared_ptr<const Storage> storage;
         std::vector<u32> detached_pages;
         std::vector<std::shared_ptr<Pool>> pools;
+        u64 pool_bytes{};
         std::chrono::steady_clock::time_point submitted{};
         u32 image_binds{};
     };
@@ -1151,6 +1152,8 @@ struct Context::Impl {
     [[nodiscard]] std::pair<VkSemaphore, u64> SparseSubmitWait() const noexcept;
     void RetireSparseBinds(bool drain = false);
     void WaitSparseImageBinds(const Storage& storage);
+    u64 pool_memory_total{};
+    std::chrono::steady_clock::duration pool_memory_allocating{};
     std::vector<std::shared_ptr<Pool>> unbound_pools; ///< With PoolMemory::unbound.
     [[nodiscard]] vk::Buffer CreatePoolBuffer(Pool& pool);
     /// Gives the range of the pool's buffer memory. Call it before the commands that use the range

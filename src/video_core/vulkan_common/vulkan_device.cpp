@@ -2639,7 +2639,7 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
     graphics_family_sparse_binding =
         (queue_family_properties[*graphics].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
     present_family = *present;
-    if (!graphics_family_sparse_binding) {
+    if (!graphics_family_sparse_binding && WantsSparsePools()) {
         const auto it = std::ranges::find_if(queue_family_properties, [](const auto& family) {
             return (family.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
         });
@@ -2647,6 +2647,14 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
             sparse_family = static_cast<u32>(it - queue_family_properties.begin());
         }
     }
+}
+
+bool Device::WantsSparsePools() {
+    static const bool wanted = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_SPARSE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return wanted;
 }
 
 bool Device::TryReserveCustomBorderColorSamplers(size_t count) const {

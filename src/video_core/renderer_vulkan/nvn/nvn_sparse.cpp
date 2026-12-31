@@ -1023,6 +1023,12 @@ void Context::Impl::RetireSparseBinds(bool drain) {
             detached = true;
         }
         const auto elapsed = observed - flight.submitted;
+        if (flight.pool_bytes != 0) {
+            LOG_INFO(Render_Vulkan,
+                     "[nvn] sparse pools: bind {} ({} bytes) seen finished after {:.2f} ms",
+                     flight.value, flight.pool_bytes,
+                     std::chrono::duration<double, std::milli>(elapsed).count());
+        }
         if (!drain && flight.image_binds >= 512 && elapsed >= std::chrono::milliseconds{20}) {
             LOG_INFO(Render_Vulkan, "[nvn] sparse bind {} completion observed after {:.1f} ms"
                      " ({} image binds, includes poll delay)",
@@ -1099,8 +1105,10 @@ bool Context::Impl::CommitSparsePoolRange(Pool& pool, u64 offset, u64 size) {
         needs.size = run->count * PoolChunks::ChunkBytes;
         VkDeviceMemory device_memory{};
         VkDeviceSize memory_offset{};
+        const auto allocate_begin = std::chrono::steady_clock::now();
         const VmaAllocation allocation =
             allocator->AllocateSparseMemory(needs, device_memory, memory_offset, true);
+        pool_memory_allocating += std::chrono::steady_clock::now() - allocate_begin;
         if (allocation == VK_NULL_HANDLE) {
             LOG_ERROR(Render_Vulkan, "[nvn] no memory for pool {:#x} +{:#x} ({:#x} bytes)",
                       pool.address, offset, size);
@@ -1167,10 +1175,33 @@ void Context::Impl::BindPoolMemory() {
         .pSignalSemaphores = sparse_bind_timeline.address(),
     };
     VkResult result;
+    const auto begin = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point locked;
     {
         std::scoped_lock lock{submit_mutex};
+        locked = std::chrono::steady_clock::now();
         result = device.GetSparseBufferQueue()->BindSparse(info);
     }
+    const auto end = std::chrono::steady_clock::now();
+    u64 count = 0;
+    u64 bytes = 0;
+    for (const auto& pool : unbound_pools) {
+        count += pool->memory->unbound.size();
+        for (const VkSparseMemoryBind& bind : pool->memory->unbound) {
+            bytes += bind.size;
+        }
+    }
+    pool_memory_total += bytes;
+    const auto ms = [](auto time) {
+        return std::chrono::duration<double, std::milli>(time).count();
+    };
+    LOG_INFO(Render_Vulkan,
+             "[nvn] sparse pools: bind {}: {} binds, {} bytes, replay thread {:.2f} ms (allocate "
+             "{:.2f}, lock {:.2f}, bind call {:.2f}), {} MiB in use, result {}",
+             signal_value, count, bytes, ms(pool_memory_allocating + (end - begin)),
+             ms(pool_memory_allocating), ms(locked - begin), ms(end - locked),
+             pool_memory_total >> 20, static_cast<int>(result));
+    pool_memory_allocating = {};
     if (result == VK_ERROR_DEVICE_LOST) {
         NoteDeviceLost("pool memory bind");
     }
@@ -1182,7 +1213,8 @@ void Context::Impl::BindPoolMemory() {
     sparse_bind_flights.push_back({
         .value = signal_value,
         .pools = std::exchange(unbound_pools, {}),
-        .submitted = std::chrono::steady_clock::now(),
+        .pool_bytes = bytes,
+        .submitted = end,
     });
 }
 
