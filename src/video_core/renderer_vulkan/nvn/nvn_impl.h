@@ -154,6 +154,8 @@ struct Pool {
         MirrorHeat heat;
         u32 waits{}; ///< Impl::waits_passed when the page was hashed.
         u64 raw_epoch{};
+        /// The last submission in which the GPU wrote it in the guest's memory, not in the copy
+        u64 direct_write_seq{};
     };
     static constexpr u64 MIRROR_PAGE = 4096;
     std::vector<MirrorPage> mirror_pages;

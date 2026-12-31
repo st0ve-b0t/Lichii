@@ -103,6 +103,8 @@ public:
     static inline bool enabled = true;
     /// Test build: also in pools that shaders write to through raw pointers, which flashes.
     static inline bool raw_pools = false;
+    /// Test build: danieljesus' fix, zortos293/Lichii#4376.
+    static inline bool recopy = false;
     static inline u64 in_raw_pools{}, elsewhere{};
 
     [[nodiscard]] bool Hot() const noexcept {
