@@ -253,6 +253,7 @@ bool Context::Impl::OverlapsImportedGuestRange(u64 begin, u64 size) const {
 
 void Context::Impl::ImmediateSubmit(const std::function<void(vk::CommandBuffer)>& record) {
     FlushSubmitBatch();
+    BindPoolMemory();
     const VkCommandBuffer raw = AcquireCommandBuffer();
     const vk::CommandBuffer cmd{raw, dld};
     cmd.Begin({
@@ -558,8 +559,7 @@ void Context::Impl::EnsureBacking(Pool& pool) {
         std::scoped_lock lock{backing_mutex};
         if (!pool.buffer) {
             try {
-                pool.buffer = CreateHostBuffer(pool.size, pool_usage, MemoryUsage::DeviceLocal,
-                                               AllocationKind::PoolBuffer);
+                pool.buffer = CreatePoolBuffer(pool);
                 pool.InitMirrorPages(
                     static_cast<size_t>((pool.size + Pool::MIRROR_PAGE - 1) / Pool::MIRROR_PAGE));
                 ++pool_generation;
@@ -758,8 +758,7 @@ void Context::Impl::BackPoolLocked(Pool& pool_ref) {
                 }
             }
             t = Clock::now();
-            pool->buffer = CreateHostBuffer(desc.size, pool_usage, MemoryUsage::DeviceLocal,
-                                            AllocationKind::PoolBuffer);
+            pool->buffer = CreatePoolBuffer(*pool);
             ns_buffer = since(t);
             path = "mirror";
             pool->backing = Pool::Backing::Mirror;
@@ -903,6 +902,7 @@ bool Context::Impl::UploadPoolRanges(std::span<const PoolUpload> ranges, bool in
             Pool* const pool = range.pool;
             const VkBuffer destination = pool->Handle();
             const u64 end = (std::min)(range.offset + range.size, pool->size);
+            CommitPoolRange(*pool, range.offset, range.size);
             for (u64 offset = range.offset; offset < end; offset += staging_size) {
                 const u64 count = (std::min)(staging_size, end - offset);
                 const auto scan_begin = Clock::now();
@@ -2156,7 +2156,9 @@ u32 Context::Impl::PromoteMissedRawPools(const VideoCommon::RawCoverageRing& win
 
 bool Context::Impl::PromoteRawMirrorPool(Pool& pool, u64 miss_address) {
     EnsureBacking(pool);
-    if (pool.backing != Pool::Backing::Mirror || !pool.buffer || pool.mirror_pages.empty()) {
+    // Shaders reach all of it by address from here on.
+    if (pool.backing != Pool::Backing::Mirror || !pool.buffer || pool.mirror_pages.empty() ||
+        !CommitPoolRange(pool, 0, pool.size)) {
         pool.raw_mirror_refused = true;
         return false;
     }

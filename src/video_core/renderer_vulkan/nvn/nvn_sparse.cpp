@@ -1047,6 +1047,146 @@ void Context::Impl::WaitSparseImageBinds(const Storage& storage) {
     }
 }
 
+void Context::Impl::EnsureSparseBindTimeline() {
+    if (sparse_bind_timeline) {
+        return;
+    }
+    const VkSemaphoreTypeCreateInfo type{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+        .initialValue = 0,
+    };
+    sparse_bind_timeline = device.GetLogical().CreateSemaphore({
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &type,
+    });
+}
+
+vk::Buffer Context::Impl::CreatePoolBuffer(Pool& pool) {
+    // The memory behind virtual pools holds mostly render targets, which have images of their own.
+    // Shaders that write split pools by address write the guest memory too, so what they write to a
+    // part without memory comes with its first upload.
+    constexpr u64 MinimumSize = u64{64} << 20;
+    if ((pool.flags & PoolFlag::Physical) != 0 && pool.size >= MinimumSize) {
+        const u64 size = PoolChunks{pool.size}.Size();
+        const VkBufferCreateInfo ci{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .size = size,
+            .usage = pool_usage,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+        };
+        VkMemoryRequirements needs{};
+        vk::Buffer sparse = allocator->CreateUnbackedBuffer(ci, needs);
+        if (sparse && needs.alignment != 0 && PoolChunks::ChunkBytes % needs.alignment == 0) {
+            pool.memory = std::make_unique<PoolMemory>(*allocator, pool.size, needs);
+            LOG_INFO(Render_Vulkan, "[nvn] pool {:#x} ({} MiB) gets its buffer memory on first use",
+                     pool.address, pool.size >> 20);
+            return sparse;
+        }
+    }
+    return CreateHostBuffer(pool.size, pool_usage, MemoryUsage::DeviceLocal,
+                            AllocationKind::PoolBuffer);
+}
+
+bool Context::Impl::CommitSparsePoolRange(Pool& pool, u64 offset, u64 size) {
+    PoolMemory& memory = *pool.memory;
+    const bool was_bound = memory.unbound.empty();
+    while (const auto run = memory.chunks.FirstMissing(offset, size)) {
+        VkMemoryRequirements needs = memory.needs;
+        needs.size = run->count * PoolChunks::ChunkBytes;
+        VkDeviceMemory device_memory{};
+        VkDeviceSize memory_offset{};
+        const VmaAllocation allocation =
+            allocator->AllocateSparseMemory(needs, device_memory, memory_offset, true);
+        if (allocation == VK_NULL_HANDLE) {
+            LOG_ERROR(Render_Vulkan, "[nvn] no memory for pool {:#x} +{:#x} ({:#x} bytes)",
+                      pool.address, offset, size);
+            break;
+        }
+        memory.allocations.push_back(allocation);
+        memory.unbound.push_back({
+            .resourceOffset = run->first * PoolChunks::ChunkBytes,
+            .size = needs.size,
+            .memory = device_memory,
+            .memoryOffset = memory_offset,
+            .flags = 0,
+        });
+        memory.chunks.Commit(*run);
+    }
+    if (was_bound && !memory.unbound.empty()) {
+        unbound_pools.push_back(pool.shared_from_this());
+    }
+    return !memory.chunks.FirstMissing(offset, size);
+}
+
+void Context::Impl::BindPoolMemory() {
+    if (!unbound_pools.empty() ||
+        (!sparse_bind_flights.empty() && !sparse_bind_flights.back().pools.empty())) {
+        RetireSparseBinds();
+    }
+    if (unbound_pools.empty()) {
+        return;
+    }
+    std::vector<VkSparseBufferMemoryBindInfo> buffers;
+    buffers.reserve(unbound_pools.size());
+    for (const auto& pool : unbound_pools) {
+        buffers.push_back({
+            .buffer = *pool->buffer,
+            .bindCount = static_cast<u32>(pool->memory->unbound.size()),
+            .pBinds = pool->memory->unbound.data(),
+        });
+    }
+    EnsureSparseBindTimeline();
+    // Nothing submitted uses the new ranges, so only the binds before this one are waited for.
+    const auto [wait, wait_value] = SparseSubmitWait();
+    const u32 wait_count = wait != VK_NULL_HANDLE ? 1 : 0;
+    const u64 signal_value = sparse_bind_submitted + 1;
+    const VkTimelineSemaphoreSubmitInfo timeline{
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .pNext = nullptr,
+        .waitSemaphoreValueCount = wait_count,
+        .pWaitSemaphoreValues = &wait_value,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &signal_value,
+    };
+    const VkBindSparseInfo info{
+        .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+        .pNext = &timeline,
+        .waitSemaphoreCount = wait_count,
+        .pWaitSemaphores = &wait,
+        .bufferBindCount = static_cast<u32>(buffers.size()),
+        .pBufferBinds = buffers.data(),
+        .imageOpaqueBindCount = 0,
+        .pImageOpaqueBinds = nullptr,
+        .imageBindCount = 0,
+        .pImageBinds = nullptr,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = sparse_bind_timeline.address(),
+    };
+    VkResult result;
+    {
+        std::scoped_lock lock{submit_mutex};
+        result = device.GetSparseBufferQueue()->BindSparse(info);
+    }
+    if (result == VK_ERROR_DEVICE_LOST) {
+        NoteDeviceLost("pool memory bind");
+    }
+    vk::Check(result);
+    for (const auto& pool : unbound_pools) {
+        pool->memory->unbound.clear();
+    }
+    sparse_bind_submitted = signal_value;
+    sparse_bind_flights.push_back({
+        .value = signal_value,
+        .pools = std::exchange(unbound_pools, {}),
+        .submitted = std::chrono::steady_clock::now(),
+    });
+}
+
 VkResult Context::Impl::SubmitSparseBind(VkBindSparseInfo info,
                                         std::shared_ptr<const Storage> storage,
                                         std::span<const u32> detached_pages, u32 image_binds,
@@ -1060,16 +1200,8 @@ VkResult Context::Impl::SubmitSparseBind(VkBindSparseInfo info,
     u64 submitted_value = 0;
     try {
         std::scoped_lock lock{submit_mutex};
-        if (storage && !sparse_bind_timeline) {
-            const VkSemaphoreTypeCreateInfo type{
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-                .initialValue = 0,
-            };
-            sparse_bind_timeline = device.GetLogical().CreateSemaphore({
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-                .pNext = &type,
-            });
+        if (storage) {
+            EnsureSparseBindTimeline();
         }
         const bool asynchronous = storage && sparse_bind_flights.size() < MAX_PENDING_BINDS;
         std::array<VkSemaphore, 2> waits;

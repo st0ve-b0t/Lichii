@@ -57,6 +57,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
 #include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pending_write_index.h"
+#include "video_core/renderer_vulkan/nvn/nvn_pool_chunks.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pool_mirror.h"
 #include "video_core/renderer_vulkan/nvn/nvn_screenshot.h"
 #include "video_core/renderer_vulkan/nvn/nvn_rescale.h"
@@ -107,7 +108,26 @@ constexpr u32 Physical = 1u << 8;
 constexpr u32 Virtual = 1u << 9;
 }
 
-struct Pool {
+/// The memory of a pool's sparse buffer, added where the buffer is used and kept until it goes.
+struct PoolMemory {
+    PoolMemory(const MemoryAllocator& allocator_, u64 size, const VkMemoryRequirements& needs_)
+        : allocator{allocator_}, chunks{size}, needs{needs_} {}
+    ~PoolMemory() {
+        for (const VmaAllocation allocation : allocations) {
+            allocator.FreeSparseMemory(allocation);
+        }
+    }
+    PoolMemory(const PoolMemory&) = delete;
+    PoolMemory& operator=(const PoolMemory&) = delete;
+
+    const MemoryAllocator& allocator;
+    PoolChunks chunks;
+    VkMemoryRequirements needs;
+    std::vector<VmaAllocation> allocations;
+    std::vector<VkSparseMemoryBind> unbound; ///< To bind before the next submission.
+};
+
+struct Pool : std::enable_shared_from_this<Pool> {
     enum class Backing {
         None,
         Imported,
@@ -136,6 +156,7 @@ struct Pool {
     bool upload_pending{false};
     std::shared_ptr<ImportedChunk> chunk;
     ImportedBuffer imported;
+    std::unique_ptr<PoolMemory> memory; ///< Of a sparse buffer. Goes after the buffer.
     vk::Buffer buffer;
     u8* host{};
     u64 device_address{};
@@ -1082,6 +1103,7 @@ struct Context::Impl {
         u64 value{};
         std::shared_ptr<const Storage> storage;
         std::vector<u32> detached_pages;
+        std::vector<std::shared_ptr<Pool>> pools;
         std::chrono::steady_clock::time_point submitted{};
         u32 image_binds{};
     };
@@ -1094,6 +1116,17 @@ struct Context::Impl {
     [[nodiscard]] std::pair<VkSemaphore, u64> SparseSubmitWait() const noexcept;
     void RetireSparseBinds(bool drain = false);
     void WaitSparseImageBinds(const Storage& storage);
+    std::vector<std::shared_ptr<Pool>> unbound_pools; ///< With PoolMemory::unbound.
+    [[nodiscard]] vk::Buffer CreatePoolBuffer(Pool& pool);
+    /// Gives the range of the pool's buffer memory. Call it before the commands that use the range
+    /// are submitted. Replay thread. False when there is no memory left.
+    bool CommitPoolRange(Pool& pool, u64 offset, u64 size) {
+        return !pool.memory || CommitSparsePoolRange(pool, offset, size);
+    }
+    bool CommitSparsePoolRange(Pool& pool, u64 offset, u64 size);
+    /// Binds what CommitPoolRange added. The submissions after it wait through SparseSubmitWait.
+    void BindPoolMemory();
+    void EnsureSparseBindTimeline();
     std::unordered_map<u64, std::shared_ptr<Pool>> pools;
     std::map<u64, std::shared_ptr<Pool>> pools_by_address;
     std::atomic<u64> pool_generation{0};

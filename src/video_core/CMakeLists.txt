@@ -888,6 +888,7 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_pipeline_state.h
         renderer_vulkan/nvn/nvn_pipeline_vk.cpp
         renderer_vulkan/nvn/nvn_pipeline_warmup.cpp
+        renderer_vulkan/nvn/nvn_pool_chunks.h
         renderer_vulkan/nvn/nvn_pool_mirror.cpp
         renderer_vulkan/nvn/nvn_pool_mirror.h
         renderer_vulkan/nvn/nvn_program_warmup.cpp

@@ -555,6 +555,7 @@ add_executable(tests
     video_core/global_address_tracking.cpp
     video_core/global_atomic_routing.cpp
     video_core/global_memory_routes.cpp
+    video_core/nvn_pool_chunks.cpp
     video_core/nvn_storage_descriptor.cpp
     video_core/ampere_f2i.cpp
     video_core/ampere_ldc.cpp
