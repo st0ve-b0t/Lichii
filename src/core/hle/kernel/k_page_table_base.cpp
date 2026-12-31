@@ -3797,6 +3797,11 @@ Result KPageTableBase::CopyMemoryFromLinearToUser(
             src_addr, size, src_state_mask, src_state, src_test_perm, src_test_perm,
             src_attr_mask | KMemoryAttribute::Uncached, src_attr));
 
+#ifdef LICHII_ENABLE_VTX_HLE
+        // The copy reads through the linear mapping, past the traps of the source.
+        m_memory->PrepareHostWrite(GetInteger(src_addr), size);
+#endif
+
         auto& impl = this->GetImpl();
 
         // Begin traversal.
@@ -3890,6 +3895,11 @@ Result KPageTableBase::CopyMemoryFromLinearToKernel(
         R_TRY(this->CheckMemoryStateContiguous(
             src_addr, size, src_state_mask, src_state, src_test_perm, src_test_perm,
             src_attr_mask | KMemoryAttribute::Uncached, src_attr));
+
+#ifdef LICHII_ENABLE_VTX_HLE
+        // The copy reads through the linear mapping, past the traps of the source.
+        m_memory->PrepareHostWrite(GetInteger(src_addr), size);
+#endif
 
         auto& impl = this->GetImpl();
 
@@ -4657,6 +4667,13 @@ Result KPageTableBase::SetupForIpcServer(KProcessAddress* out_addr, size_t size,
     bool traverse_valid = BeginTraversal(src_impl, std::addressof(next_entry),
                                                   std::addressof(context), aligned_src_start);
     ASSERT(traverse_valid);
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    // The partial pages are copied through the linear mapping, past the traps of the source.
+    if (send) {
+        src_page_table.m_memory->PrepareHostWrite(GetInteger(src_start), size);
+    }
+#endif
 
     // Prepare tracking variables.
     KPhysicalAddress cur_block_addr = next_entry.phys_addr;

@@ -157,6 +157,31 @@ TEST_CASE("NVN owed landing: a released or remapped pool hands over its pages",
     REQUIRE_FALSE(rig.owed->Trailing());
 }
 
+TEST_CASE("NVN owed landing: a big pool refused in flight gets all of it later",
+          "[nvn][owed_landing]") {
+    constexpr u64 Size = u64{64} << 20;
+    u64 copied = 0;
+    OwedLanding owed{Size, OwedLanding::Hooks{
+                               .copy = [&](u64 begin, u64 end) { copied += end - begin; },
+                               .arm = [](u64, u64) {},
+                               .disarm = [](u64, u64) {},
+                           }};
+    Ranges land;
+    owed.Land(0, Size, 1, [](u64) { return true; }, land);
+    REQUIRE(land.empty());
+    REQUIRE(owed.Refuse() == std::pair{true, Size});
+    REQUIRE(copied == Size);
+    // The next submission writes the pages again, so they stay late until it is done.
+    owed.Follow(0, Size, 2);
+    copied = 0;
+    REQUIRE(owed.Complete(1) == Size / Page);
+    REQUIRE(copied == Size);
+    REQUIRE(owed.Trailing());
+    REQUIRE(owed.Complete(2) == Size / Page);
+    REQUIRE_FALSE(owed.Trailing());
+    REQUIRE(owed.Complete(3) == 0);
+}
+
 TEST_CASE("NVN owed landing: nothing is copied once the memory is gone", "[nvn][owed_landing]") {
     Rig rig;
     OwedIndex index;
@@ -327,3 +352,31 @@ TEST_CASE("NVN owed landing: two threads fault on the same pages", "[nvn][owed_l
     REQUIRE(wrong.load() == 0);
 }
 #endif
+
+TEST_CASE("NVN owed landing: a submission that fails leaves nothing behind", "[nvn][owed_landing]") {
+    Rig rig;
+    REQUIRE(rig.Land(0, 4, 1).empty());
+    rig.mirror[0] = rig.mirror[1] = 1;
+
+    // 2 fails after the guest has already touched page 1.
+    REQUIRE(rig.Land(0, 2, 2).empty());
+    REQUIRE(rig.Read(1) == 1);
+    rig.owed->Abandon(2);
+    rig.owed->Complete(1);
+    REQUIRE(rig.Read(1) == 1);
+    rig.guest[1] = 5;
+
+    // What 1 wrote is still owed, and nothing later puts the mirror over the guest's own write.
+    REQUIRE(rig.Read(0) == 1);
+    REQUIRE(rig.Land(8, 9, 3).empty());
+    rig.owed->Complete(3);
+    REQUIRE(rig.guest[1] == 5);
+    REQUIRE(rig.owed->OwedPages() == 3);
+
+    // The first one can fail as well.
+    Rig first;
+    REQUIRE(first.Land(0, 4, 1).empty());
+    first.owed->Abandon(1);
+    REQUIRE(first.owed->OwedPages() == 0);
+    REQUIRE_FALSE(first.owed->Any());
+}
