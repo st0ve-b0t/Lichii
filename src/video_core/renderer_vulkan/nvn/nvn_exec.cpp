@@ -846,6 +846,7 @@ private:
     [[nodiscard]] bool HasLinearWritebackOverlapping(const Pool& pool, u64 begin, u64 end) const;
     void FlushLinearWritebacks(const Pool* filter_pool = nullptr, u64 filter_begin = 0,
                                u64 filter_end = 0);
+    void CollectGuestLandings(std::vector<std::pair<VkBuffer, GuestLanding::Copy>>& landings);
     void WriteReadbacks();
 
     void Unsupported(std::string_view op, const std::string& reason);
@@ -2015,19 +2016,78 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
     }
 }
 
+void Recorder::CollectGuestLandings(
+    std::vector<std::pair<VkBuffer, GuestLanding::Copy>>& landings) {
+    // Below this the CPU copies faster than the GPU starts one more copy.
+    constexpr u64 MinSize = u64{64} << 10;
+    constexpr u64 PageSize = 4096;
+    VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
+    Common::HostMemory* const backing = memory ? memory->HostMemoryBacking() : nullptr;
+    if (backing == nullptr) {
+        return;
+    }
+    std::vector<GuestLanding::Copy> copies;
+    for (InFlight::Readback& readback : readbacks) {
+        const Pool& pool = *readback.pool;
+        if (readback.size < MinSize || readback.row_count != 0) {
+            continue;
+        }
+        copies.clear();
+        bool reached = true;
+        if (pool.host != nullptr) {
+            reached = impl.guest_landing->Append(*backing, pool.host + readback.pool_offset,
+                                                 readback.size, readback.pool_offset, copies);
+        } else {
+            // The pool's guest pages lie in several places.
+            const u64 begin = pool.address + readback.pool_offset;
+            const auto page_length = [&](u64 done) {
+                return (std::min)(PageSize - (begin + done) % PageSize, readback.size - done);
+            };
+            for (u64 done = 0; reached && done < readback.size;) {
+                const u8* const host = memory->Pointer(begin + done);
+                u64 length = page_length(done);
+                while (host != nullptr && done + length < readback.size &&
+                       memory->Pointer(begin + done + length) == host + length) {
+                    length += page_length(done + length);
+                }
+                reached = host != nullptr &&
+                          impl.guest_landing->Append(*backing, host, length,
+                                                     readback.pool_offset + done, copies);
+                done += length;
+            }
+        }
+        if (!reached) {
+            continue;
+        }
+        readback.landed_by_gpu = true;
+        for (const GuestLanding::Copy& copy : copies) {
+            landings.emplace_back(pool.Handle(), copy);
+        }
+    }
+}
+
 void Recorder::WriteReadbacks() {
     if (readbacks.empty()) {
         return;
     }
+    std::vector<std::pair<VkBuffer, GuestLanding::Copy>> landings;
+    if (impl.guest_landing) {
+        CollectGuestLandings(landings);
+    }
     download_size = 0;
     for (InFlight::Readback& readback : readbacks) {
+        if (readback.landed_by_gpu) {
+            continue;
+        }
         readback.download_offset = download_size;
         download_size += (readback.size + 15) / 16 * 16;
     }
-    if (download_size == 0) {
+    if (download_size == 0 && landings.empty()) {
         return;
     }
-    flight.download = impl.AcquireDownload(download_size);
+    if (download_size != 0) {
+        flight.download = impl.AcquireDownload(download_size);
+    }
     if (download_size >= (u64{1} << 20)) {
         static std::atomic<u32> large_readback_logs{0};
         if (large_readback_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -2045,7 +2105,10 @@ void Recorder::WriteReadbacks() {
                      summary);
         }
     }
-    const bool had_full_deferred = DeferredCoversFullTransfer(VK_ACCESS_TRANSFER_READ_BIT);
+    // Two submissions can land in the same guest range, so those copies have to stay in order too.
+    const VkAccessFlags copy_access =
+        VK_ACCESS_TRANSFER_READ_BIT | (landings.empty() ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT);
+    const bool had_full_deferred = DeferredCoversFullTransfer(copy_access);
     vk::CommandBuffer cmd = Cmd();
     GpuProf::Scope prof{flight.gpu_prof.get(), cmd,
                         flight.gpu_prof ? GpuProf::Tag{.kind = GpuProf::Kind::Copy,
@@ -2057,13 +2120,16 @@ void Recorder::WriteReadbacks() {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .pNext = nullptr,
             .srcAccessMask = ALL_WRITES,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = copy_access,
         };
         cmd.PipelineBarrier(ALL_STAGES, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, pre_barrier);
     }
     std::vector<std::pair<VkBuffer, VkBufferCopy>> copies;
     copies.reserve(readbacks.size());
     for (const InFlight::Readback& readback : readbacks) {
+        if (readback.landed_by_gpu) {
+            continue;
+        }
         copies.emplace_back(readback.pool->Handle(),
                             VkBufferCopy{.srcOffset = readback.pool_offset,
                                          .dstOffset = readback.download_offset,
@@ -2080,6 +2146,17 @@ void Recorder::WriteReadbacks() {
         }
         cmd.CopyBuffer(src, *flight.download,
                        vk::Span<VkBufferCopy>(regions.data(), regions.size()));
+    }
+    for (size_t i = 0; i < landings.size();) {
+        const VkBuffer src = landings[i].first;
+        const VkBuffer dst = landings[i].second.destination;
+        regions.clear();
+        for (; i < landings.size() && landings[i].first == src &&
+               landings[i].second.destination == dst;
+             ++i) {
+            regions.push_back(landings[i].second.region);
+        }
+        cmd.CopyBuffer(src, dst, vk::Span<VkBufferCopy>(regions.data(), regions.size()));
     }
     host_barrier_needed = true;
     flight.readbacks = readbacks;
