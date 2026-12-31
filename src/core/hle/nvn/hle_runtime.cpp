@@ -83,17 +83,25 @@ public:
     }
 
     bool Read(u64 va, void* dst, size_t size) override {
-        return !stopped.load(std::memory_order_relaxed) && memory.ReadBlockUnsafe(va, dst, size);
+        HostAccess(va, size);
+        return !stopped.load(std::memory_order_relaxed) && memory.ReadBlockUntracked(va, dst, size);
     }
     bool Write(u64 va, const void* src, size_t size) override {
+        HostAccess(va, size);
         return !stopped.load(std::memory_order_relaxed) &&
                memory.WriteBlockUntracked(va, src, size);
     }
     u8* Pointer(u64 va) override {
+        HostAccess(va, Core::Memory::LICHII_PAGESIZE - va % Core::Memory::LICHII_PAGESIZE);
+        return RawPointer(va);
+    }
+    u8* RawPointer(u64 va) override {
         return stopped.load(std::memory_order_relaxed) ? nullptr : memory.GetPointerSilent(va);
     }
     u8* GetSpan(u64 va, size_t size) override {
-        return stopped.load(std::memory_order_relaxed) ? nullptr : memory.GetSpan(va, size);
+        HostAccess(va, size);
+        return stopped.load(std::memory_order_relaxed) ? nullptr
+                                                       : memory.GetSpanUntracked(va, size);
     }
     Common::HostMemory* HostMemoryBacking() override {
         return &host_memory;
@@ -140,6 +148,12 @@ public:
     }
     void SetAccessCallback(u64 id, std::function<void(u64 va, u64 size)> callback) override {
         memory.PageTracker().SetAccessCallback(id, std::move(callback));
+    }
+    void SetRemapCallback(u64 id, std::function<void(u64 va, u64 size)> callback) override {
+        memory.PageTracker().SetRemapCallback(id, std::move(callback));
+    }
+    bool SeenByDevice(u64 va, u64 size) override {
+        return stopped.load(std::memory_order_relaxed) || memory.SeenByDevice(va, size);
     }
     void ArmAccessTrap(u64 id, u64 va, u64 size) override {
         memory.PageTracker().ArmAccessTrap(id, va, size);

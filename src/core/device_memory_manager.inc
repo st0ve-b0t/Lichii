@@ -343,6 +343,12 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     Core::Memory::Memory* process_memory = registered_processes[asid.id];
     size_t start_page_d = address >> Memory::LICHII_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::LICHII_PAGESIZE) >> Memory::LICHII_PAGEBITS;
+#ifdef LICHII_ENABLE_VTX_HLE
+    // Devices go past the page tracker. This runs after the locks below are gone.
+    SCOPE_EXIT {
+        process_memory->PrepareRemap(Common::ProcessAddress(virtual_address), size);
+    };
+#endif
     std::scoped_lock lk(kept_mutex, mapping_guard);
 
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages);
