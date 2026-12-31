@@ -2142,7 +2142,7 @@ OwedLanding* Recorder::OwedFor(Pool& pool) {
         owed->Touch(va - address, va - address + size, true);
         stats->touches.fetch_add(1, std::memory_order_relaxed);
     });
-    impl.owed_index->Add(address, address + pool.size, owed);
+    impl.owed_index->Add(address, address + pool.size, owed, pool.backing_ranges);
     pool.owed = std::move(owed);
     return pool.owed.get();
 }
@@ -2172,6 +2172,11 @@ void Recorder::LogOwedLandings() {
              take(stats.touches), take(stats.copied_bytes) >> 10, take(stats.copy_ns) / 1000,
              take(stats.late_pages), take(stats.released_bytes) >> 10, take(stats.refused_pools),
              owed_pages);
+}
+
+/// Test build only: one of the changes that StepDrawsAb switches.
+static bool NvnMode(u32 bit) {
+    return (Common::Autopilot::g_nvn_mode.load(std::memory_order_relaxed) & bit) != 0;
 }
 
 void Recorder::CollectGuestLandings(
@@ -2275,9 +2280,13 @@ void Recorder::CollectGuestLandings(
     const auto add_trailing = [&shared](const std::vector<BackingPages::Range>& ranges) {
         shared.insert(shared.end(), ranges.begin(), ranges.end());
     };
-    for (const auto& [serial, pool] : impl.pools) {
-        if (pool->owed && pool->owed->Trailing()) {
-            add_trailing(pool->backing_ranges);
+    if (NvnMode(256)) {
+        impl.owed_index->AppendTrailing(shared);
+    } else {
+        for (const auto& [serial, pool] : impl.pools) {
+            if (pool->owed && pool->owed->Trailing()) {
+                add_trailing(pool->backing_ranges);
+            }
         }
     }
     std::erase_if(impl.owed_trailing, [](const auto& entry) { return !entry.second->Trailing(); });
