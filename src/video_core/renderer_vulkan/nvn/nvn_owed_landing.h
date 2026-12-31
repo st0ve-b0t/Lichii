@@ -74,7 +74,7 @@ public:
             Page& page = pages[index];
             const u64 from = index * PageSize;
             const u64 to = (std::min)(from + PageSize, end);
-            if (refused || page.wanted || IsLate(index) || !may_owe(index)) {
+            if (refused || page.wanted || page.late != 0 || !may_owe(index)) {
                 FollowPage(index, seq);
                 if (!land.empty() && land.back().second == from) {
                     land.back().second = to;
@@ -121,9 +121,9 @@ public:
         const u64 last = (std::min<u64>)((end + PageSize - 1) / PageSize, pages.size());
         CopyOwed(first, last);
         any.store(owed_pages != 0, std::memory_order_release);
-        for (const Late& entry : late) {
-            if (first <= entry.index && entry.index < last) {
-                waiting.push_back(entry.index);
+        for (const u64 index : late) {
+            if (first <= index && index < last) {
+                waiting.push_back(index);
             }
         }
     }
@@ -168,12 +168,18 @@ public:
         std::scoped_lock lock{mutex};
         completed = (std::max)(completed, seq + 1);
         const u64 copied = late.size();
-        for (const Late& entry : late) {
+        for (const u64 index : late) {
             // Also while a later submission writes it: this one's data is due now.
-            const u64 begin = entry.index * PageSize;
+            const u64 begin = index * PageSize;
             hooks.copy(begin, (std::min)(begin + PageSize, size));
         }
-        std::erase_if(late, [this](const Late& entry) { return entry.owed <= completed; });
+        std::erase_if(late, [this](u64 index) {
+            if (pages[index].late > completed) {
+                return false;
+            }
+            pages[index].late = 0;
+            return true;
+        });
         trailing.store(refused && !late.empty(), std::memory_order_release);
         return copied;
     }
@@ -198,6 +204,7 @@ public:
         refused = true;
         for (Page& page : pages) {
             page.owed = 0;
+            page.late = 0;
         }
         late.clear();
         owed_pages = 0;
@@ -228,26 +235,19 @@ private:
     struct Page {
         /// One more than the last submission whose writes the guest doesn't have, or 0.
         u64 owed{};
+        /// The same for a page that was copied while that submission was still to come, or 0.
+        u64 late{};
         bool armed{};
         bool wanted{};
     };
 
-    /// A page that was copied while the submission before owed was still to come.
-    struct Late {
-        u64 index;
-        u64 owed;
-    };
-
-    bool IsLate(u64 index) const {
-        return std::ranges::find(late, index, &Late::index) != late.end();
-    }
-
     void FollowPage(u64 index, u64 seq) {
-        if (pages[index].owed != 0) {
-            pages[index].owed = seq + 1;
+        Page& page = pages[index];
+        if (page.owed != 0) {
+            page.owed = seq + 1;
         }
-        if (const auto it = std::ranges::find(late, index, &Late::index); it != late.end()) {
-            it->owed = seq + 1;
+        if (page.late != 0) {
+            page.late = seq + 1;
         }
     }
 
@@ -269,12 +269,10 @@ private:
             }
             if (page.owed > completed) {
                 // Still being written. The guest gets what there is, and the rest in Complete.
-                if (const auto it = std::ranges::find(late, index, &Late::index);
-                    it != late.end()) {
-                    it->owed = page.owed;
-                } else {
-                    late.push_back({index, page.owed});
+                if (page.late == 0) {
+                    late.push_back(index);
                 }
+                page.late = page.owed;
             }
             page.owed = 0;
             --owed_pages;
@@ -287,7 +285,8 @@ private:
     const Hooks hooks;
     mutable std::mutex mutex;
     std::vector<Page> pages;
-    std::vector<Late> late;
+    /// The pages with late set.
+    std::vector<u64> late;
     u64 owed_pages{};
     u64 completed{};
     u32 landings{};

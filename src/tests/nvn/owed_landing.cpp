@@ -157,6 +157,31 @@ TEST_CASE("NVN owed landing: a released or remapped pool hands over its pages",
     REQUIRE_FALSE(rig.owed->Trailing());
 }
 
+TEST_CASE("NVN owed landing: a big pool refused in flight gets all of it later",
+          "[nvn][owed_landing]") {
+    constexpr u64 Size = u64{64} << 20;
+    u64 copied = 0;
+    OwedLanding owed{Size, OwedLanding::Hooks{
+                               .copy = [&](u64 begin, u64 end) { copied += end - begin; },
+                               .arm = [](u64, u64) {},
+                               .disarm = [](u64, u64) {},
+                           }};
+    Ranges land;
+    owed.Land(0, Size, 1, [](u64) { return true; }, land);
+    REQUIRE(land.empty());
+    REQUIRE(owed.Refuse() == std::pair{true, Size});
+    REQUIRE(copied == Size);
+    // The next submission writes the pages again, so they stay late until it is done.
+    owed.Follow(0, Size, 2);
+    copied = 0;
+    REQUIRE(owed.Complete(1) == Size / Page);
+    REQUIRE(copied == Size);
+    REQUIRE(owed.Trailing());
+    REQUIRE(owed.Complete(2) == Size / Page);
+    REQUIRE_FALSE(owed.Trailing());
+    REQUIRE(owed.Complete(3) == 0);
+}
+
 TEST_CASE("NVN owed landing: nothing is copied once the memory is gone", "[nvn][owed_landing]") {
     Rig rig;
     OwedIndex index;
