@@ -1092,6 +1092,7 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/input_use.cpp
         nvn/lifecycle.cpp
         nvn/line_guard.cpp
+        nvn/linear_takeover.cpp
         nvn/mirror_copy.cpp
         nvn/mirror_protect.cpp
         nvn/pass_state.cpp

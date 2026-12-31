@@ -1734,7 +1734,7 @@ struct Context::Impl {
     bool DownscaleNow(Storage& s);
     void RecordScaleBlit(vk::CommandBuffer cmd, Storage& native, bool to_scaled) const;
     void FlushTextureNow(CmdFlushTexture& command);
-    void ArmGpuTakeover(Storage& s);
+    void SignGpuTakeover(Storage& s);
     [[nodiscard]] bool GuestRewroteGpuImage(Storage& s, u64 begin, u64 end, const char*& how);
     void HintColdGuestSpan(const Pool& pool, u64 offset, u64 size) const;
 

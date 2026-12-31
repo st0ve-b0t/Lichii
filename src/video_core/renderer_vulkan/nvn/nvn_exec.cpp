@@ -2381,6 +2381,22 @@ u64 TakeoverTrackOf(Context::Impl& impl, Pool& pool) {
     return pool.takeover_track;
 }
 
+/// From here on the page tracker tells of guest writes to the memory of a GPU-written image.
+bool ArmTakeover(Context::Impl& impl, const Storage& s) {
+    Pool* const pool = CpuReadablePoolOf(impl, s);
+    VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
+    if (pool == nullptr || memory == nullptr) {
+        return false;
+    }
+    const u64 track = TakeoverTrackOf(impl, *pool);
+    if (track == 0) {
+        return false;
+    }
+    memory->Arm(track, pool->address + s.pool_offset,
+                (std::min)(s.layout.size, pool->size - s.pool_offset));
+    return true;
+}
+
 std::optional<u64> GuestSignatureOf(Context::Impl& impl, const Storage& s) {
     const Pool* const found = CpuReadablePoolOf(impl, s);
     if (found == nullptr) {
@@ -2595,11 +2611,11 @@ void Recorder::NoteGpuWrite(Storage& s) {
     if (linear_wb) {
         s.gpu_guest_sig = 0;
         s.gpu_guest_sig_valid = false;
-        s.gpu_takeover_armed = false;
         s.linear_writeback_seq = flight.seq;
         std::shared_ptr<Storage> owner = s.shared_from_this();
         NoteTouched(owner);
         if (linear_writeback_set.insert(&s).second) {
+            s.gpu_takeover_armed = ArmTakeover(impl, s);
             linear_writebacks.push_back(std::move(owner));
         }
     } else if (s.origin != StorageOrigin::Gpu) {
@@ -2607,14 +2623,7 @@ void Recorder::NoteGpuWrite(Storage& s) {
         s.gpu_guest_sig = signature.value_or(0);
         s.gpu_guest_sig_valid = signature.has_value();
         s.gpu_takeover_armed = false;
-        if (Pool* const pool = CpuReadablePoolOf(impl, s)) {
-            VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
-            if (const u64 track = TakeoverTrackOf(impl, *pool); track != 0 && memory != nullptr) {
-                memory->Arm(track, pool->address + s.pool_offset,
-                            (std::min)(s.layout.size, pool->size - s.pool_offset));
-                s.gpu_takeover_armed = true;
-            }
-        }
+        s.gpu_takeover_armed = ArmTakeover(impl, s);
     }
     s.origin = StorageOrigin::Gpu;
     s.gpu_levels = gpu_levels;
