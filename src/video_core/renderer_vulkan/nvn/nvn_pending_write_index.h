@@ -5,7 +5,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <bitset>
 #include <cstddef>
@@ -164,8 +163,16 @@ public:
     [[nodiscard]] bool TestAndSet(u64 begin, u64 end) noexcept {
         const u64 block = (begin >> WordBlock::SHIFT) + 1;
         const u64 mask = WordBlock::Mask(begin, end);
-        Entry& entry = entries[WordBlock::Slot(block, SLOTS)];
+        if (++asked > entries.size() * 8) {
+            asked = replaced = 0;
+        }
+        Entry& entry = entries[WordBlock::Slot(block, entries.size())];
         if (entry.block != block) {
+            if (entry.block != 0 && entries.size() < MAX_SLOTS && ++replaced > entries.size()) {
+                Reset(entries.size() * 2);
+                entries[WordBlock::Slot(block, entries.size())] = {block, mask};
+                return false;
+            }
             entry = {block, mask};
             return false;
         }
@@ -174,17 +181,31 @@ public:
         return covered;
     }
 
-    void Clear() noexcept {
-        entries.fill({});
+    void Clear() {
+        Reset(MIN_SLOTS);
+    }
+
+    [[nodiscard]] size_t Slots() const noexcept {
+        return entries.size();
     }
 
 private:
-    static constexpr u64 SLOTS = 4096;
+    static constexpr size_t MIN_SLOTS = 4096;
+    static constexpr size_t MAX_SLOTS = 65536;
     struct Entry {
         u64 block{};
         u64 mask{};
     };
-    std::array<Entry, SLOTS> entries{};
+
+    void Reset(size_t slots) {
+        entries.assign(slots, {});
+        asked = replaced = 0;
+    }
+
+    std::vector<Entry> entries = std::vector<Entry>(MIN_SLOTS);
+    /// Of the last asked, how many took the slot of another block: over one in eight, it grows.
+    size_t asked{};
+    size_t replaced{};
 };
 
 class SmallPendingWrites {

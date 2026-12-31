@@ -150,6 +150,36 @@ TEST_CASE("NVN written words: covered only after every word was noted", "[nvn]")
     CHECK(wrong == 0);
 }
 
+TEST_CASE("NVN written words: the table grows until it keeps what comes back", "[nvn]") {
+    using Vulkan::Nvn::WordBlock;
+    Vulkan::Nvn::WrittenWords words;
+    const size_t slots = words.Slots();
+    const auto round = [&](u64 blocks) {
+        u64 covered = 0;
+        for (u64 i = 0; i < blocks; ++i) {
+            const u64 begin = 0x40000000 + i * WordBlock::BYTES;
+            covered += words.TestAndSet(begin, begin + 8);
+        }
+        return covered;
+    };
+    CHECK(round(1000) == 0);
+    CHECK(round(1000) == 1000);
+    CHECK(words.Slots() == slots);
+    constexpr u64 BLOCKS = 12000;
+    for (u32 i = 0; i < 40; ++i) {
+        round(BLOCKS);
+    }
+    CHECK(words.Slots() > slots);
+    CHECK(round(BLOCKS) > BLOCKS / 4 * 3);
+    for (u32 i = 0; i < 4; ++i) {
+        round(1000000);
+    }
+    CHECK(words.Slots() == 65536);
+    words.Clear();
+    CHECK(words.Slots() == slots);
+    CHECK(round(1000) == 0);
+}
+
 TEST_CASE("NVN small pending writes: no live word is missed", "[nvn]") {
     using Vulkan::Nvn::WordBlock;
     Vulkan::Nvn::SmallPendingWrites writes;
