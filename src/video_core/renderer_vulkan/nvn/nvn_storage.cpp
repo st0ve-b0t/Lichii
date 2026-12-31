@@ -1604,6 +1604,7 @@ void Context::Impl::NotifyCpuWriteNow(u64 address, u64 size, bool host_write) {
     if (!pool.pending.load(std::memory_order_acquire) && !pool.mirror_pages.empty()) {
         const bool untrust = host_write || !flush_tracked;
         const u64 last = (std::min)(end, pool.size);
+        ++pool.mirror_stale_gen;
         for (u64 page = begin / Pool::MIRROR_PAGE; page * Pool::MIRROR_PAGE < last; ++page) {
             Pool::MirrorPage& mirror_page = pool.mirror_pages[static_cast<size_t>(page)];
             mirror_page.checked = 0;
