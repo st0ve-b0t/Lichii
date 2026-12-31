@@ -351,6 +351,10 @@ public:
         return count.load(std::memory_order_acquire) == 0;
     }
 
+    [[nodiscard]] size_t Size() const {
+        return count.load(std::memory_order_acquire);
+    }
+
     void HostAccess(u64 va, u64 size) const {
         ForEach(va, size, [](OwedLanding& owed, u64 begin, u64 end) {
             if (owed.Any()) {
