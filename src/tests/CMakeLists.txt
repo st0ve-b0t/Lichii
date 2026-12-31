@@ -1092,9 +1092,11 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/hle_texture.cpp
         nvn/hle_window.cpp
         nvn/input_use.cpp
+        nvn/landing_order.cpp
         nvn/lifecycle.cpp
         nvn/line_guard.cpp
         nvn/pass_state.cpp
+        nvn/owed_landing.cpp
         nvn/pending_write_index.cpp
         nvn/pipeline_cache.cpp
         nvn/pool_mirror.cpp

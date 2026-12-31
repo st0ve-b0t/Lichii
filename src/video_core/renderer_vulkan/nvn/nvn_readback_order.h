@@ -7,6 +7,7 @@
 #include <iterator>
 #include <map>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
@@ -95,6 +96,26 @@ inline void KeepLastWrites(std::vector<ReadbackWrite>& writes) {
         }
         i = static_cast<size_t>(last - kept.begin());
     }
+}
+
+/// Before KeepLastWrites. Nobody else has the memory of pools that alone accepts, so other pools'
+/// writes in between don't have to split up their ranges.
+template <typename Alone>
+void GroupWrites(std::vector<ReadbackWrite>& writes, Alone&& alone) {
+    std::unordered_map<u64, bool> known;
+    std::vector<ReadbackWrite> grouped;
+    std::vector<ReadbackWrite> ordered;
+    grouped.reserve(writes.size());
+    for (const ReadbackWrite& write : writes) {
+        const auto [it, first] = known.try_emplace(write.pool);
+        if (first) {
+            it->second = alone(write.pool);
+        }
+        (it->second ? grouped : ordered).push_back(write);
+    }
+    std::ranges::stable_sort(grouped, {}, &ReadbackWrite::pool);
+    grouped.insert(grouped.end(), ordered.begin(), ordered.end());
+    writes = std::move(grouped);
 }
 
 } // namespace Vulkan::Nvn

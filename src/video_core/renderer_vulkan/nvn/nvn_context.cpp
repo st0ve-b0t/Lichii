@@ -717,6 +717,8 @@ Context::Impl::~Impl() {
     if (replay_thread.joinable()) {
         replay_thread.join();
     }
+    // The mirrors go away, and so does the guest. Its threads can still run into traps.
+    owed_index->DropAll();
     DropDebugCapture();
     try {
         streams.Clear();
@@ -1829,6 +1831,10 @@ void Context::Impl::CompleteMain() {
         const size_t landing_reports = flight->counters ? flight->counters->timestamps.size() : 0;
         mark_landing(0);
         flight->line_merges.clear();
+        // Before the CPU's own landings and reports, which are newer than the mirrors.
+        for (const auto& owed : flight->owed) {
+            owed->Complete(flight->seq);
+        }
         mark_landing(1);
 
         if (!flight->readbacks.empty() && !device_lost.load(std::memory_order_acquire)) {
@@ -2276,6 +2282,9 @@ void Context::SetTitleId(u64 title_id, const std::array<u8, 32>& build_id) {
 
 void Context::SetGuestMemory(VC::GuestMemory* memory) {
     impl->guest.store(memory, std::memory_order_seq_cst);
+    if (memory == nullptr) {
+        impl->owed_index->DropAll();
+    }
     while (impl->background_guest_reads.load(std::memory_order_seq_cst) != 0) {
         std::this_thread::yield();
     }

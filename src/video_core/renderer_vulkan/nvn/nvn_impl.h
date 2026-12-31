@@ -59,6 +59,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_guest_landing.h"
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
 #include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
+#include "video_core/renderer_vulkan/nvn/nvn_owed_landing.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pending_write_index.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pool_mirror.h"
 #include "video_core/renderer_vulkan/nvn/nvn_screenshot.h"
@@ -224,6 +225,18 @@ struct Pool {
         return (mirror_trusted_bits[last_word] & last_mask) == last_mask;
     }
     u64 mirror_track{};
+    /// Where the guest's bytes are in its memory's backing, for pools that the GPU lands.
+    std::vector<BackingPages::Range> backing_ranges;
+    /// Another pool has, or had, some of these pages.
+    bool shares_backing{false};
+    std::shared_ptr<OwedLanding> owed;
+    bool owed_tried{false};
+    /// Before the emulator accesses guest memory through host, which goes past the traps.
+    void HostAccess(u64 offset, u64 length) const {
+        if (owed && owed->Any()) {
+            owed->Touch(offset, offset + length, false);
+        }
+    }
     bool mirror_track_tried{false};
     std::vector<u64> mirror_armed_bits;
     bool raw_written_through{false};
@@ -522,6 +535,7 @@ struct InFlight {
     std::vector<vk::Buffer> staging;
     vk::Buffer download;
     std::vector<Readback> readbacks;
+    std::vector<std::shared_ptr<OwedLanding>> owed;
     std::vector<std::shared_ptr<Pool>> dirty_pools;
     std::vector<VkCommandBuffer> command_buffers;
     std::vector<std::shared_ptr<void>> keepalive;
@@ -769,6 +783,16 @@ struct Context::Impl {
     /// Where pools are mirrors because the driver refused guest memory.
     std::optional<GuestLanding> guest_landing;
     CpuLandings cpu_landings;
+    /// Whether the CPU can map all of the graphics memory, so mirrors can stay readable.
+    [[nodiscard]] bool OwedLandingsSupported() const;
+    [[nodiscard]] vk::Buffer CreateMirrorBuffer(const Pool& pool);
+    [[nodiscard]] std::vector<BackingPages::Range> BackingRangesOf(VC::GuestMemory& memory,
+                                                                   const Pool& pool) const;
+    void NotePoolBacking(Pool& pool);
+    void ReleaseOwedLandings(Pool& pool);
+    std::shared_ptr<OwedIndex> owed_index{std::make_shared<OwedIndex>()};
+    VC::GuestMemory* owed_hooked{};
+    BackingPages backing_pages;
     [[nodiscard]] bool HostImportEnabled() const noexcept {
         return options.allow_host_import && importer && importer->Available() &&
                !host_import_disabled.load(std::memory_order_acquire);
