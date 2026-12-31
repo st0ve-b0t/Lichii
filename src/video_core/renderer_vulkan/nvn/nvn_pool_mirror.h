@@ -101,6 +101,9 @@ public:
     static constexpr u8 QUIET_HASHES = 5;
     /// Test build: EDEN_NX2_NVN_DRAWS_AB switches this.
     static inline bool enabled = true;
+    /// Test build: also in pools that shaders write to through raw pointers, which flashes.
+    static inline bool raw_pools = false;
+    static inline u64 in_raw_pools{}, elsewhere{};
 
     [[nodiscard]] bool Hot() const noexcept {
         return quiet_left != 0;

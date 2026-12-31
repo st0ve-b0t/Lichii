@@ -50,6 +50,15 @@ SaveCopy& Copy() {
 }
 std::mutex copy_mutex;
 
+/// A screenshot as it came from the renderer, BGRA.
+struct Colours {
+    std::vector<u8> bgra;
+    u32 width{};
+    u32 height{};
+    bool invert_y{};
+};
+using SharedColours = std::shared_ptr<const Colours>;
+
 /// EDEN_NX2_AUTOPILOT_FLASHES=1: counts pictures that differ from those around them, by NVN mode.
 class Flashes {
 public:
@@ -58,7 +67,7 @@ public:
         return on;
     }
 
-    void See(const Picture& picture) {
+    void See(const Picture& picture, SharedColours colours) {
         if (!On()) {
             return;
         }
@@ -66,7 +75,8 @@ public:
         if (!seen.empty() && mode != seen.back().mode) {
             Report();
         }
-        seen.push_back({picture, mode, g_nx2_present_count.load(std::memory_order_relaxed)});
+        seen.push_back({picture, mode, g_nx2_present_count.load(std::memory_order_relaxed),
+                        std::move(colours)});
         if (seen.size() < Window) {
             return;
         }
@@ -89,6 +99,7 @@ private:
         Picture picture;
         u32 mode;
         u64 present;
+        SharedColours colours;
     };
     struct Count {
         u64 judged{};
@@ -120,7 +131,40 @@ private:
                 Say(fmt::format("FLASH at present {} in mode {}: differs by {:.1f}",
                                 middle.present, middle.mode, away));
             }
+            if (count.flashes <= 24) {
+                Save(middle);
+            }
         }
+    }
+
+    /// Three pictures below each other: the one before, the flash, the one after.
+    void Save(const Seen& middle) const {
+        static const char* const folder = std::getenv("EDEN_NX2_AUTOPILOT_FLASH_DIR");
+        if (folder == nullptr) {
+            return;
+        }
+        std::string rgb;
+        u32 width{}, height{};
+        for (size_t at = Window / 2 - 1; at <= Window / 2 + 1; ++at) {
+            const SharedColours& c = seen[at].colours;
+            if (!c || c->bgra.size() < size_t{c->width} * c->height * 4) {
+                return;
+            }
+            width = c->width;
+            height += c->height;
+            for (u32 y = 0; y < c->height; ++y) {
+                const u32 row = c->invert_y ? c->height - 1 - y : y;
+                const u8* pixel = c->bgra.data() + size_t{row} * c->width * 4;
+                for (u32 x = 0; x < c->width; ++x, pixel += 4) {
+                    rgb.push_back(static_cast<char>(pixel[2]));
+                    rgb.push_back(static_cast<char>(pixel[1]));
+                    rgb.push_back(static_cast<char>(pixel[0]));
+                }
+            }
+        }
+        std::ofstream file{fmt::format("{}/flash-m{}-{}.ppm", folder, middle.mode, middle.present),
+                           std::ios::binary};
+        file << fmt::format("P6\n{} {}\n255\n", width, height) << rgb;
     }
 
     std::deque<Seen> seen;
@@ -137,6 +181,10 @@ public:
         std::optional<Picture> picture;
         if (shot && shot->done.load(std::memory_order_acquire)) {
             picture = Shrink(shot->pixels, layout.width, layout.height, shot->invert_y);
+            if (Flashes::On()) {
+                last = std::make_shared<const Colours>(Colours{
+                    std::move(shot->pixels), layout.width, layout.height, shot->invert_y});
+            }
             shot.reset();
         }
         const auto now = Clock::now();
@@ -158,7 +206,13 @@ public:
         return picture;
     }
 
+    /// The whole screenshot behind the last picture, if flashes are counted.
+    const SharedColours& Last() const {
+        return last;
+    }
+
 private:
+    SharedColours last;
     struct Shot {
         std::vector<u8> pixels;
         bool invert_y{};
@@ -369,7 +423,7 @@ struct Service::Impl {
         while (!stop.stop_requested()) {
             const Moment moment = Look(camera);
             if (moment.picture) {
-                flashes.See(*moment.picture);
+                flashes.See(*moment.picture, camera.Last());
             }
             if (auto* const now = Controller(); now != controller) {
                 if (controller != nullptr) {
@@ -411,7 +465,7 @@ struct Service::Impl {
         auto told = Clock::now();
         while (Flashes::On() && !stop.stop_requested()) {
             if (const auto picture = camera.Poll()) {
-                flashes.See(*picture);
+                flashes.See(*picture, camera.Last());
             }
             if (Clock::now() - told >= 30s) {
                 told = Clock::now();

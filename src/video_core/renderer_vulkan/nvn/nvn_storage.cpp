@@ -247,6 +247,12 @@ bool Context::Impl::MirrorPageStaysUnarmed(Pool& pool, u64 index, u32 stamp) {
         return false;
     }
     Pool::MirrorPage& page = pool.mirror_pages[static_cast<size_t>(index)];
+    // Shaders write to such a pool without a note of where. Only a page that is trusted until the
+    // guest writes to it keeps what they wrote; hashing it again would upload the guest's old bytes.
+    if (pool.raw_mirror_enabled && !MirrorHeat::raw_pools) {
+        page.heat = {};
+        return false;
+    }
     if (!page.heat.Hot()) {
         const bool armed =
             (pool.mirror_armed_bits[static_cast<size_t>(index >> 6)] >> (index & 63) & 1) != 0;
@@ -255,6 +261,9 @@ bool Context::Impl::MirrorPageStaysUnarmed(Pool& pool, u64 index, u32 stamp) {
             return false;
         }
         page.heat.NoteRewrite();
+    }
+    if (page.heat.Hot()) {
+        ++(pool.raw_mirror_enabled ? MirrorHeat::in_raw_pools : MirrorHeat::elsewhere);
     }
     return page.heat.Hot();
 }

@@ -9736,8 +9736,13 @@ void Context::Impl::StepDrawsAb() {
     const auto set = [](u32 mode) {
         draws_ab = mode & 7;
         MirrorHeat::enabled = (mode & 8) != 0;
+        MirrorHeat::raw_pools = (mode & 64) != 0;
         Common::Autopilot::g_nvn_mode.store(mode, std::memory_order_relaxed);
     };
+    if (static u64 calls{}; ++calls % 1200 == 0) {
+        LOG_INFO(Render_Vulkan, "[nvn] hot pages so far: {} checks in pools with raw writes, {} elsewhere",
+                 MirrorHeat::in_raw_pools, MirrorHeat::elsewhere);
+    }
     constexpr u64 Settle = 40;
     if (frames <= Settle) {
         static const u32 fixed = [] {
