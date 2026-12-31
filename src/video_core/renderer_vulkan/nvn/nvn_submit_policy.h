@@ -33,6 +33,13 @@ namespace Vulkan::Nvn {
     return entries >= 4 && (submitted <= completed || submitted - completed <= 3);
 }
 
+/// The guest waits for a fence, so what comes before it shouldn't wait for the present. Not worth a
+/// submit of its own when no earlier submission has work in the batch.
+[[nodiscard]] constexpr bool SubmitAtGuestFence(bool mario_kart_world, bool enabled,
+                                                bool earlier_work) {
+    return mario_kart_world || (enabled && earlier_work);
+}
+
 [[nodiscard]] constexpr bool ReadyBatchDue(u64 age_us, u64 submitted, u64 completed,
                                              u64 first_us, u64 interval_us) {
     return age_us >= (submitted <= completed ? first_us : interval_us);

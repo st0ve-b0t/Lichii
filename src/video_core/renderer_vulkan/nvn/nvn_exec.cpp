@@ -8886,7 +8886,7 @@ void Recorder::Finish(std::span<const VkSemaphore> binary_signals) {
             if (earlier_work) {
                 impl.NoteGuestFence(flight.seq);
             }
-            if (impl.mario_kart_world) {
+            if (SubmitAtGuestFence(impl.mario_kart_world, NvnMode(512), earlier_work)) {
                 impl.FlushSubmitBatchAsync();
             }
         }
