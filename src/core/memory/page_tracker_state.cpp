@@ -386,6 +386,25 @@ void PageTrackerState::SetAccessCallback(u64 id, AccessCallback callback) {
         callback ? std::make_shared<const AccessCallback>(std::move(callback)) : nullptr;
 }
 
+void PageTrackerState::SetRemapCallback(u64 id, AccessCallback callback) {
+    Owner* const owner = Find(id);
+    if (owner == nullptr) {
+        return;
+    }
+    owner->remap_callback =
+        callback ? std::make_shared<const AccessCallback>(std::move(callback)) : nullptr;
+}
+
+void PageTrackerState::CollectRemapCallbacks(
+    u64 page_begin, u64 page_end,
+    std::vector<std::shared_ptr<const AccessCallback>>& callbacks) const {
+    ForEachOwner(page_begin, page_end, [&](const Owner& owner) {
+        if (owner.remap_callback) {
+            callbacks.push_back(owner.remap_callback);
+        }
+    });
+}
+
 void PageTrackerState::ArmAccess(u64 id, u64 page_begin, u64 page_end) {
     Owner* const owner = Find(id);
     if (owner == nullptr) {

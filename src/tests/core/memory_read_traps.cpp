@@ -315,3 +315,58 @@ TEST_CASE("Memory preserves armed hardware read traps and page protection across
     REQUIRE_FALSE(memory.IsReadTrapArmed(base + page_size, page_size));
     REQUIRE(memory.CanBridgeCachedProtection());
 }
+
+#ifdef LICHII_ENABLE_VTX_HLE
+TEST_CASE("PageTracker: reads past the traps and remaps reach their callbacks",
+          "[core][page_tracker]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    Kernel::KProcess process{system.Kernel()};
+    SCOPE_EXIT { system.Kernel().UnregisterKernelObject(&process); };
+    constexpr u64 base = 0x4000;
+    constexpr u64 page_size = Core::Memory::LICHII_PAGESIZE;
+    SetupProcessMemory(system, process, base, page_size * 2, 0x30000, true);
+    auto& memory = process.GetMemory();
+    auto& table = process.GetPageTable().GetImpl();
+    memory.EnablePageTracker();
+    auto& tracker = memory.PageTracker();
+    const u64 id = tracker.Register(base, page_size * 2);
+    u32 accesses{};
+    u32 remaps{};
+    tracker.SetAccessCallback(id, [&](u64, u64) {
+        ++accesses;
+        const u32 owed = 77;
+        memory.WriteBlockUntracked(base, &owed, sizeof(owed));
+    });
+    tracker.SetRemapCallback(id, [&](u64, u64) { ++remaps; });
+
+    u32 value{};
+    tracker.ArmAccessTrap(id, base, page_size);
+    memory.ReadBlockUntracked(base, &value, sizeof(value));
+    REQUIRE(accesses == 0);
+    memory.ReadBlockUnsafe(base, &value, sizeof(value));
+    REQUIRE(accesses == 1);
+    REQUIRE(value == 77);
+    REQUIRE_FALSE(tracker.AnyDirty(id, base, page_size));
+    tracker.ArmAccessTrap(id, base, page_size);
+    REQUIRE(memory.GetPointer(base) != nullptr);
+    REQUIRE(accesses == 2);
+    tracker.ArmAccessTrap(id, base, page_size);
+    REQUIRE(memory.GetSpan(base, page_size) != nullptr);
+    REQUIRE(accesses == 3);
+
+    REQUIRE(remaps == 0);
+    memory.ProtectRegion(table, base + page_size, page_size, Common::MemoryPermission::Read);
+    REQUIRE(remaps == 1);
+    memory.UnmapRegion(table, base + page_size, page_size, false);
+    REQUIRE(remaps == 2);
+    memory.MapMemoryRegion(table, base + page_size, page_size,
+                           Core::DramMemoryMap::Base + 0x40000,
+                           Common::MemoryPermission::ReadWrite, false);
+    REQUIRE(remaps == 3);
+    tracker.Unregister(id);
+    memory.UnmapRegion(table, base, page_size * 2, false);
+    REQUIRE(remaps == 3);
+}
+#endif

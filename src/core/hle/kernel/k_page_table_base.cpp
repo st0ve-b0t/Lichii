@@ -4167,6 +4167,8 @@ Result KPageTableBase::CopyMemoryFromHeapToHeap(
             dst_attr_mask | KMemoryAttribute::Uncached, dst_attr));
 
 #ifdef LICHII_ENABLE_VTX_HLE
+        // The copy reads through the linear mapping, past the traps of the source.
+        src_page_table.m_memory->PrepareHostWrite(GetInteger(src_addr), size);
         dst_page_table.m_memory->PrepareHostWrite(GetInteger(dst_addr), size);
         SCOPE_EXIT {
             dst_page_table.m_memory->NotifyHostWrite(GetInteger(dst_addr), size);
@@ -4306,6 +4308,8 @@ Result KPageTableBase::CopyMemoryFromHeapToHeapWithoutCheckDestination(
             src_attr_mask | KMemoryAttribute::Uncached, src_attr));
 
 #ifdef LICHII_ENABLE_VTX_HLE
+        // The copy reads through the linear mapping, past the traps of the source.
+        src_page_table.m_memory->PrepareHostWrite(GetInteger(src_addr), size);
         dst_page_table.m_memory->PrepareHostWrite(GetInteger(dst_addr), size);
         SCOPE_EXIT {
             dst_page_table.m_memory->NotifyHostWrite(GetInteger(dst_addr), size);

@@ -80,6 +80,9 @@ public:
     bool WatchWriteMask(u64 id, std::shared_ptr<std::atomic<u64>> mask, u64 bit);
 
     void SetAccessCallback(u64 id, AccessCallback callback);
+    void SetRemapCallback(u64 id, AccessCallback callback);
+    void CollectRemapCallbacks(u64 page_begin, u64 page_end,
+                               std::vector<std::shared_ptr<const AccessCallback>>& callbacks) const;
     void ArmAccess(u64 id, u64 page_begin, u64 page_end);
     void DisarmAccess(u64 id, u64 page_begin, u64 page_end);
     bool CollectAccessHits(u64 page_begin, u64 page_end, std::vector<AccessHit>& hits) const;
@@ -113,6 +116,7 @@ private:
         }
         ReadTraps access;
         std::shared_ptr<const AccessCallback> callback;
+        std::shared_ptr<const AccessCallback> remap_callback;
     };
 
     class RunEmitter {

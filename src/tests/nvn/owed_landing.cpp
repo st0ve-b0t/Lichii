@@ -1,0 +1,329 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <thread>
+#include <vector>
+
+#include "video_core/renderer_vulkan/nvn/nvn_owed_landing.h"
+
+#ifdef __linux__
+#include <csignal>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+using Vulkan::Nvn::BackingPages;
+using Vulkan::Nvn::OwedIndex;
+using Vulkan::Nvn::OwedLanding;
+
+namespace {
+
+constexpr u64 Page = OwedLanding::PageSize;
+
+/// A pool with one value per page.
+struct Rig {
+    static constexpr u64 Pages = 64;
+    std::vector<int> mirror = std::vector<int>(Pages);
+    std::vector<int> guest = std::vector<int>(Pages);
+    std::vector<bool> trapped = std::vector<bool>(Pages);
+    std::shared_ptr<OwedLanding> owed = std::make_shared<OwedLanding>(
+        Pages * Page, OwedLanding::Hooks{
+                          .copy =
+                              [this](u64 begin, u64 end) {
+                                  for (u64 i = begin / Page; i * Page < end; ++i) {
+                                      guest[i] = mirror[i];
+                                  }
+                              },
+                          .arm = [this](u64 begin, u64 end) { Trap(begin, end, true); },
+                          .disarm = [this](u64 begin, u64 end) { Trap(begin, end, false); },
+                      });
+
+    void Trap(u64 begin, u64 end, bool on) {
+        for (u64 i = begin / Page; i * Page < end; ++i) {
+            trapped[i] = on;
+        }
+    }
+    std::vector<OwedLanding::Range> Land(u64 first, u64 last, u64 seq, bool may_owe = true) {
+        std::vector<OwedLanding::Range> land;
+        owed->Land(first * Page, last * Page, seq, [&](u64) { return may_owe; }, land);
+        return land;
+    }
+    int Read(u64 page) {
+        if (trapped[page]) {
+            owed->Touch(page * Page, (page + 1) * Page, true);
+            trapped[page] = false;
+        }
+        return guest[page];
+    }
+};
+
+using Ranges = std::vector<OwedLanding::Range>;
+
+} // namespace
+
+TEST_CASE("NVN owed landing: only touched pages land", "[nvn][owed_landing]") {
+    Rig rig;
+    REQUIRE(rig.Land(0, 8, 1).empty());
+    rig.mirror[3] = 7;
+    rig.owed->Complete(1);
+    REQUIRE(rig.guest[3] == 0);
+    REQUIRE(rig.Read(3) == 7);
+    REQUIRE(rig.Land(0, 8, 2) == Ranges{{3 * Page, 4 * Page}});
+    REQUIRE(rig.owed->OwedPages() == 7);
+    REQUIRE(rig.Land(8, 10, 2, false) == Ranges{{8 * Page, 10 * Page}});
+}
+
+TEST_CASE("NVN owed landing: a page touched in flight gets each submission's data",
+          "[nvn][owed_landing]") {
+    Rig rig;
+    rig.Land(0, 1, 1);
+    rig.Land(0, 1, 2);
+    REQUIRE(rig.Read(0) == 0);
+    // Submission 1 is done, and the guest may look. Submission 2 comes later.
+    rig.mirror[0] = 1;
+    REQUIRE(rig.owed->Complete(1) == 1);
+    REQUIRE(rig.guest[0] == 1);
+    // The GPU lands submission 3, but a copy that was under way could have undone that.
+    REQUIRE(rig.Land(0, 1, 3).size() == 1);
+    rig.mirror[0] = 2;
+    rig.owed->Complete(2);
+    REQUIRE(rig.guest[0] == 2);
+    rig.mirror[0] = 3;
+    rig.owed->Complete(3);
+    REQUIRE(rig.guest[0] == 3);
+    REQUIRE(rig.owed->Complete(4) == 0);
+}
+
+TEST_CASE("NVN owed landing: what the guest writes stays", "[nvn][owed_landing]") {
+    Rig rig;
+    rig.mirror[2] = 5;
+    rig.Land(2, 3, 1);
+    rig.owed->Complete(1);
+    REQUIRE(rig.Read(2) == 5);
+    rig.guest[2] = 9;
+    rig.owed->Touch(2 * Page, 3 * Page, false);
+    rig.owed->Complete(2);
+    rig.owed->Refuse();
+    REQUIRE(rig.guest[2] == 9);
+}
+
+TEST_CASE("NVN owed landing: parts of pages don't bring the whole page later",
+          "[nvn][owed_landing]") {
+    Rig rig;
+    rig.mirror[0] = 1;
+    rig.Land(0, 2, 1);
+    std::vector<u64> waiting;
+    SECTION("after the submission that wrote the page") {
+        rig.owed->Complete(1);
+        rig.owed->Settle(0, Page / 2, waiting);
+        REQUIRE(waiting.empty());
+    }
+    SECTION("before it") {
+        rig.owed->Settle(0, Page / 2, waiting);
+        REQUIRE(waiting == std::vector<u64>{0});
+        rig.owed->Complete(1);
+    }
+    REQUIRE(rig.guest[0] == 1);
+    REQUIRE(rig.owed->OwedPages() == 1);
+    // Written by the guest next to what submission 2 writes.
+    rig.guest[0] = 4;
+    rig.Read(0);
+    rig.owed->Complete(2);
+    REQUIRE(rig.guest[0] == 4);
+}
+
+TEST_CASE("NVN owed landing: a released or remapped pool hands over its pages",
+          "[nvn][owed_landing]") {
+    Rig rig;
+    rig.mirror[0] = 1;
+    rig.Land(0, 1, 1);
+    rig.owed->Complete(1);
+    rig.Land(1, 2, 2);
+    const auto [first, bytes] = rig.owed->Refuse();
+    REQUIRE(first);
+    REQUIRE(bytes == 2 * Page);
+    REQUIRE(rig.guest[0] == 1);
+    REQUIRE(rig.owed->Trailing());
+    REQUIRE_FALSE(rig.owed->Refuse().first);
+    REQUIRE(rig.Land(0, 1, 3).size() == 1);
+    rig.mirror[1] = 2;
+    rig.owed->Complete(2);
+    REQUIRE(rig.guest[1] == 2);
+    REQUIRE_FALSE(rig.owed->Trailing());
+}
+
+TEST_CASE("NVN owed landing: nothing is copied once the memory is gone", "[nvn][owed_landing]") {
+    Rig rig;
+    OwedIndex index;
+    index.Add(0x10000, 0x10000 + Rig::Pages * Page, rig.owed);
+    rig.Land(0, 4, 1);
+    rig.Read(0);
+    index.DropAll();
+    rig.mirror.assign(Rig::Pages, 8);
+    rig.owed->Complete(1);
+    rig.Read(1);
+    rig.owed->Refuse();
+    REQUIRE(rig.guest[0] == 0);
+    REQUIRE(rig.guest[1] == 0);
+}
+
+TEST_CASE("NVN owed landing: the emulator's own accesses find the pool", "[nvn][owed_landing]") {
+    Rig rig;
+    OwedIndex index;
+    index.HostAccess(0x10000, 1);
+    index.Add(0x10000, 0x10000 + Rig::Pages * Page, rig.owed);
+    rig.mirror.assign(Rig::Pages, 3);
+    rig.Land(0, 8, 1);
+    rig.owed->Complete(1);
+    index.HostAccess(0x10000 + 2 * Page - 1, 2);
+    REQUIRE(rig.guest[0] == 0);
+    REQUIRE(rig.guest[1] == 3);
+    REQUIRE(rig.guest[2] == 3);
+    REQUIRE(rig.guest[3] == 0);
+    // They don't make the page land every time.
+    REQUIRE(rig.Land(1, 2, 2).empty());
+    index.Remove(rig.owed.get());
+    REQUIRE(index.Empty());
+}
+
+TEST_CASE("NVN owed landing: pages of two pools are known", "[nvn][owed_landing]") {
+    BackingPages pages;
+    const std::vector<BackingPages::Range> a{{0, 2 * Page}, {8 * Page, 9 * Page}};
+    const std::vector<BackingPages::Range> b{{8 * Page + 16, 12 * Page}};
+    REQUIRE_FALSE(pages.Add(a));
+    REQUIRE(pages.Add(b));
+    REQUIRE(BackingPages::Overlap(a, b));
+    REQUIRE(pages.Shared(8 * Page));
+    REQUIRE_FALSE(pages.Shared(9 * Page));
+    pages.Remove(a);
+    REQUIRE_FALSE(pages.Shared(8 * Page));
+}
+
+#ifdef __linux__
+namespace {
+
+/// Guest memory with two views, as in the emulator: traps are in the guest's, and copies go to the
+/// other one.
+struct Mapping {
+    static constexpr u64 Pages = 16;
+    static constexpr u64 Size = Pages * Page;
+    static inline Mapping* current{};
+    u8* view{};
+    u8* backing{};
+    std::vector<u8> mirror = std::vector<u8>(Size);
+    std::unique_ptr<OwedLanding> owed;
+    struct sigaction before {};
+
+    Mapping() {
+        const int file = memfd_create("owed", 0);
+        REQUIRE(ftruncate(file, Size) == 0);
+        const auto map = [file] {
+            return static_cast<u8*>(
+                mmap(nullptr, Size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0));
+        };
+        view = map();
+        backing = map();
+        close(file);
+        owed = std::make_unique<OwedLanding>(
+            Size, OwedLanding::Hooks{
+                      .copy = [this](u64 begin,
+                                     u64 end) { std::memcpy(backing + begin, &mirror[begin], end - begin); },
+                      .arm = [this](u64 begin,
+                                    u64 end) { mprotect(view + begin, end - begin, PROT_NONE); },
+                      .disarm =
+                          [this](u64 begin, u64 end) {
+                              mprotect(view + begin, end - begin, PROT_READ | PROT_WRITE);
+                          },
+                  });
+        current = this;
+        struct sigaction action {};
+        action.sa_flags = SA_SIGINFO | SA_NODEFER;
+        action.sa_sigaction = [](int, siginfo_t* info, void*) {
+            const u64 at = static_cast<u64>(static_cast<u8*>(info->si_addr) - current->view);
+            if (at >= Size) {
+                std::abort();
+            }
+            const u64 page = at / Page * Page;
+            current->owed->Touch(page, page + Page, true);
+            mprotect(current->view + page, Page, PROT_READ | PROT_WRITE);
+        };
+        sigaction(SIGSEGV, &action, &before);
+    }
+    ~Mapping() {
+        sigaction(SIGSEGV, &before, nullptr);
+        munmap(view, Size);
+        munmap(backing, Size);
+    }
+    void Submit(u64 seq, u8 value) {
+        std::vector<OwedLanding::Range> land;
+        owed->Land(0, Size, seq, [](u64) { return true; }, land);
+        std::memset(mirror.data(), value, Size);
+        owed->Complete(seq);
+        for (const auto& [begin, end] : land) {
+            std::memcpy(backing + begin, &mirror[begin], end - begin);
+        }
+    }
+};
+
+u8 Load(const u8* at) {
+    return *static_cast<const volatile u8*>(at);
+}
+
+} // namespace
+
+TEST_CASE("NVN owed landing: a write to a trapped page keeps the rest of the GPU's data",
+          "[nvn][owed_landing]") {
+    if (sysconf(_SC_PAGESIZE) != static_cast<long>(Page)) {
+        SKIP("Needs host pages of 4 KiB");
+    }
+    Mapping map;
+    map.Submit(1, 5);
+    REQUIRE(map.backing[3 * Page] == 0);
+    *static_cast<volatile u8*>(map.view + 3 * Page + 7) = 9;
+    REQUIRE(Load(map.view + 3 * Page + 6) == 5);
+    REQUIRE(Load(map.view + 3 * Page + 7) == 9);
+    map.owed->Refuse();
+    REQUIRE(Load(map.view + 3 * Page + 7) == 9);
+    REQUIRE(Load(map.view + 5 * Page) == 5);
+}
+
+TEST_CASE("NVN owed landing: two threads fault on the same pages", "[nvn][owed_landing]") {
+    if (sysconf(_SC_PAGESIZE) != static_cast<long>(Page)) {
+        SKIP("Needs host pages of 4 KiB");
+    }
+    std::atomic<u32> wrong{};
+    for (u32 round = 0; round < 200; ++round) {
+        Mapping map;
+        map.Submit(1, static_cast<u8>(round + 1));
+        std::atomic<u32> ready{};
+        const auto guest = [&](u64 byte) {
+            ready.fetch_add(1);
+            while (ready.load() != 2) {
+            }
+            for (u64 page = 0; page < Mapping::Pages; ++page) {
+                u8* const at = map.view + page * Page + byte;
+                if (Load(at) != static_cast<u8>(round + 1)) {
+                    wrong.fetch_add(1);
+                }
+                *static_cast<volatile u8*>(at) = static_cast<u8>(byte);
+                if (Load(at) != static_cast<u8>(byte)) {
+                    wrong.fetch_add(1);
+                }
+            }
+        };
+        std::thread first{guest, 1};
+        std::thread second{guest, 2};
+        first.join();
+        second.join();
+        for (u64 page = 0; page < Mapping::Pages; ++page) {
+            wrong.fetch_add(map.backing[page * Page + 1] != 1 || map.backing[page * Page + 2] != 2);
+        }
+    }
+    REQUIRE(wrong.load() == 0);
+}
+#endif

@@ -33,6 +33,9 @@ public:
     bool WatchWriteMask(u64 id, std::shared_ptr<std::atomic<u64>> mask, u64 bit);
 
     void SetAccessCallback(u64 id, AccessCallback callback);
+    /// Called before a mapping or its permissions change in the owner's range, without locks of the
+    /// tracker, and before a device gets to see that memory.
+    void SetRemapCallback(u64 id, AccessCallback callback);
     void ArmAccessTrap(u64 id, u64 va, u64 size);
     void DisarmAccessTrap(u64 id, u64 va, u64 size);
 

@@ -717,6 +717,8 @@ Context::Impl::~Impl() {
     if (replay_thread.joinable()) {
         replay_thread.join();
     }
+    // The mirrors go away, and so does the guest. Its threads can still run into traps.
+    owed_index->DropAll();
     DropDebugCapture();
     try {
         streams.Clear();
@@ -855,6 +857,7 @@ Context::Impl::~Impl() {
         gpu_profiler.reset();
     }
     queues.clear();
+    guest_landing.reset();
     importer.reset();
     present_scratch = {};
     mirror_merge_stats = {};
@@ -1164,6 +1167,7 @@ void Context::Impl::Dispatch(Command& command) {
                              "[nvn] host import rejected for shared guest RAM ({}, {}); "
                              "disabling host import and backing CPU pools on demand",
                              probe_error, static_cast<int>(probe_result));
+                    impl.guest_landing.emplace(impl.device, impl.vma.get());
                 }
             }
             impl.draw_resources->OpenCache(c.title_id, c.build_id);
@@ -1827,16 +1831,25 @@ void Context::Impl::CompleteMain() {
         const size_t landing_reports = flight->counters ? flight->counters->timestamps.size() : 0;
         mark_landing(0);
         flight->line_merges.clear();
+        // Before the CPU's own landings and reports, which are newer than the mirrors.
+        for (const auto& owed : flight->owed) {
+            owed_stats->late_pages.fetch_add(owed->Complete(flight->seq),
+                                             std::memory_order_relaxed);
+        }
         mark_landing(1);
 
-        if (flight->download && !flight->readbacks.empty() &&
-            !device_lost.load(std::memory_order_acquire)) {
-            flight->download.Invalidate();
-            const std::span<const u8> mapped = flight->download.Mapped();
+        if (!flight->readbacks.empty() && !device_lost.load(std::memory_order_acquire)) {
+            std::span<const u8> mapped;
+            if (flight->download) {
+                flight->download.Invalidate();
+                mapped = flight->download.Mapped();
+            }
             VC::GuestMemory* memory = guest.load(std::memory_order_acquire);
             for (const InFlight::Readback& readback : flight->readbacks) {
                 const u8* source = mapped.data() + readback.download_offset;
-                if (readback.row_count > 0 && readback.row_bytes > 0) {
+                if (readback.landed_by_gpu) {
+                    // The GPU copied it to guest memory at the end of the submission.
+                } else if (readback.row_count > 0 && readback.row_bytes > 0) {
                     for (u32 row = 0; row < readback.row_count; ++row) {
                         const u64 rel = static_cast<u64>(row) * readback.row_stride;
                         const u64 len = (std::min)(readback.row_bytes, readback.size - rel);
@@ -1872,6 +1885,7 @@ void Context::Impl::CompleteMain() {
             counters_engine->Complete(flight->counters.get(), flight->gpu_spans.get(),
                                       guest.load(std::memory_order_acquire), report_clock);
         }
+        cpu_landings.Forget(flight->seq);
         mark_landing(3);
         if (flight->is_present) {
             constexpr u64 SLOW_FRAME_NS = 16'666'667;
@@ -2270,6 +2284,9 @@ void Context::SetTitleId(u64 title_id, const std::array<u8, 32>& build_id) {
 
 void Context::SetGuestMemory(VC::GuestMemory* memory) {
     impl->guest.store(memory, std::memory_order_seq_cst);
+    if (memory == nullptr) {
+        impl->owed_index->DropAll();
+    }
     while (impl->background_guest_reads.load(std::memory_order_seq_cst) != 0) {
         std::this_thread::yield();
     }

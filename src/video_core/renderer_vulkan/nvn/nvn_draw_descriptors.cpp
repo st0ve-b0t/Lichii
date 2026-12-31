@@ -394,6 +394,7 @@ BufferBinding DrawContext::ResolveStorageBinding(const VC::DescriptorBinding& bi
                     const u64 at = cached.ref.pool_offset + offset;
                     if (!pool.pending.load(std::memory_order_acquire) && pool.host &&
                         at + sizeof(words) <= pool.size) {
+                        pool.HostAccess(at, sizeof(words));
                         std::memcpy(words.data(), pool.host + at, sizeof(words));
                         if (host && impl.pending_inline) {
                             impl.ApplyPendingInlineWrites(address, reinterpret_cast<u8*>(words.data()),

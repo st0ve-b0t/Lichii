@@ -100,6 +100,134 @@ vk::Buffer Context::Impl::CreateHostBuffer(VkDeviceSize size, VkBufferUsageFlags
         usage_hint, kind);
 }
 
+namespace {
+constexpr VkMemoryPropertyFlags MappedMirrorFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+}
+
+int Context::Impl::OwedLandingsMode() {
+    static const int mode = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_OWED_LANDINGS");
+        return value != nullptr && *value != '\0' ? std::atoi(value) : 1;
+    }();
+    return mode;
+}
+
+bool Context::Impl::OwedLandingsSupported() const {
+#if defined(ARCHITECTURE_x86_64)
+    if (!guest_landing || OwedLandingsMode() == 0) {
+        return false;
+    }
+    const VkPhysicalDeviceMemoryProperties* properties{};
+    vmaGetMemoryProperties(vma.get(), &properties);
+    // A small window into graphics memory has to stay free for uploads.
+    VkDeviceSize largest = 0;
+    VkDeviceSize visible = 0;
+    for (u32 i = 0; i < properties->memoryTypeCount; ++i) {
+        const VkMemoryType& type = properties->memoryTypes[i];
+        const VkDeviceSize size = properties->memoryHeaps[type.heapIndex].size;
+        if ((type.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            largest = (std::max)(largest, size);
+            if ((type.propertyFlags & MappedMirrorFlags) == MappedMirrorFlags) {
+                visible = (std::max)(visible, size);
+            }
+        }
+    }
+    return visible != 0 && visible == largest;
+#else
+    return false;
+#endif
+}
+
+vk::Buffer Context::Impl::CreateMirrorBuffer(const Pool& pool) {
+    if ((pool.flags & PoolFlag::CpuCached) != 0 && (pool.flags & PoolFlag::Physical) == 0 &&
+        pool.address % OwedLanding::PageSize == 0 && pool.size >= (u64{64} << 10) &&
+        pool.size <= (u64{64} << 20) && OwedLandingsSupported()) {
+        try {
+            vk::Buffer buffer = CreateHostBuffer(pool.size, pool_usage, MemoryUsage::Stream,
+                                                 AllocationKind::PoolBuffer);
+            const VkPhysicalDeviceMemoryProperties* properties{};
+            vmaGetMemoryProperties(vma.get(), &properties);
+            const VkMemoryPropertyFlags flags =
+                properties->memoryTypes[buffer.Location().memory_type].propertyFlags;
+            if ((flags & MappedMirrorFlags) == MappedMirrorFlags && buffer.IsHostVisible()) {
+                return buffer;
+            }
+        } catch (const vk::Exception& exception) {
+            if (exception.GetResult() == VK_ERROR_DEVICE_LOST) {
+                throw;
+            }
+        }
+    }
+    return CreateHostBuffer(pool.size, pool_usage, MemoryUsage::DeviceLocal,
+                            AllocationKind::PoolBuffer);
+}
+
+std::vector<BackingPages::Range> Context::Impl::BackingRangesOf(VC::GuestMemory& memory,
+                                                                const Pool& pool) const {
+    std::vector<BackingPages::Range> ranges;
+    Common::HostMemory* const backing = memory.HostMemoryBacking();
+    if (backing == nullptr) {
+        return ranges;
+    }
+    const auto base = reinterpret_cast<uintptr_t>(backing->BackingBasePointer());
+    for (u64 at = 0; at < pool.size;) {
+        const u64 va = pool.address + at;
+        const u64 length =
+            (std::min)(OwedLanding::PageSize - va % OwedLanding::PageSize, pool.size - at);
+        if (const u8* const host = memory.RawPointer(va)) {
+            const u64 begin = reinterpret_cast<uintptr_t>(host) - base;
+            if (!ranges.empty() && ranges.back().second == begin) {
+                ranges.back().second += length;
+            } else {
+                ranges.emplace_back(begin, begin + length);
+            }
+        }
+        at += length;
+    }
+    return ranges;
+}
+
+void Context::Impl::NotePoolBacking(Pool& pool) {
+    VC::GuestMemory* const memory = guest.load(std::memory_order_acquire);
+    if (memory == nullptr || (pool.flags & (PoolFlag::Virtual | PoolFlag::CpuNoAccess)) != 0 ||
+        !OwedLandingsSupported()) {
+        return;
+    }
+    pool.backing_ranges = BackingRangesOf(*memory, pool);
+    if (!backing_pages.Add(pool.backing_ranges)) {
+        return;
+    }
+    // Its accesses don't see the other pool's traps.
+    for (const auto& [serial, other] : pools) {
+        if (other.get() != &pool && other->owed &&
+            BackingPages::Overlap(other->backing_ranges, pool.backing_ranges)) {
+            RefuseOwed(*other->owed);
+        }
+    }
+}
+
+void Context::Impl::RefuseOwed(OwedLanding& owed) {
+    if (owed.Refuse().first) {
+        owed_stats->refused_pools.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void Context::Impl::ReleaseOwedLandings(Pool& pool) {
+    backing_pages.Remove(pool.backing_ranges);
+    if (!pool.owed) {
+        return;
+    }
+    // The guest can read the pool's memory after the pool is gone. What the GPU still writes comes
+    // with the submission, which keeps the mirror.
+    owed_stats->released_bytes.fetch_add(pool.owed->Refuse().second, std::memory_order_relaxed);
+    owed_index->Remove(pool.owed.get());
+    if (pool.owed->Trailing()) {
+        owed_trailing.emplace_back(pool.backing_ranges, pool.owed);
+    }
+}
+
 const u8* Context::Impl::GuestPointer(u64 address, u64 size) const {
     VC::GuestMemory* memory = guest.load(std::memory_order_acquire);
     if (!memory || size == 0) {
@@ -361,6 +489,7 @@ void Context::Impl::CreatePoolNow(const VC::PoolDesc& desc) {
         return;
     }
     pools_by_address[desc.guest_address] = pool;
+    NotePoolBacking(*pool);
 
     if (desc.flags & PoolFlag::Virtual) {
         pool->backing = Pool::Backing::Virtual;
@@ -558,8 +687,7 @@ void Context::Impl::EnsureBacking(Pool& pool) {
         std::scoped_lock lock{backing_mutex};
         if (!pool.buffer) {
             try {
-                pool.buffer = CreateHostBuffer(pool.size, pool_usage, MemoryUsage::DeviceLocal,
-                                               AllocationKind::PoolBuffer);
+                pool.buffer = CreateMirrorBuffer(pool);
                 pool.InitMirrorPages(
                     static_cast<size_t>((pool.size + Pool::MIRROR_PAGE - 1) / Pool::MIRROR_PAGE));
                 ++pool_generation;
@@ -758,8 +886,7 @@ void Context::Impl::BackPoolLocked(Pool& pool_ref) {
                 }
             }
             t = Clock::now();
-            pool->buffer = CreateHostBuffer(desc.size, pool_usage, MemoryUsage::DeviceLocal,
-                                            AllocationKind::PoolBuffer);
+            pool->buffer = CreateMirrorBuffer(*pool);
             ns_buffer = since(t);
             path = "mirror";
             pool->backing = Pool::Backing::Mirror;
@@ -1439,6 +1566,8 @@ void Context::Impl::DestroyNow(u64 serial) {
             }
             pool->takeover_track = 0;
         }
+        // While the traps are still there: until then the guest waits for what it gets here.
+        ReleaseOwedLandings(*pool);
         if (pool->mirror_track != 0) {
             if (VC::GuestMemory* const memory = guest.load(std::memory_order_acquire)) {
                 memory->Untrack(pool->mirror_track);
@@ -2219,6 +2348,7 @@ bool Context::Impl::PromoteRawMirrorPool(Pool& pool, u64 miss_address) {
                 } else {
                     const u64 page_begin = p * Pool::MIRROR_PAGE;
                     const u64 page_len = (std::min)(Pool::MIRROR_PAGE, pool.size - page_begin);
+                    pool.HostAccess(page_begin, page_len);
                     const u8* bytes = pool.host ? pool.host + page_begin
                                                 : GuestPointer(pool.address + page_begin, page_len);
                     if (bytes == nullptr) {

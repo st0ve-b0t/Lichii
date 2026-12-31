@@ -135,6 +135,11 @@ struct Memory::Impl {
         ASSERT_MSG((base & LICHII_PAGEMASK) == 0, "non-page aligned base: {:016X}", GetInteger(base));
         ASSERT_MSG(target >= DramMemoryMap::Base, "Out of bounds target: {:016X}",
                    GetInteger(target));
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (&page_table == current_page_table) {
+            PrepareRemap(GetInteger(base), size);
+        }
+#endif
 #ifdef HAS_NATIVE_PAGE_PROTECTION
         std::unique_lock lock{nce_page_mutex, std::defer_lock};
         if (nce_pages) {
@@ -174,6 +179,11 @@ struct Memory::Impl {
                      bool separate_heap) {
         ASSERT_MSG((size & LICHII_PAGEMASK) == 0, "non-page aligned size: {:016X}", size);
         ASSERT_MSG((base & LICHII_PAGEMASK) == 0, "non-page aligned base: {:016X}", GetInteger(base));
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (&page_table == current_page_table) {
+            PrepareRemap(GetInteger(base), size);
+        }
+#endif
 #ifdef HAS_NATIVE_PAGE_PROTECTION
         std::unique_lock lock{nce_page_mutex, std::defer_lock};
         if (nce_pages) {
@@ -214,6 +224,11 @@ struct Memory::Impl {
                        Common::MemoryPermission perms) {
         ASSERT_MSG((size & LICHII_PAGEMASK) == 0, "non-page aligned size: {:016X}", size);
         ASSERT_MSG((vaddr & LICHII_PAGEMASK) == 0, "non-page aligned base: {:016X}", vaddr);
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (&page_table == current_page_table) {
+            PrepareRemap(vaddr, size);
+        }
+#endif
         map_generation.fetch_add(1, std::memory_order_release);
 
         if (!current_page_table->fastmem_arena
@@ -435,7 +450,8 @@ struct Memory::Impl {
         return user_accessible;
     }
 
-    bool ReadBlockImpl(const Common::ProcessAddress addr, void* buffer, const std::size_t size, bool unsafe) {
+    bool ReadBlockImpl(const Common::ProcessAddress addr, void* buffer, const std::size_t size, bool unsafe,
+                       [[maybe_unused]] bool untracked = false) {
         return WalkBlock(addr, size,
         [addr, size, &buffer](const std::size_t offset, const std::size_t copy_amount, const Common::ProcessAddress current_vaddr) {
             LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {})", GetInteger(current_vaddr), GetInteger(addr), size);
@@ -448,6 +464,11 @@ struct Memory::Impl {
             if (!unsafe) {
                 HandleRasterizerDownload(ptr, GetInteger(current_vaddr), copy_amount);
             }
+#ifdef LICHII_ENABLE_VTX_HLE
+            else if (!untracked) {
+                PrepareHostAccess(GetInteger(current_vaddr), copy_amount);
+            }
+#endif
             std::memcpy(reinterpret_cast<u8*>(buffer) + offset, ptr, copy_amount);
         });
     }
@@ -497,7 +518,7 @@ struct Memory::Impl {
                     std::memcpy(ptr, static_cast<const u8*>(buffer) + offset, copy_amount);
                     return;
                 }
-                PrepareHostWrite(GetInteger(current_vaddr), copy_amount);
+                PrepareHostAccess(GetInteger(current_vaddr), copy_amount);
 #endif
                 // The caches aren't told, but constant buffer data equal to memory must be.
                 mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
@@ -1619,7 +1640,23 @@ struct Memory::Impl {
     }
 
 #ifdef LICHII_ENABLE_VTX_HLE
-    void PrepareHostWrite(u64 vaddr, size_t size) {
+    /// Outside the tracker's lock: the callbacks copy memory and drop traps.
+    void PrepareRemap(u64 vaddr, u64 size) {
+        if (size == 0 || page_tracker_state.Empty()) [[likely]] {
+            return;
+        }
+        std::vector<std::shared_ptr<const PageTrackerState::AccessCallback>> callbacks;
+        {
+            const auto lk = LockPageTracker();
+            page_tracker_state.CollectRemapCallbacks(
+                vaddr >> LICHII_PAGEBITS, ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1, callbacks);
+        }
+        for (const auto& callback : callbacks) {
+            (*callback)(vaddr, size);
+        }
+    }
+
+    void PrepareHostAccess(u64 vaddr, size_t size) {
         if (page_tracker_state.HasAccessTraps()) {
             TrackerAccess(vaddr, size);
         }
@@ -2159,7 +2196,16 @@ bool Memory::IsValidVirtualAddressRange(Common::ProcessAddress base, u64 size) c
 }
 
 u8* Memory::GetPointer(Common::ProcessAddress vaddr) {
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (u8* const pointer = impl->GetPointer(vaddr)) {
+        // The caller goes past the traps. It can't say how far, so this covers the page.
+        impl->PrepareHostAccess(GetInteger(vaddr), 1);
+        return pointer;
+    }
+    return nullptr;
+#else
     return impl->GetPointer(vaddr);
+#endif
 }
 
 u8* Memory::GetPointerSilent(Common::ProcessAddress vaddr) {
@@ -2271,12 +2317,50 @@ bool Memory::ReadBlockUnsafe(const Common::ProcessAddress src_addr, void* dest_b
 }
 
 const u8* Memory::GetSpan(const VAddr src_addr, const std::size_t size) const {
-    return impl->GetSpan(src_addr, size);
+    const u8* const span = impl->GetSpan(src_addr, size);
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (span != nullptr) {
+        impl->PrepareHostAccess(src_addr, size);
+    }
+#endif
+    return span;
 }
 
 u8* Memory::GetSpan(const VAddr src_addr, const std::size_t size) {
+    u8* const span = impl->GetSpan(src_addr, size);
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (span != nullptr) {
+        impl->PrepareHostAccess(src_addr, size);
+    }
+#endif
+    return span;
+}
+
+#ifdef LICHII_ENABLE_VTX_HLE
+u8* Memory::GetSpanUntracked(const VAddr src_addr, const std::size_t size) {
     return impl->GetSpan(src_addr, size);
 }
+
+bool Memory::ReadBlockUntracked(const Common::ProcessAddress src_addr, void* dest_buffer,
+                                const std::size_t size) {
+    return impl->ReadBlockImpl(src_addr, dest_buffer, size, true, true);
+}
+
+void Memory::PrepareRemap(Common::ProcessAddress vaddr, u64 size) {
+    impl->PrepareRemap(GetInteger(vaddr), size);
+}
+
+bool Memory::SeenByDevice(Common::ProcessAddress vaddr, u64 size) {
+    const auto& device = impl->system.Host1x().MemoryManager();
+    for (u64 va = GetInteger(vaddr); va < GetInteger(vaddr) + size; va += LICHII_PAGESIZE) {
+        const u8* const pointer = impl->GetPointerSilent(va);
+        if (pointer != nullptr && device.HasDeviceAddress(pointer)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 bool Memory::WriteBlock(const Common::ProcessAddress dest_addr, const void* src_buffer,
                         const std::size_t size) {
@@ -2299,7 +2383,7 @@ void Memory::NotifyHostWrite(Common::ProcessAddress dest_addr, std::size_t size)
 }
 
 void Memory::PrepareHostWrite(Common::ProcessAddress dest_addr, size_t size) {
-    impl->PrepareHostWrite(GetInteger(dest_addr), size);
+    impl->PrepareHostAccess(GetInteger(dest_addr), size);
 }
 #endif
 bool Memory::CopyBlock(Common::ProcessAddress dest_addr, Common::ProcessAddress src_addr,
@@ -2495,6 +2579,11 @@ bool PageTracker::WatchWriteMask(u64 id, std::shared_ptr<std::atomic<u64>> mask,
 void PageTracker::SetAccessCallback(u64 id, AccessCallback callback) {
     const auto lk = impl.LockPageTracker();
     impl.page_tracker_state.SetAccessCallback(id, std::move(callback));
+}
+
+void PageTracker::SetRemapCallback(u64 id, AccessCallback callback) {
+    const auto lk = impl.LockPageTracker();
+    impl.page_tracker_state.SetRemapCallback(id, std::move(callback));
 }
 
 void PageTracker::ArmAccessTrap(u64 id, u64 va, u64 size) {

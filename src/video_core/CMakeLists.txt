@@ -857,6 +857,9 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_gpu_profile.h
         renderer_vulkan/nvn/nvn_gpu_writes.h
         renderer_vulkan/nvn/nvn_handle_storage_memo.h
+        renderer_vulkan/nvn/nvn_cpu_landings.h
+        renderer_vulkan/nvn/nvn_guest_landing.cpp
+        renderer_vulkan/nvn/nvn_guest_landing.h
         renderer_vulkan/nvn/nvn_host_import.cpp
         renderer_vulkan/nvn/nvn_host_import.h
         renderer_vulkan/nvn/nvn_impl.h
@@ -869,6 +872,7 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_movie_network.h
         renderer_vulkan/nvn/nvn_pass_state.h
         renderer_vulkan/nvn/nvn_pathdiff.cpp
+        renderer_vulkan/nvn/nvn_owed_landing.h
         renderer_vulkan/nvn/nvn_pending_write_index.h
         renderer_vulkan/nvn/nvn_pipeline_backlog.h
         renderer_vulkan/nvn/nvn_pipeline_cache.cpp

@@ -1092,6 +1092,8 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/lifecycle.cpp
         nvn/line_guard.cpp
         nvn/pass_state.cpp
+        nvn/cpu_landings.cpp
+        nvn/owed_landing.cpp
         nvn/pending_write_index.cpp
         nvn/pipeline_cache.cpp
         nvn/pool_mirror.cpp

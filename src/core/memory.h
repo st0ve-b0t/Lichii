@@ -548,6 +548,13 @@ public:
     [[nodiscard]] bool TryReadNormalPage(Common::ProcessAddress addr, void* dst, size_t size) const;
     bool WriteBlockUntracked(Common::ProcessAddress dest_addr, const void* src_buffer, size_t size);
     void PrepareHostWrite(Common::ProcessAddress dest_addr, size_t size);
+    /// Reads for a caller that has dealt with access traps itself.
+    [[nodiscard]] u8* GetSpanUntracked(VAddr src_addr, std::size_t size);
+    bool ReadBlockUntracked(Common::ProcessAddress src_addr, void* dest_buffer, std::size_t size);
+    /// Before memory gets another mapping, other permissions or a device address.
+    void PrepareRemap(Common::ProcessAddress vaddr, u64 size);
+    /// Whether an emulated device can reach any of it, past the page tracker.
+    [[nodiscard]] bool SeenByDevice(Common::ProcessAddress vaddr, u64 size);
     void NotifyHostWrite(Common::ProcessAddress dest_addr, size_t size);
 #endif
 
