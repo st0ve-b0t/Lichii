@@ -165,9 +165,16 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         /// aliased: its sparse blocks may share memory (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT).
         vk::Image CreateUnbackedImage(const VkImageCreateInfo &ci, bool aliased = false) const;
 
+        /// A sparse resident buffer with nothing bound and what its memory needs, or a null buffer
+        /// when the device can't make one.
+        vk::Buffer CreateUnbackedBuffer(const VkBufferCreateInfo &ci,
+                                        VkMemoryRequirements &requirements) const;
+
         /// Device memory to bind to part of a sparse resource. Null when there is none left.
+        /// allow_host: host memory will do then.
         VmaAllocation AllocateSparseMemory(const VkMemoryRequirements &requirements,
-                                           VkDeviceMemory &memory, VkDeviceSize &offset) const;
+                                           VkDeviceMemory &memory, VkDeviceSize &offset,
+                                           bool allow_host = false) const;
 
         void FreeSparseMemory(VmaAllocation allocation) const;
 

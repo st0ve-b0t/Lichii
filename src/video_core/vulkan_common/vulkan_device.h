@@ -558,6 +558,19 @@ public:
         return properties.driver.driverID;
     }
 
+    /// The queue that binds memory to sparse buffers, null without one. RADV has no sparse binding
+    /// on its graphics queue, only on a queue of its own. Guarded by the submit mutex like the
+    /// others, for vkDeviceWaitIdle.
+    const vk::Queue* GetSparseBufferQueue() const {
+        if (!features.features.sparseBinding || !features.features.sparseResidencyBuffer) {
+            return nullptr;
+        }
+        if (graphics_family_sparse_binding) {
+            return &graphics_queue;
+        }
+        return sparse_family ? &sparse_queue : nullptr;
+    }
+
     bool IsSparseBindingSupported() const {
         return features.features.sparseBinding && graphics_family_sparse_binding;
     }
@@ -1706,12 +1719,14 @@ private:
     vk::Device logical;          ///< Logical device.
     vk::Queue graphics_queue;    ///< Main graphics queue.
     vk::Queue present_queue;     ///< Main present queue.
+    vk::Queue sparse_queue;      ///< Only binds sparse memory, see GetSparseBufferQueue.
     vk::PipelineCache static_pipeline_cache;
     bool owns_static_pipeline_cache{};
     u32 instance_version{};      ///< Vulkan instance version.
     u32 graphics_family{};       ///< Main graphics queue family index.
     u32 present_family{};        ///< Main present queue family index.
     bool graphics_family_sparse_binding{};
+    std::optional<u32> sparse_family; ///< Family of sparse_queue.
 
     struct Extensions {
 #define EXTENSION(prefix, macro_name, var_name) bool var_name{};

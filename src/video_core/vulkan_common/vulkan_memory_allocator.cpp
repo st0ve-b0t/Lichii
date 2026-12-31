@@ -634,9 +634,37 @@ vk::Image MemoryAllocator::CreateUnbackedImage(const VkImageCreateInfo &ci, bool
     return vk::Image(sparse, ci.usage, *device.GetLogical(), allocator, VK_NULL_HANDLE, dld);
 }
 
+vk::Buffer MemoryAllocator::CreateUnbackedBuffer(const VkBufferCreateInfo &ci,
+                                                 VkMemoryRequirements &requirements) const {
+    if (device.GetSparseBufferQueue() == nullptr) {
+        return {};
+    }
+    const auto& dld = device.GetDispatchLoader();
+    VkBufferCreateInfo sparse_ci = ci;
+    sparse_ci.flags |= VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    VkBuffer sparse{};
+    if (dld.vkCreateBuffer(*device.GetLogical(), &sparse_ci, nullptr, &sparse) != VK_SUCCESS) {
+        return {};
+    }
+    vk::Buffer buffer{sparse, *device.GetLogical(), allocator, VK_NULL_HANDLE, {}, false, {}, dld};
+    const VkBufferMemoryRequirementsInfo2 info{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+        .pNext = nullptr,
+        .buffer = sparse,
+    };
+    VkMemoryRequirements2 queried{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        .pNext = nullptr,
+        .memoryRequirements = {},
+    };
+    dld.vkGetBufferMemoryRequirements2(*device.GetLogical(), &info, &queried);
+    requirements = queried.memoryRequirements;
+    return buffer;
+}
+
 VmaAllocation MemoryAllocator::AllocateSparseMemory(const VkMemoryRequirements &requirements,
-                                                   VkDeviceMemory &memory,
-                                                   VkDeviceSize &offset) const {
+                                                   VkDeviceMemory &memory, VkDeviceSize &offset,
+                                                   bool allow_host) const {
     const VmaAllocationCreateInfo alloc_ci{
         .flags = 0,
         .usage = VMA_MEMORY_USAGE_UNKNOWN,
@@ -668,7 +696,15 @@ VmaAllocation MemoryAllocator::AllocateSparseMemory(const VkMemoryRequirements &
             }
         }
     }
-    if (vmaAllocateMemory(allocator, &requirements, &alloc_ci, &allocation, &info) != VK_SUCCESS) {
+    VkResult result =
+        vmaAllocateMemory(allocator, &requirements, &alloc_ci, &allocation, &info);
+    if (result != VK_SUCCESS && allow_host) {
+        VmaAllocationCreateInfo any_ci = alloc_ci;
+        any_ci.requiredFlags = 0;
+        any_ci.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        result = vmaAllocateMemory(allocator, &requirements, &any_ci, &allocation, &info);
+    }
+    if (result != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
     memory = info.deviceMemory;
