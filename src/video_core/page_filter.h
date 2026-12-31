@@ -4,8 +4,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstring>
 #include <memory>
+#include <utility>
 
 #include "common/common_types.h"
 
@@ -119,8 +122,13 @@ public:
         return false;
     }
 
+#if defined(_MSC_VER)
+    __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+    [[gnu::always_inline]]
+#endif
     void Mark(u64 address, u64 size) noexcept {
-        if (size == 0) {
+        if (size == 0) [[unlikely]] {
             return;
         }
         const u64 first = address >> PageBits;
@@ -135,16 +143,40 @@ public:
             }
             return;
         }
+        MarkMultiPage(first, last);
+    }
+
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    [[gnu::noinline]]
+#endif
+    void MarkMultiPage(u64 first, u64 last) noexcept {
         if (last >= NumPages) [[unlikely]] {
             return;
         }
-        for (u64 page = first; page <= last;) {
-            const u64 bit = page & 63;
-            const u64 count = (std::min<u64>)(64 - bit, last - page + 1);
-            const u64 mask = (count == 64 ? ~u64{0} : (u64{1} << count) - 1) << bit;
-            words[page >> 6] |= mask;
-            page += count;
+        for (const auto& [r_first, r_last] : recent_ranges) {
+            if (first >= r_first && last <= r_last) [[likely]] {
+                return;
+            }
         }
+        const u64 first_word = first >> 6;
+        const u64 last_word = last >> 6;
+        if (first_word == last_word) {
+            const u64 bit = first & 63;
+            const u64 count = last - first + 1;
+            const u64 mask = (count == 64 ? ~u64{0} : (u64{1} << count) - 1) << bit;
+            words[first_word] |= mask;
+        } else {
+            words[first_word] |= ~u64{0} << (first & 63);
+            if (last_word > first_word + 1) {
+                std::memset(&words[first_word + 1], 0xFF,
+                            static_cast<size_t>(last_word - first_word - 1) * sizeof(u64));
+            }
+            const u64 tail_bits = (last & 63) + 1;
+            words[last_word] |= tail_bits == 64 ? ~u64{0} : (u64{1} << tail_bits) - 1;
+        }
+        recent_ranges[recent_cursor++ & (RecentRangeCount - 1)] = {first, last};
     }
 
     [[nodiscard]] bool MarkAdded(u64 address, u64 size) noexcept {
@@ -191,8 +223,13 @@ private:
     static constexpr u64 PageBits = 12;
     static constexpr u64 NumWords = (u64{1} << (36 - PageBits)) / 64; // 2 MiB of bits
     static constexpr u64 NumPages = NumWords * 64;
+    static constexpr size_t RecentRangeCount = 8;
     std::unique_ptr<u64[]> words;
     u64 last_marked_page{~u64{0}};
+    std::array<std::pair<u64, u64>, RecentRangeCount> recent_ranges{
+        std::pair<u64, u64>{~u64{0}, 0}, {~u64{0}, 0}, {~u64{0}, 0}, {~u64{0}, 0},
+        {~u64{0}, 0},                    {~u64{0}, 0}, {~u64{0}, 0}, {~u64{0}, 0}};
+    u32 recent_cursor{};
 };
 
 } // namespace VideoCommon

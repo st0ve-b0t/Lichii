@@ -8,15 +8,25 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <type_traits>
+#include <vector>
 #ifdef ARCHITECTURE_x86_64
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 #include "common/common_types.h"
 
 namespace VideoCommon {
+
+/// Bit flags carried in DeferredStreamUniform::device_addr when resolving deferred uniforms on
+/// GPURender. Ring offsets fit in the low 32 bits.
+inline constexpr u64 DEFERRED_INLINE_BIT = u64{1} << 63;
+inline constexpr u64 DEFERRED_REUSE_BIT = u64{1} << 62;
+inline constexpr u64 DEFERRED_SAVE_SLOT_BIT = u64{1} << 61;
+inline constexpr u64 DEFERRED_VERIFY_BIT = u64{1} << 60;
+inline constexpr u64 DEFERRED_RING_OFFSET_MASK = 0x7FFFFFFFULL;
 
 /// A clean, non-stream-written small uniform buffer bind deferred from GPUBack to GPURender.
 /// Carries only the 16-byte range descriptor (zero payload copy on GPUBack).
@@ -26,6 +36,65 @@ struct DeferredStreamUniform {
     u16 entry_index;
     u8 stage;
     u8 slot;
+};
+
+/// Inline-first list for deferred uniform binds: avoids out-of-line small_vector::emplace_back
+/// calls and keeps inline storage uninitialized on default construction.
+class DeferredUniformList {
+public:
+    static constexpr size_t InlineCapacity = 16;
+
+    DeferredUniformList() noexcept {}
+
+#if defined(_MSC_VER)
+    __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+    [[gnu::always_inline]]
+#endif
+    void push_back(const DeferredStreamUniform& item) {
+        if (!overflow && inline_count < InlineCapacity) [[likely]] {
+            inline_data[inline_count++] = item;
+            return;
+        }
+        PushSlow(item);
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        return overflow ? overflow->empty() : inline_count == 0;
+    }
+
+    void clear() noexcept {
+        inline_count = 0;
+        if (overflow) [[unlikely]] {
+            overflow->clear();
+        }
+    }
+
+    [[nodiscard]] std::span<const DeferredStreamUniform> Span() const noexcept {
+        if (overflow) [[unlikely]] {
+            return {overflow->data(), overflow->size()};
+        }
+        return {inline_data.data(), inline_count};
+    }
+
+private:
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    [[gnu::noinline]]
+#endif
+    void PushSlow(const DeferredStreamUniform& item) {
+        if (!overflow) {
+            overflow = std::make_unique<std::vector<DeferredStreamUniform>>();
+            overflow->reserve(InlineCapacity * 2);
+            overflow->assign(inline_data.data(), inline_data.data() + inline_count);
+        }
+        overflow->push_back(item);
+    }
+
+    u16 inline_count{};
+    std::unique_ptr<std::vector<DeferredStreamUniform>> overflow;
+    alignas(16) std::array<DeferredStreamUniform, InlineCapacity> inline_data;
 };
 
 /// What a buffer cache runtime offers for stream uniform reuse.
@@ -57,6 +126,7 @@ template <class Ref>
 class UniformStreamReuse {
 public:
     static constexpr u32 MaxBytes = 4096; // BufferCache's DEFAULT_SKIP_CACHE_SIZE
+    static constexpr u32 MaxLargeBytes = 16384; // BufferCache's MaxDeferredLarge
     static constexpr size_t NumStages = 5;
     static constexpr size_t NumSlots = 18; // Maxwell constant buffers per stage
     /// After this many binds in a row with other bytes than the slot's last, the slot's next
@@ -74,10 +144,27 @@ public:
         u64 cached_page{};
         const u8* cached_page_ptr{};
         u32 size{};        // 0: nothing streamed yet
+        u32 large_cap{};
         u16 misses{};      ///< Binds in a row whose bytes differed from the slot's last
         u16 direct{};      ///< Binds left that copy without comparing
         u16 direct_cap{DirectBinds};
+        std::unique_ptr<u8[]> large_bytes;
         std::array<u8, MaxBytes> bytes{};
+
+        [[nodiscard]] u8* EnsureBytesData(u32 needed) {
+            if (needed <= MaxBytes) [[likely]] {
+                return bytes.data();
+            }
+            if (large_cap < needed) {
+                large_bytes = std::make_unique<u8[]>(MaxLargeBytes);
+                large_cap = MaxLargeBytes;
+            }
+            return large_bytes.get();
+        }
+
+        [[nodiscard]] const u8* SavedBytesData() const noexcept {
+            return size <= MaxBytes ? bytes.data() : large_bytes.get();
+        }
     };
 
     void Reset() noexcept {
@@ -125,13 +212,23 @@ template <class DeviceMemory>
         if (page_off + size <= PageSize) [[likely]] {
             return device_memory.template GetPointer<u8>(device_addr);
         }
-        if (const u8* const p0 = device_memory.template GetPointer<u8>(device_addr)) {
-            const u64 first_chunk = PageSize - page_off;
-            if (size - first_chunk <= PageSize &&
-                device_memory.template GetPointer<u8>(device_addr + first_chunk) ==
-                    p0 + first_chunk) [[likely]] {
-                return p0;
+        if (size <= 4 * PageSize) [[likely]] {
+            if (const u8* const p0 = device_memory.template GetPointer<u8>(device_addr)) {
+                u64 offset = PageSize - page_off;
+                bool contiguous = true;
+                while (offset < size) {
+                    if (device_memory.template GetPointer<u8>(device_addr + offset) !=
+                        p0 + offset) {
+                        contiguous = false;
+                        break;
+                    }
+                    offset += PageSize;
+                }
+                if (contiguous) [[likely]] {
+                    return p0;
+                }
             }
+            return nullptr;
         }
     }
     if constexpr (requires { device_memory.GetSpan(device_addr, size); }) {
@@ -199,9 +296,16 @@ template <class DeviceMemory>
     return std::memcmp(a, b, size) == 0;
 }
 
-inline void SmallBytesCopy(u8* dst, const u8* src, u32 size) noexcept {
+#if defined(_MSC_VER)
+__forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+[[gnu::always_inline]] inline
+#else
+inline
+#endif
+void SmallBytesCopy(u8* dst, const u8* src, u32 size) noexcept {
 #ifdef ARCHITECTURE_x86_64
-    if (size <= 512) [[likely]] {
+    if (size <= 256) [[likely]] {
         if (size >= 32) [[likely]] {
             u32 off = 0;
             while (off + 32 < size) {

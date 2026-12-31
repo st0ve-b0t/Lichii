@@ -180,8 +180,13 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, DAddr dev_addr, size_t si
         page_table.ReserveRange(gpu_addr, size);
     }
     NotifyMappingChanges(gpu_addr, dev_addr, size, entry_type, false);
+    bool overwritten = entry_type != EntryType::Mapped;
     for (u64 offset{}; offset < size; offset += page_size) {
         const GPUVAddr current_gpu_addr = gpu_addr + offset;
+        if (!overwritten && (GetEntry(current_gpu_addr, false) == EntryType::Mapped ||
+                             GetEntry(current_gpu_addr, true) == EntryType::Mapped)) {
+            overwritten = true;
+        }
         SetEntry(current_gpu_addr, entry_type, false);
         if (entry_type == EntryType::Mapped) {
             const DAddr current_dev_addr = dev_addr + offset;
@@ -195,6 +200,9 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, DAddr dev_addr, size_t si
         kind_map.Map(gpu_addr, gpu_addr + size, kind);
     }
     UpdateContinuousRuns(gpu_addr, size);
+    if (overwritten) {
+        remap_serial.fetch_add(1, std::memory_order_release);
+    }
     map_serial.fetch_add(1, std::memory_order_release);
     return gpu_addr;
 }
@@ -209,8 +217,13 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, DAddr dev_addr, size_t
         return gpu_addr;
     }
     NotifyMappingChanges(gpu_addr, dev_addr, size, entry_type, true);
+    bool overwritten = entry_type != EntryType::Mapped;
     for (u64 offset{}; offset < size; offset += big_page_size) {
         const GPUVAddr current_gpu_addr = gpu_addr + offset;
+        if (!overwritten && (GetEntry(current_gpu_addr, true) == EntryType::Mapped ||
+                             HasMappedSmallPages(current_gpu_addr))) {
+            overwritten = true;
+        }
         SetEntry(current_gpu_addr, entry_type, true);
         if (entry_type == EntryType::Mapped) {
             const DAddr current_dev_addr = dev_addr + offset;
@@ -241,6 +254,9 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, DAddr dev_addr, size_t
         kind_map.Map(gpu_addr, gpu_addr + size, kind);
     }
     UpdateContinuousRuns(gpu_addr, size);
+    if (overwritten) {
+        remap_serial.fetch_add(1, std::memory_order_release);
+    }
     map_serial.fetch_add(1, std::memory_order_release);
     return gpu_addr;
 }

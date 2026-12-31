@@ -137,7 +137,8 @@ enum class AcquireCheck {
 // work after it, in the order the host GPU gets it. What the game can see at once must not
 // overtake it (GpuSplit::NoteAcquiredRelease).
 AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
-                               u64& release, bool resumed_poll = false) {
+                               u64& release, bool resumed_poll = false,
+                               bool* kick_fences = nullptr) {
     auto& split = VideoCommon::GpuSplit::Get();
     auto& stats = VideoCommon::g_acquire_stats;
     if (!split.Active() || !split.FrontMacros()) {
@@ -181,11 +182,16 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
             // without draining, using the 1 ms safety valve as WaitsToReach does.
             return AcquireCheck::NotMet;
         }
-        if (resumed_poll && why == VideoCommon::AcquireUnsettled::Fenced) {
+        if (why == VideoCommon::AcquireUnsettled::Fenced &&
+            (resumed_poll ||
+             (split.SoftReleasesEnabled() && current_word && !acquire.Matches(*current_word)))) {
             if (!fenced_ran) {
                 split.Publish();
             }
-            // Wait via the 1 ms valve and wake on Latched without draining newer work.
+            if (!resumed_poll && kick_fences != nullptr) {
+                *kick_fences = true;
+            }
+            // Wait via the valve and wake on Latched without draining newer work.
             return AcquireCheck::NotMet;
         }
         if (why == VideoCommon::AcquireUnsettled::Writes) {
@@ -653,7 +659,9 @@ void Puller::AcquireOrSuspend(DmaPusher& dma_pusher, GPUVAddr address, u32 value
     VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireChecks, 1);
     auto& stats = VideoCommon::g_acquire_stats;
     u64 release = 0;
-    const AcquireCheck without_drain = CheckWithoutDrain(dma_pusher, acquire, release);
+    bool kick_fences = false;
+    const AcquireCheck without_drain =
+        CheckWithoutDrain(dma_pusher, acquire, release, false, &kick_fences);
     if (without_drain == AcquireCheck::Met || without_drain == AcquireCheck::MetByQueued) {
         if (without_drain == AcquireCheck::MetByQueued) {
             // What the front reads after the acquire waits for the work sent before the
@@ -707,6 +715,12 @@ void Puller::AcquireOrSuspend(DmaPusher& dma_pusher, GPUVAddr address, u32 value
     }
     if (!skip_not_met_drain) {
         ReleaseFences(dma_pusher);
+    } else if (kick_fences) {
+        auto& split = VideoCommon::GpuSplit::Get();
+        (void)split.TakeReportWithoutFence();
+        OnBack([rasterizer = dma_pusher.rasterizer] { rasterizer->KickPendingFences(); },
+               FenceWrites);
+        split.Publish();
     } else {
         FenceReports(dma_pusher);
     }

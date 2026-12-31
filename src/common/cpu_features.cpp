@@ -328,7 +328,7 @@ s64 WallClock::GetGPUTick() const {
 s64 WallClock::GetUptime() const {
     if (!invariant)
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    return s64(Common::X64::FencedRDTSC());
+    return s64(Common::X64::OrderedRDTSC());
 }
 
 bool WallClock::IsNative() const {

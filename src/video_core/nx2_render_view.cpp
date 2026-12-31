@@ -224,7 +224,9 @@ void Apply(Maxwell3D& view, const Packet& packet) {
 }
 
 Writes::Writes(Maxwell3D& engine)
-    : view{std::make_unique<Maxwell3D>(engine.GetMemoryManager())}, hle_sent(HleWords.size()) {}
+    : view{std::make_unique<Maxwell3D>(engine.GetMemoryManager())} {
+    static_assert(HleWords.size() == std::tuple_size_v<decltype(hle_sent)>);
+}
 
 Writes::~Writes() {
     if (seeded) {

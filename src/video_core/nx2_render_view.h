@@ -253,7 +253,7 @@ private:
     Flags after;
     Flags consumed;
     EngineValues sent;
-    std::vector<u32> hle_sent;
+    std::array<u32, 7> hle_sent{};
     bool seeded{};
     bool key_words_written{true};
 };

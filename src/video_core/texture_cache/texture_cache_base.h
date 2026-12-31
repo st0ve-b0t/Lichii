@@ -715,6 +715,10 @@ public:
     /// Mark `[gpu_addr, gpu_addr + size)` as holding native-order bytes after a software DMA write.
     void MarkNativeOrderAt(GPUVAddr gpu_addr, size_t size);
 
+    /// Whether the running program uses hinted Maxwell GOB layout tracking (safe to call on any
+    /// thread without lending to GPURender).
+    [[nodiscard]] static bool UsesHintedMaxwellGobForCurrentProgram();
+
     [[nodiscard]] bool IsRescaling() const noexcept;
 
     [[nodiscard]] bool IsRescaling(const ImageViewBase& image_view) const noexcept;

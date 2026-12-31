@@ -1706,6 +1706,18 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
             std::memcpy(&vb1, static_cast<const u8*>(data) + 8, 8);
             return ((va0 ^ vb0) | (va1 ^ vb1)) == 0;
         }
+        if (bytes == 64) {
+            u64 diff = 0;
+            const auto* const a = single_page_ptr;
+            const auto* const b = static_cast<const u8*>(data);
+            for (u32 off = 0; off < 64; off += 8) {
+                u64 va, vb;
+                std::memcpy(&va, a + off, sizeof(u64));
+                std::memcpy(&vb, b + off, sizeof(u64));
+                diff |= va ^ vb;
+            }
+            return diff == 0;
+        }
         if (bytes <= 64 && (bytes & 3) == 0) [[likely]] {
             const auto* const a = single_page_ptr;
             const auto* const b = static_cast<const u8*>(data);
@@ -1728,6 +1740,14 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
                 }
             }
             return true;
+        }
+        if (bytes >= 8) {
+            u64 va, vb;
+            std::memcpy(&va, single_page_ptr, sizeof(u64));
+            std::memcpy(&vb, data, sizeof(u64));
+            if (va != vb) {
+                return false;
+            }
         }
         return std::memcmp(single_page_ptr, data, bytes) == 0;
     };
@@ -1759,6 +1779,8 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
             std::memcpy(single_page_ptr, data, 4);
         } else if (bytes == 16) {
             std::memcpy(single_page_ptr, data, 16);
+        } else if (bytes == 64) {
+            std::memcpy(single_page_ptr, data, 64);
         } else {
             std::memcpy(single_page_ptr, data, bytes);
         }
@@ -2850,7 +2872,8 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             if (ctx->fast_track) [[likely]] {
                 const auto flags = fs_ref.method_flags[address];
                 if (flags.fast_state) [[likely]] {
-                    if (fs_ref.regs[address] == value && fs_ref.shadow[address] == value) [[likely]] {
+                    if (fs_ref.regs[address] == value && fs_ref.shadow[address] == value)
+                        [[unlikely]] {
                         return true;
                     }
                     if (fs_ref.pending_instances != 0) [[unlikely]] {

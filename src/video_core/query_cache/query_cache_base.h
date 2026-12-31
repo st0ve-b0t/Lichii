@@ -139,6 +139,16 @@ public:
     /// EDEN_NX2_RENDER_QUERY_FLUSH_E: a report whose value is still to land, from before it is
     /// recorded until its operation wrote or discarded it.
     void NotePendingReport(DAddr addr) {
+        if ((addr & 15) == 0) [[likely]] {
+            const DAddr page = addr >> Core::DEVICE_PAGEBITS;
+            const u32 slot = static_cast<u32>((addr & Core::DEVICE_PAGEMASK) >> 4);
+            if (FastPendingPage* const fp = FindOrAddFastPendingPage(page)) [[likely]] {
+                pending_total.fetch_add(1, std::memory_order_release);
+                fp->total.fetch_add(1, std::memory_order_release);
+                fp->slot_counts[slot].fetch_add(1, std::memory_order_release);
+                return;
+            }
+        }
         std::scoped_lock lock{pending_reports_mutex};
         if (++pending_reports[addr] == 1) {
             const DAddr p0 = addr >> Core::DEVICE_PAGEBITS;
@@ -156,11 +166,26 @@ public:
             if (p1 != p0 || s1 != s0) {
                 add_slot(p1, s1);
             }
+            slow_pending_total.fetch_add(1, std::memory_order_release);
             pending_total.fetch_add(1, std::memory_order_release);
         }
     }
     /// False when no report was pending there (must not happen).
     bool NoteReportLanded(DAddr addr) {
+        if ((addr & 15) == 0) [[likely]] {
+            const DAddr page = addr >> Core::DEVICE_PAGEBITS;
+            const u32 slot = static_cast<u32>((addr & Core::DEVICE_PAGEMASK) >> 4);
+            if (FastPendingPage* const fp = FindFastPendingPage(page)) [[likely]] {
+                const u32 prev = fp->slot_counts[slot].fetch_sub(1, std::memory_order_acq_rel);
+                if (prev == 0) [[unlikely]] {
+                    fp->slot_counts[slot].fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+                fp->total.fetch_sub(1, std::memory_order_release);
+                pending_total.fetch_sub(1, std::memory_order_release);
+                return true;
+            }
+        }
         std::scoped_lock lock{pending_reports_mutex};
         const auto it = pending_reports.find(addr);
         if (it == pending_reports.end()) {
@@ -187,6 +212,7 @@ public:
             if (p1 != p0 || s1 != s0) {
                 remove_slot(p1, s1);
             }
+            slow_pending_total.fetch_sub(1, std::memory_order_release);
             pending_total.fetch_sub(1, std::memory_order_release);
         }
         return true;
@@ -200,6 +226,29 @@ public:
         const DAddr end = addr + size;
         const DAddr first_page = addr >> Core::DEVICE_PAGEBITS;
         const DAddr last_page = (end - 1) >> Core::DEVICE_PAGEBITS;
+        const u32 count = fast_pending_count.load(std::memory_order_acquire);
+        for (u32 i = 0; i < count; ++i) {
+            const FastPendingPage& fp = fast_pending_pages[i];
+            const DAddr page = fp.page.load(std::memory_order_relaxed);
+            if (page < first_page || page > last_page ||
+                fp.total.load(std::memory_order_acquire) == 0) {
+                continue;
+            }
+            const u32 lo = page == first_page ? static_cast<u32>(addr & Core::DEVICE_PAGEMASK) : 0U;
+            const u32 hi = page == last_page
+                               ? static_cast<u32>((end - 1) & Core::DEVICE_PAGEMASK)
+                               : static_cast<u32>(Core::DEVICE_PAGEMASK);
+            const u32 first_slot = lo >> 4;
+            const u32 last_slot = hi >> 4;
+            for (u32 s = first_slot; s <= last_slot; ++s) {
+                if (fp.slot_counts[s].load(std::memory_order_acquire) != 0) {
+                    return true;
+                }
+            }
+        }
+        if (slow_pending_total.load(std::memory_order_acquire) == 0) [[likely]] {
+            return false;
+        }
         const auto page_overlaps = [&](DAddr page, const PendingPage& entry) noexcept -> bool {
             const u32 lo = page == first_page ? static_cast<u32>(addr & Core::DEVICE_PAGEMASK) : 0U;
             const u32 hi = page == last_page
@@ -441,6 +490,46 @@ protected:
     // before WFI, so keep values independent of streamer-local query IDs.
     std::map<DAddr, u64> pending_timestamps;
     std::atomic_bool has_pending_timestamps{};
+    static constexpr u32 MaxFastPendingPages = 32;
+    struct FastPendingPage {
+        std::atomic<DAddr> page{~DAddr{0}};
+        std::atomic<u32> total{0};
+        std::array<std::atomic<u32>, 256> slot_counts{};
+    };
+    [[nodiscard]] FastPendingPage* FindFastPendingPage(DAddr page) noexcept {
+        const u32 count = fast_pending_count.load(std::memory_order_acquire);
+        for (u32 i = 0; i < count; ++i) {
+            if (fast_pending_pages[i].page.load(std::memory_order_relaxed) == page) [[likely]] {
+                return &fast_pending_pages[i];
+            }
+        }
+        return nullptr;
+    }
+    [[nodiscard]] FastPendingPage* FindOrAddFastPendingPage(DAddr page) {
+        if (FastPendingPage* const fp = FindFastPendingPage(page)) [[likely]] {
+            return fp;
+        }
+        if (fast_pending_count.load(std::memory_order_acquire) >= MaxFastPendingPages) {
+            return nullptr;
+        }
+        std::scoped_lock lock{pending_reports_mutex};
+        const u32 count = fast_pending_count.load(std::memory_order_relaxed);
+        for (u32 i = 0; i < count; ++i) {
+            if (fast_pending_pages[i].page.load(std::memory_order_relaxed) == page) {
+                return &fast_pending_pages[i];
+            }
+        }
+        if (count >= MaxFastPendingPages) {
+            return nullptr;
+        }
+        FastPendingPage& entry = fast_pending_pages[count];
+        entry.page.store(page, std::memory_order_relaxed);
+        fast_pending_count.store(count + 1, std::memory_order_release);
+        return &entry;
+    }
+    std::array<FastPendingPage, MaxFastPendingPages> fast_pending_pages{};
+    std::atomic<u32> fast_pending_count{0};
+    std::atomic<u32> slow_pending_total{0};
     struct PendingPage {
         std::array<u64, 4> mask{};
         std::array<u16, 256> slot_counts{};

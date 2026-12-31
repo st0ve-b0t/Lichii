@@ -879,6 +879,24 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
     auto& split = VideoCommon::GpuSplit::Get();
     const bool split_active = split.Active();
     const bool split_front_macros = split_active && split.FrontMacros();
+    const bool capture_active = VideoCommon::MmeCapture::active;
+    u32 cached_sub = ~0U;
+    Engines::Maxwell3D* cached_turing_m3d = nullptr;
+    const auto get_turing_m3d = [&](u32 sub) noexcept -> Engines::Maxwell3D* {
+        if (sub != cached_sub) [[unlikely]] {
+            cached_sub = sub;
+            cached_turing_m3d = nullptr;
+            if (subchannel_type[sub] == Engines::EngineTypes::Maxwell3D) {
+                if (auto* const engine = subchannels[sub]) {
+                    auto* const m3d = static_cast<Engines::Maxwell3D*>(engine);
+                    if (m3d->GetNativeMacroEngine().native_turing) {
+                        cached_turing_m3d = m3d;
+                    }
+                }
+            }
+        }
+        return cached_turing_m3d;
+    };
     size_t index = 0;
     std::optional<ParseScope> parse_scope;
     if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
@@ -898,20 +916,20 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                                 snapshot);
             }
             CallMultiMethod(&command_header.argument, max_write);
+            if (dma_state.method < non_puller_methods) [[unlikely]] {
+                cached_sub = ~0U;
+            }
             dma_state.method_count -= max_write;
             dma_state.is_last_call = true;
             index += max_write;
         } else if (dma_state.method_count) {
             if (!dma_state.non_incrementing && !dma_increment_once &&
                 dma_state.method >= non_puller_methods && semaphore_watch == 0) {
-                if (split_front_macros && !VideoCommon::MmeCapture::active &&
-                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
-                    if (auto* const subchannel = subchannels[dma_state.subchannel]) {
-                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
+                if (split_front_macros && !capture_active) {
+                    if (auto* const maxwell3d = get_turing_m3d(dma_state.subchannel)) [[likely]] {
                         const u32 batch = static_cast<u32>(
                             std::min<std::size_t>(dma_state.method_count, commands.size() - index));
-                        if (maxwell3d->GetNativeMacroEngine().native_turing &&
-                            dma_state.method + batch <= MacroRegistersStart) {
+                        if (dma_state.method + batch <= MacroRegistersStart) {
                             maxwell3d->FrontCallIncreasing(
                                 system, split, dma_state.method,
                                 reinterpret_cast<const u32*>(&commands[index]), batch,
@@ -965,6 +983,9 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                                 snapshot);
             }
             CallMethod(command_header.argument);
+            if (dma_state.method < non_puller_methods) [[unlikely]] {
+                cached_sub = ~0U;
+            }
             dma_state.method += !dma_state.non_incrementing ? 1 : 0;
             dma_state.non_incrementing |= dma_increment_once;
             dma_state.method_count--;
@@ -982,22 +1003,18 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                     index + 1 + count <= commands.size() &&
                     dma_state.method >= non_puller_methods &&
                     dma_state.method + count <= MacroRegistersStart && semaphore_watch == 0 &&
-                    !VideoCommon::MmeCapture::active &&
-                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
-                    if (auto* const engine = subchannels[dma_state.subchannel]) {
-                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
-                        if (maxwell3d->GetNativeMacroEngine().native_turing) [[likely]] {
-                            maxwell3d->FrontCallIncreasing(
-                                system, split, dma_state.method,
-                                reinterpret_cast<const u32*>(&commands[index + 1]), count, count);
-                            dma_state.dma_word_offset =
-                                u64((word_offset + index + count) * sizeof(u32));
-                            dma_state.is_last_call = true;
-                            dma_state.method += count;
-                            dma_state.method_count = 0;
-                            index += count + 1;
-                            continue;
-                        }
+                    !capture_active) {
+                    if (auto* const maxwell3d = get_turing_m3d(dma_state.subchannel)) [[likely]] {
+                        maxwell3d->FrontCallIncreasing(
+                            system, split, dma_state.method,
+                            reinterpret_cast<const u32*>(&commands[index + 1]), count, count);
+                        dma_state.dma_word_offset =
+                            u64((word_offset + index + count) * sizeof(u32));
+                        dma_state.is_last_call = true;
+                        dma_state.method += count;
+                        dma_state.method_count = 0;
+                        index += count + 1;
+                        continue;
                     }
                 }
                 break;
@@ -1010,21 +1027,17 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                 if (split_front_macros && count != 0 &&
                     index + 1 + count <= commands.size() &&
                     dma_state.method >= non_puller_methods && semaphore_watch == 0 &&
-                    !VideoCommon::MmeCapture::active &&
-                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
-                    if (auto* const engine = subchannels[dma_state.subchannel]) {
-                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
-                        if (maxwell3d->GetNativeMacroEngine().native_turing) [[likely]] {
-                            dma_state.dma_word_offset =
-                                u64((word_offset + index + 1) * sizeof(u32));
-                            maxwell3d->FrontCallMultiMethod(
-                                system, split, dma_state.method,
-                                reinterpret_cast<const u32*>(&commands[index + 1]), count, count);
-                            dma_state.method_count = 0;
-                            dma_state.is_last_call = true;
-                            index += count + 1;
-                            continue;
-                        }
+                    !capture_active) {
+                    if (auto* const maxwell3d = get_turing_m3d(dma_state.subchannel)) [[likely]] {
+                        dma_state.dma_word_offset =
+                            u64((word_offset + index + 1) * sizeof(u32));
+                        maxwell3d->FrontCallMultiMethod(
+                            system, split, dma_state.method,
+                            reinterpret_cast<const u32*>(&commands[index + 1]), count, count);
+                        dma_state.method_count = 0;
+                        dma_state.is_last_call = true;
+                        index += count + 1;
+                        continue;
                     }
                 }
                 break;
@@ -1033,28 +1046,27 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                 dma_state.method = command_header.method;
                 dma_state.subchannel = command_header.subchannel;
                 dma_state.dma_word_offset = u64(-s64(dma_state.dma_get)); // negate to set address as 0
-                if (split_front_macros && semaphore_watch == 0 && !VideoCommon::MmeCapture::active &&
-                    dma_state.method >= non_puller_methods &&
-                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
-                    if (auto* const engine = subchannels[dma_state.subchannel]) {
-                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
-                        if (maxwell3d->GetNativeMacroEngine().native_turing) [[likely]] {
-                            maxwell3d->FrontCallMethod(system, split, dma_state.method,
-                                                       command_header.arg_count,
-                                                       dma_state.is_last_call);
-                            dma_state.non_incrementing = true;
-                            dma_increment_once = false;
-                            index++;
-                            continue;
-                        }
+                if (split_front_macros && semaphore_watch == 0 && !capture_active &&
+                    dma_state.method >= non_puller_methods) {
+                    if (auto* const maxwell3d = get_turing_m3d(dma_state.subchannel)) [[likely]] {
+                        maxwell3d->FrontCallMethod(system, split, dma_state.method,
+                                                   command_header.arg_count,
+                                                   dma_state.is_last_call);
+                        dma_state.non_incrementing = true;
+                        dma_increment_once = false;
+                        index++;
+                        continue;
                     }
                 }
-                if (VideoCommon::MmeCapture::active) {
+                if (capture_active) {
                     const u32 argument = command_header.arg_count;
                     CaptureMmeWords({&argument, 1}, word_offset + index, source, snapshot,
                                     command_header.argument);
                 }
                 CallMethod(command_header.arg_count);
+                if (dma_state.method < non_puller_methods) [[unlikely]] {
+                    cached_sub = ~0U;
+                }
                 dma_state.non_incrementing = true;
                 dma_increment_once = false;
                 break;
@@ -1066,23 +1078,19 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                 if (split_front_macros && count != 0 &&
                     index + 1 + count <= commands.size() &&
                     dma_state.method >= MacroRegistersStart && semaphore_watch == 0 &&
-                    !VideoCommon::MmeCapture::active &&
-                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
-                    if (auto* const engine = subchannels[dma_state.subchannel]) {
-                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
-                        if (maxwell3d->GetNativeMacroEngine().native_turing) [[likely]] {
-                            maxwell3d->FrontCallMacroDirect(
-                                system, split, dma_state.method,
-                                reinterpret_cast<const u32*>(&commands[index + 1]), count);
-                            dma_state.dma_word_offset =
-                                u64((word_offset + index + count) * sizeof(u32));
-                            dma_state.method += 1;
-                            dma_state.non_incrementing = true;
-                            dma_state.method_count = 0;
-                            dma_state.is_last_call = true;
-                            index += count + 1;
-                            continue;
-                        }
+                    !capture_active) {
+                    if (auto* const maxwell3d = get_turing_m3d(dma_state.subchannel)) [[likely]] {
+                        maxwell3d->FrontCallMacroDirect(
+                            system, split, dma_state.method,
+                            reinterpret_cast<const u32*>(&commands[index + 1]), count);
+                        dma_state.dma_word_offset =
+                            u64((word_offset + index + count) * sizeof(u32));
+                        dma_state.method += 1;
+                        dma_state.non_incrementing = true;
+                        dma_state.method_count = 0;
+                        dma_state.is_last_call = true;
+                        index += count + 1;
+                        continue;
                     }
                 }
                 break;

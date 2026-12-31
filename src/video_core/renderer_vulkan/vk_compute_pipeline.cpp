@@ -1041,7 +1041,7 @@ bool ComputePipeline::ConfigureRender(BackHalf& half, const VideoCommon::Compute
     if (!half.stream_uniforms.empty()) {
         uniform_resolve_tick = scheduler.CurrentTick();
         buffer_runtime.ResolveDeferredUniforms(
-            half.channel_id | (size_t{1} << 62), half.stream_uniforms, half.entries,
+            half.channel_id | (size_t{1} << 62), half.stream_uniforms.Span(), half.entries,
             uses_descriptor_buffer, device_memory, buffer_runtime.RenderInlineSpan());
     }
     guest_descriptor_queue.AddEntries({half.entries.data(), half.entries.size()});

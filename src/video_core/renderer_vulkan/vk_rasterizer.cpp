@@ -5530,18 +5530,15 @@ void RasterizerVulkan::InvalidateCachedWrites(
     // Constant buffer data only streamed uniform buffers read needs no buffer cache work: those
     // pages stay CPU-modified, and uniform keeps learn of the write from the draw's fast draw
     // delta (BufferCache::ConstantDataReachesBuffers).
-    const auto reaches_buffers = [&](const std::pair<DAddr, std::size_t>& range) {
-        return !constant_buffer_data ||
-               buffer_cache.ConstantDataReachesBuffers(range.first, range.second);
-    };
-    if (std::ranges::any_of(sequences, reaches_buffers)) {
-        std::scoped_lock lock{buffer_cache.mutex};
-        boost::container::small_vector<std::pair<DAddr, std::size_t>, 16> applied;
-        for (const auto& range : sequences) {
-            if (reaches_buffers(range)) {
-                applied.push_back(range);
-            }
+    boost::container::small_vector<std::pair<DAddr, std::size_t>, 16> applied;
+    for (const auto& range : sequences) {
+        if (!constant_buffer_data ||
+            buffer_cache.ConstantDataReachesBuffers(range.first, range.second)) {
+            applied.push_back(range);
         }
+    }
+    if (!applied.empty()) {
+        std::scoped_lock lock{buffer_cache.mutex};
         // As OnCacheInvalidations: out of the GPU-written ranges first.
         buffer_cache.ClaimCpuWrites(applied);
         for (const auto& [addr, size] : applied) {
@@ -7286,6 +7283,20 @@ bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
 }
 
 bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {
+    if (VideoCommon::GpuSplit::LendsToRender()) {
+        if (const auto* const gpu_mem = buffer_cache.GpuMemory()) {
+            std::scoped_lock lock{buffer_cache.mutex};
+            const auto cpu_src = gpu_mem->GpuToCpuAddress(src_address);
+            const auto cpu_dest = gpu_mem->GpuToCpuAddress(dest_address);
+            if (!cpu_src || !cpu_dest ||
+                gpu_mem->MaxContinuousRange(src_address, amount) != amount ||
+                gpu_mem->MaxContinuousRange(dest_address, amount) != amount ||
+                (!buffer_cache.IsRegionRegistered(*cpu_src, amount) &&
+                 !buffer_cache.IsRegionRegistered(*cpu_dest, amount))) {
+                return false;
+            }
+        }
+    }
     RENDER_LEND_RESULT(BufferCopy(src_address, dest_address, amount))
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     buffer_cache.Nx2CollectListCopies(true);
@@ -7415,12 +7426,26 @@ bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,
 }
 
 bool AccelerateDMA::UsesMaxwellGobLayout(GPUVAddr address, size_t size) {
+    if (VideoCommon::GpuSplit::LendsToRender()) {
+        const auto* const gpu_mem = buffer_cache.GpuMemory();
+        if (gpu_mem != nullptr && (!gpu_mem->UsesNativeGobOrder() ||
+                                   !TextureCache::UsesHintedMaxwellGobForCurrentProgram())) {
+            return false;
+        }
+    }
     RENDER_LEND_RESULT(UsesMaxwellGobLayout(address, size))
     std::scoped_lock lock{texture_cache.mutex};
     return texture_cache.UsesMaxwellGobLayoutAt(address, size);
 }
 
 void AccelerateDMA::MarkNativeLayout(GPUVAddr address, size_t size) {
+    if (VideoCommon::GpuSplit::LendsToRender()) {
+        const auto* const gpu_mem = buffer_cache.GpuMemory();
+        if (gpu_mem != nullptr && (!gpu_mem->UsesNativeGobOrder() ||
+                                   !TextureCache::UsesHintedMaxwellGobForCurrentProgram())) {
+            return;
+        }
+    }
     RENDER_LEND(MarkNativeLayout(address, size))
     std::scoped_lock lock{texture_cache.mutex};
     texture_cache.MarkNativeOrderAt(address, size);

@@ -101,7 +101,7 @@ public:
         /// Buffer descriptor entries.
         boost::container::small_vector<DescriptorUpdateEntry, 16> entries;
         /// Deferred clean small compute uniform buffers resolved on GPURender.
-        boost::container::small_vector<VideoCommon::DeferredStreamUniform, 16> stream_uniforms;
+        VideoCommon::DeferredUniformList stream_uniforms;
         /// The buffer commands, played on GPURender as the dispatch's stamp.
         VideoCommon::CommandArena commands;
         size_t channel_id{};

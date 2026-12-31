@@ -370,8 +370,9 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
     auto& dirty{maxwell3d->dirty.flags};
     const u64 removals{removal_serial.load(std::memory_order_acquire)};
     const u64 map_serial{gpu_memory->HostPointerSerial()};
+    const u64 remap_serial{gpu_memory->RemapSerial()};
     const bool cache_valid =
-        removals == seen_removal_serial && map_serial == seen_map_serial &&
+        removals == seen_removal_serial && remap_serial == seen_remap_serial &&
         gpu_memory == seen_gpu_memory;
     if (!dirty[VideoCommon::Dirty::Shaders] && removals == seen_removal_serial &&
         (last_shaders_valid || map_serial == seen_map_serial)) {
@@ -386,6 +387,7 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
     }
     seen_removal_serial = removals;
     seen_map_serial = map_serial;
+    seen_remap_serial = remap_serial;
     seen_gpu_memory = gpu_memory;
     dirty[VideoCommon::Dirty::Shaders] = false;
 
@@ -416,7 +418,7 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
             ? (static_cast<u64>(shader_config.reserved[0] & 0xff) << 32) | shader_config.reserved[1]
             : base_addr + shader_config.offset};
         const size_t cache_idx =
-            static_cast<size_t>(((shader_addr >> 6) * 0x9E3779B97F4A7C15ULL) >> 54);
+            static_cast<size_t>(((shader_addr >> 6) * 0x9E3779B97F4A7C15ULL) >> 53);
         StageAddrEntry& cache_entry = stage_addr_cache[cache_idx];
         if (!cache_entry.info || cache_entry.gpu_addr != shader_addr) {
             const std::optional<VAddr> cpu_shader_addr{gpu_memory->GpuToCpuAddress(shader_addr)};

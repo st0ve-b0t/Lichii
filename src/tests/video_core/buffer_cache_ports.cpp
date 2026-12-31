@@ -598,7 +598,8 @@ struct BufferCacheTestAccess {
     }
     /// A draw or dispatch binds [address, address + size) of buffer `id`: its CPU-modified bytes
     /// are uploaded.
-    static void Upload(Cache& cache, BufferId id, DAddr address, u32 size) {
+    template <class C>
+    static void Upload(C& cache, BufferId id, DAddr address, u32 size) {
         (void)cache.SynchronizeBuffer(cache.slot_buffers[id], address, size);
     }
     /// GPU addresses resolve through `memory` (ObtainBuffer).
@@ -1919,28 +1920,51 @@ TEST_CASE("Uniform keep ends where the CPU may have synchronised and at memory m
           "[buffer_ports]") {
     KeepFixture f{nullptr};
     const VideoCommon::Nx2FastDraw::Delta unchanged{};
+
+    // Tracked-clean cached pages notify the buffer cache on guest CPU writes, so a fence or an
+    // unrelated mapping to unmapped GPU space keeps them; remapping an existing mapping ends them.
     f.Draw(nullptr);
     f.Draw(&unchanged);
     REQUIRE(f.Counts().kept == 1);
-
-    // A fence: the guest may have rewritten the buffer since without the caches seeing it.
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
-    f.UboBytes()[0x10] = 5;
-    f.Draw(&unchanged);
-    REQUIRE(f.Counts().kept == 1);
     f.Draw(&unchanged);
     REQUIRE(f.Counts().kept == 2);
-    // State changes between draws are no such point.
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register);
     f.Draw(&unchanged);
     REQUIRE(f.Counts().kept == 3);
-
     f.memory->Map(0x200000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
-    f.UboBytes()[0x20] = 6;
-    f.Draw(&unchanged);
-    REQUIRE(f.Counts().kept == 3);
     f.Draw(&unchanged);
     REQUIRE(f.Counts().kept == 4);
+    f.memory->Map(0x100000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+    f.UboBytes()[0x20] = 6;
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 4);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 5);
+
+    // An untracked page is not write-protected: after a fence the guest may have rewritten it
+    // without the caches seeing it, even if a later upload tracks the page before the next draw.
+    f.cache->WriteMemory(KeepFixture::Ubo, KeepFixture::UboSize);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 5);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 6);
+    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+    f.UboBytes()[0x10] = 5;
+    Access::Upload(*f.cache, f.id, KeepFixture::Ubo, KeepFixture::UboSize);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 6);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 7);
+}
+
+TEST_CASE("RemapSerial advances when a big page overrides a non-zero small page",
+          "[buffer_ports]") {
+    Fixture f;
+    f.memory->Map(0x201000, 0x21000, 0x1000, Tegra::PTEKind::PITCH, false);
+    const u64 before = f.memory->RemapSerial();
+    f.memory->Map(0x200000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+    REQUIRE(f.memory->RemapSerial() > before);
 }
 
 TEST_CASE("Uniform keep ends at DMA copies, DMA clears and inline uploads over the range",

@@ -258,6 +258,17 @@ public:
         return map_serial.load(std::memory_order_acquire);
     }
 
+    /// Changes only when an existing GPU mapping is unmapped, reserved, or overwritten (not when
+    /// fresh unmapped GPU virtual addresses are mapped for the first time).
+    [[nodiscard]] u64 RemapSerial() const {
+        return remap_serial.load(std::memory_order_acquire);
+    }
+
+    /// Changes whenever an existing GPU mapping is changed or host device memory translations move.
+    [[nodiscard]] u64 RemapHostSerial() const {
+        return RemapSerial() + memory.TranslationGeneration();
+    }
+
     /// Changes whenever this address space or the device memory behind it is mapped or unmapped:
     /// a host pointer GetPointer returned is only good while it stays the same.
     [[nodiscard]] u64 HostPointerSerial() const {
@@ -419,6 +430,7 @@ private:
     mutable std::mutex guard;
     /// Bumped after each page table change; readers keep their MappingSnapshot until then.
     alignas(64) std::atomic<u64> map_serial{};
+    std::atomic<u64> remap_serial{};
 
     struct ContinuousRun {
         GPUVAddr end;

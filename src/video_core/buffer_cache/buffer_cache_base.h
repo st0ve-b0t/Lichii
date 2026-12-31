@@ -440,7 +440,7 @@ public:
         if (!gpu_memory) {
             return std::nullopt;
         }
-        return LookupGpuPageDeviceFast(gpu_page, gpu_memory->MapSerial());
+        return LookupGpuPageDeviceFast(gpu_page, gpu_memory->RemapSerial());
     }
 
     [[nodiscard]] const u8* GetDevicePointer(DAddr device_addr) const noexcept {
@@ -554,6 +554,10 @@ public:
     [[nodiscard]] bool CleanSince(u64 saved_ext_serial, u64 saved_tracked_serial, DAddr addr,
                                   u64 size) const noexcept {
         return memory_tracker.CleanSince(saved_ext_serial, saved_tracked_serial, addr, size);
+    }
+
+    [[nodiscard]] bool IsRegionTrackedClean(DAddr device_addr, u64 size) const noexcept {
+        return memory_tracker.IsRegionTrackedClean(device_addr, size);
     }
 
     [[nodiscard]] u64 GpuDirtySerial() const noexcept {
@@ -671,8 +675,7 @@ public:
         return {b.device_addr, b.size};
     }
 
-    void SetDeferredUniformsOut(boost::container::small_vector<DeferredStreamUniform, 16>* out,
-                                bool allow_inline = false) noexcept {
+    void SetDeferredUniformsOut(DeferredUniformList* out, bool allow_inline = false) noexcept {
         deferred_uniforms_out = out;
         deferred_uniforms_allow_inline = allow_inline;
     }
@@ -1022,6 +1025,9 @@ public:
         u64 size{};
         u64 hash{};
         u64 creation_id{};
+        u64 ext_cpu_serial{};
+        u64 tracked_write_serial{};
+        bool verified_cached{};
     };
     Common::unordered_map<DAddr, NativeBankHash> native_indirect_hashes;
     u64 next_buffer_creation_id{1};
@@ -1404,7 +1410,7 @@ private:
         u64 tick{~u64{0}};
         bool valid{};
     } vertex_bind_fast_check{};
-    boost::container::small_vector<DeferredStreamUniform, 16>* deferred_uniforms_out{};
+    DeferredUniformList* deferred_uniforms_out{};
     bool deferred_uniforms_allow_inline{};
     std::array<std::array<TouchMemo, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> uniform_touches{};
     TouchMemo index_touch{};
@@ -1536,6 +1542,7 @@ private:
         u64 creation_id{};
         DAddr device_addr{};
         u32 size{};
+        bool shader_read_marked{};
     };
     std::array<CleanUploadMemo, 1024> clean_upload_memos{};
     /// Small 8-slot GPU page -> (device page, host ptr) cache for SSBO descriptor reads.
@@ -1628,6 +1635,22 @@ private:
                 }
             }
             keep.clean[stage] = clean;
+            keep.deferred[stage] &= clean;
+            keep.tracked_at_save[stage] &= clean;
+            keep.verified_tracked[stage] &= clean;
+        }
+        if (u32 c_clean = compute_uniform_keep.clean; c_clean != 0) {
+            for (u32 mask = c_clean; mask != 0; mask &= mask - 1) {
+                const u32 index = static_cast<u32>(std::countr_zero(mask));
+                const auto [begin, kept_size] = compute_uniform_keep.ranges[index];
+                if (device_addr < begin + kept_size && begin < write_end) {
+                    c_clean &= ~(1u << index);
+                }
+            }
+            compute_uniform_keep.clean = c_clean;
+            compute_uniform_keep.deferred &= c_clean;
+            compute_uniform_keep.tracked_at_save &= c_clean;
+            compute_uniform_keep.verified_tracked &= c_clean;
         }
     }
     /// EDEN_NX2_UBO_KEEP_VERIFY=1: binds what a keep would skip the original way and logs where
@@ -1639,12 +1662,22 @@ private:
     struct UniformKeep {
         /// Slots whose last stream allocation still holds what guest memory has at `ranges`.
         std::array<u32, NUM_STAGES> clean{};
+        /// Subset of `clean` whose kept bytes live in GPURender's deferred RenderUniformReuse.
+        std::array<u32, NUM_STAGES> deferred{};
+        /// Subset of `clean` whose range was already tracked-clean and cached before bytes were
+        /// saved (required to survive a sync serial change).
+        std::array<u32, NUM_STAGES> tracked_at_save{};
+        /// Subset of `clean` proven tracked-clean and cached at `(verified_ext_cpu_serial,
+        /// verified_tracked_write_serial)`.
+        std::array<u32, NUM_STAGES> verified_tracked{};
         std::array<std::array<std::pair<DAddr, u32>, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>
             ranges{};
         u64 draw_deletions{}; ///< buffer_deletions when the previous draw began
         u64 sync_serial{};    ///< Nx2FastDraw::SyncSerial then
-        u64 host_serial{};    ///< MemoryManager::HostPointerSerial then
-        /// gpu_memory then: another one's HostPointerSerial can be the same number
+        u64 host_serial{};    ///< MemoryManager::RemapHostSerial then
+        u64 verified_ext_cpu_serial{};
+        u64 verified_tracked_write_serial{};
+        /// gpu_memory then: another one's RemapHostSerial can be the same number
         const Tegra::MemoryManager* gpu_memory{};
         size_t channel_id{~size_t{0}};
         u64 kept{};
@@ -1652,6 +1685,29 @@ private:
         u64 verified{};
         u64 mismatches{};
     } uniform_keep;
+    struct ComputeUniformKeep {
+        u32 clean{};
+        u32 deferred{};
+        u32 tracked_at_save{};
+        u32 verified_tracked{};
+        std::array<std::pair<DAddr, u32>, NUM_COMPUTE_UNIFORM_BUFFERS> ranges{};
+        u64 deletions{};
+        u64 sync_serial{};
+        u64 host_serial{};
+        u64 cb_write_serial{};
+        u64 verified_ext_cpu_serial{};
+        u64 verified_tracked_write_serial{};
+        const Tegra::MemoryManager* gpu_memory{};
+        size_t channel_id{~size_t{0}};
+    } compute_uniform_keep;
+    struct UboBindFastMemo {
+        DAddr host_page{~DAddr{0}};
+        const u8* host_ptr{};
+        u64 host_serial{};
+        const Tegra::MemoryManager* host_mem{};
+        DAddr clean_gpu_page{~DAddr{0}};
+        u64 clean_gpu_gen{};
+    } ubo_fast_memo;
 
     struct EmptyUniformReuse {
         void Reset() noexcept {}

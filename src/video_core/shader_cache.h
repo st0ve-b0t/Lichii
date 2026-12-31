@@ -285,13 +285,14 @@ private:
     std::atomic<u64> removal_serial{};
     u64 seen_removal_serial{};
     u64 seen_map_serial{};
+    u64 seen_remap_serial{};
     const Tegra::MemoryManager* seen_gpu_memory{};
 
     struct StageAddrEntry {
         GPUVAddr gpu_addr{};
         std::shared_ptr<const ShaderInfo> info;
     };
-    static constexpr size_t StageAddrCacheSize = 1024;
+    static constexpr size_t StageAddrCacheSize = 2048;
     std::array<StageAddrEntry, StageAddrCacheSize> stage_addr_cache{};
 
     std::mutex async_translations_mutex;
