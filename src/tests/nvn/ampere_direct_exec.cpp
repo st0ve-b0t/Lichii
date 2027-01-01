@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -173,8 +175,13 @@ std::array<u32, 2> Rel50(s64 byte_offset) {
 
 class CustomComputeRig {
 public:
-    static std::unique_ptr<CustomComputeRig> Create() {
+    /// The context's helper threads make pipelines, so what changes the device has to come before.
+    static std::unique_ptr<CustomComputeRig> Create(
+        const std::function<void(Vulkan::Device&)>& before_context = {}) {
         auto vulkan = std::make_unique<HeadlessVulkan>();
+        if (before_context) {
+            before_context(*vulkan->device);
+        }
         return std::unique_ptr<CustomComputeRig>(new CustomComputeRig(std::move(vulkan)));
     }
 
@@ -182,8 +189,14 @@ public:
         return vulkan->device->GetDefaultSubgroupSize();
     }
 
+    /// The renderer can ask for 32 lanes in a compute shader that sees them.
+    bool CanAskForGuestWarp() const {
+        return vulkan->device->IsExtSubgroupSizeControlSupported() &&
+               vulkan->device->IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+    }
+
     void RequireFullWarp() const {
-        if (SubgroupSize() < Vulkan::GuestWarpSize) {
+        if (SubgroupSize() < Vulkan::GuestWarpSize && !CanAskForGuestWarp()) {
             SKIP("this kernel needs a 32-lane warp; the compute subgroup has " << SubgroupSize()
                                                                               << " lanes");
         }
@@ -589,6 +602,70 @@ TEST_CASE("Direct Ampere GPU execution: UPRMT extends a signed byte into a unifo
         CHECK(result.outputs[i][0] == expected[i][0]);
         CHECK(result.outputs[i][1] == expected[i][1]);
     }
+}
+
+TEST_CASE("Direct Ampere GPU execution: only compute shaders that see their lanes ask for 32",
+          "[nvn][ampere_direct_exec]") {
+    static PFN_vkCreateComputePipelines create;
+    static std::atomic<u32> asked;
+    asked = 0;
+    // The table is the device's own and goes with it.
+    auto rig = CustomComputeRig::Create([](Vulkan::Device& device) {
+        auto& dispatch = const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader());
+        create = dispatch.vkCreateComputePipelines;
+        dispatch.vkCreateComputePipelines = [](VkDevice logical, VkPipelineCache cache, u32 count,
+                                               const VkComputePipelineCreateInfo* infos,
+                                               const VkAllocationCallbacks* allocator,
+                                               VkPipeline* pipelines) {
+            for (u32 i = 0; i < count; ++i) {
+                auto* next = static_cast<const VkBaseInStructure*>(infos[i].stage.pNext);
+                for (; next != nullptr; next = next->pNext) {
+                    using RequiredSize = VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT;
+                    constexpr VkStructureType required_size =
+                        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
+                    if (next->sType == required_size) {
+                        const auto* size = reinterpret_cast<const RequiredSize*>(next);
+                        asked += size->requiredSubgroupSize == Vulkan::GuestWarpSize ? 1 : 0;
+                    }
+                }
+            }
+            return create(logical, cache, count, infos, allocator, pipelines);
+        };
+    });
+    if (!rig->CanAskForGuestWarp()) {
+        SKIP("the device can't be asked for 32 lanes in a compute shader");
+    }
+
+    std::vector<u32> out(32);
+    const std::array<Inst, 8> plain{{
+        S2R(4, 33),
+        MovC0(2, 0x20),
+        MovC0(3, 0x24),
+        MovImm(5, 7),
+        MulImm(4, 4, 4),
+        Add(2, 2, 4),
+        Stg(2, 0, 5),
+        Exit,
+    }};
+    REQUIRE(rig->Run(plain, {}, 32, 1, {}, out));
+    CHECK(std::ranges::count(out, 7U) == 32);
+    CHECK(asked == 0);
+
+    const std::array<Inst, 10> counts_lanes{{
+        S2R(4, 33),
+        MovC0(2, 0x20),
+        MovC0(3, 0x24),
+        MovImm(5, 1),
+        Redux(4, 5, 0xc000U),
+        MovFromUr(5, 4),
+        MulImm(4, 4, 4),
+        Add(2, 2, 4),
+        Stg(2, 0, 5),
+        Exit,
+    }};
+    REQUIRE(rig->Run(counts_lanes, {}, 32, 1, {}, out));
+    CHECK(asked > 0);
+    CHECK(std::ranges::count(out, 32U) == 32);
 }
 
 TEST_CASE("Direct Ampere GPU execution: REDUX counts active lanes in one subgroup",

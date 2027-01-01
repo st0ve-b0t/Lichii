@@ -1358,10 +1358,10 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
         }
         record->spirv = std::move(spirv);
         record->layout = std::move(layout);
-        record->layout.requires_guest_warp =
-            program.info.UsesWarpOps() &&
-            (!is_compute || tensor_lowering == VideoCommon::NativeTensorLowering::Compact ||
-             program.info.uses_cooperative_matrix);
+        // These observe the subgroup size, or lost a barrier in divergent code and rely on the warp
+        // running in step. Asking for 32 lanes in other compute shaders makes Intel compile SIMD32,
+        // which can take minutes for a large one.
+        record->layout.requires_guest_warp = program.info.UsesWarpOps();
         record->layout.uses_cooperative_matrix = program.info.uses_cooperative_matrix;
         record->has_program_constants = std::ranges::any_of(
             record->layout.bindings, [](const VC::DescriptorBinding& binding) {
