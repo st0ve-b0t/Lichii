@@ -348,6 +348,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_turbo_mode.h
     renderer_vulkan/vk_update_descriptor.cpp
     renderer_vulkan/vk_update_descriptor.h
+    renderer_vulkan/whole_pipeline_test.cpp
+    renderer_vulkan/whole_pipeline_test.h
     renderer_vulkan/descriptor_payload_growth.h
     vulkan_common/vulkan_address_map.cpp
     vulkan_common/vulkan_address_map.h

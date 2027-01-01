@@ -33,6 +33,7 @@
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binaries.h"
+#include "video_core/renderer_vulkan/whole_pipeline_test.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_cache_v2.h"
@@ -4122,7 +4123,9 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
             if (!pipeline || build->Failed()) {
                 return;
             }
-            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline);
+            const bool whole = whole_pipeline && WholePipelineTest::UsesWhole();
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                whole ? *whole_pipeline : *pipeline);
         }
         if (update_rescaling_words) {
             cmdbuf.PushConstants(pipeline_layout, push_stages, RESCALING_LAYOUT_WORDS_OFFSET,
@@ -4755,6 +4758,15 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
             }
             LOG_WARNING(Render_Vulkan,
                         "Fast-linking graphics pipeline {:016x} failed ({}); building it whole",
+                        key.Hash(), exception.what());
+        }
+    }
+    if (pipeline && WholePipelineTest::BuildsWhole()) {
+        try {
+            whole_pipeline = logical.CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
+            WholePipelineTest::NoteBuilt();
+        } catch (const vk::Exception& exception) {
+            LOG_WARNING(Render_Vulkan, "Graphics pipeline {:016x} stays fast-linked: {}",
                         key.Hash(), exception.what());
         }
     }
