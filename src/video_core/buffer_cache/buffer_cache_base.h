@@ -1616,40 +1616,55 @@ private:
     /// it may write pages the caches don't watch after one.
     [[nodiscard]] bool UniformRangeKept(size_t stage, u32 index, DAddr device_addr,
                                         u32 size) const noexcept;
-    void NoteUniformWrite(DAddr device_addr, u64 size) {
+    /// `untracks`: the write stops the caches watching its pages (a guest CPU write). The guest can
+    /// then change the rest of them unnoticed, so keeps there end at the next sync, even if an
+    /// upload watches the pages again before it.
+    void NoteUniformWrite(DAddr device_addr, u64 size, bool untracks = false) {
         if (size == 0) {
             return;
         }
         UniformKeep& keep = uniform_keep;
         const DAddr write_end = device_addr + size;
+        const DAddr lost_begin =
+            untracks ? Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE) : device_addr;
+        const DAddr lost_end =
+            untracks ? Common::AlignUp(write_end, Core::DEVICE_PAGESIZE) : write_end;
         // Clear overlapping kept slots immediately so mid-draw GPU writes (e.g. transform
         // feedback or an earlier stage's SSBO before a later stage's UBO) invalidate before
         // the next BindHostGraphicsUniformBuffer, without overflowing memory_writes.
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             u32 clean = keep.clean[stage];
+            u32 tracked = keep.tracked_at_save[stage];
             for (u32 mask = clean; mask != 0; mask &= mask - 1) {
                 const u32 index = static_cast<u32>(std::countr_zero(mask));
                 const auto [begin, kept_size] = keep.ranges[stage][index];
+                if (lost_begin < begin + kept_size && begin < lost_end) {
+                    tracked &= ~(1u << index);
+                }
                 if (device_addr < begin + kept_size && begin < write_end) {
                     clean &= ~(1u << index);
                 }
             }
             keep.clean[stage] = clean;
             keep.deferred[stage] &= clean;
-            keep.tracked_at_save[stage] &= clean;
+            keep.tracked_at_save[stage] = tracked & clean;
             keep.verified_tracked[stage] &= clean;
         }
         if (u32 c_clean = compute_uniform_keep.clean; c_clean != 0) {
+            u32 tracked = compute_uniform_keep.tracked_at_save;
             for (u32 mask = c_clean; mask != 0; mask &= mask - 1) {
                 const u32 index = static_cast<u32>(std::countr_zero(mask));
                 const auto [begin, kept_size] = compute_uniform_keep.ranges[index];
+                if (lost_begin < begin + kept_size && begin < lost_end) {
+                    tracked &= ~(1u << index);
+                }
                 if (device_addr < begin + kept_size && begin < write_end) {
                     c_clean &= ~(1u << index);
                 }
             }
             compute_uniform_keep.clean = c_clean;
             compute_uniform_keep.deferred &= c_clean;
-            compute_uniform_keep.tracked_at_save &= c_clean;
+            compute_uniform_keep.tracked_at_save = tracked & c_clean;
             compute_uniform_keep.verified_tracked &= c_clean;
         }
     }

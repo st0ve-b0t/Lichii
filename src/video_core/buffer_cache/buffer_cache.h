@@ -361,7 +361,7 @@ template <class P>
 void BufferCache<P>::WriteMemory(DAddr device_addr, u64 size, bool keep_page_gpu_data,
                                  bool engine_write, bool already_claimed) {
     Nx2NoteListHostWrite(device_addr, size);
-    NoteUniformWrite(device_addr, size);
+    NoteUniformWrite(device_addr, size, !engine_write);
     // EDEN_NX2_READ_CHECK: a newer value where an early download landed, as ClearDownload
     // forgets one over GPU-modified bytes: without early downloads the write had taken the bytes
     // out of the GPU-modified ones, and the read's synchronous flush leaves them. Landed bytes
@@ -4208,8 +4208,9 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 }
             }
             if (total_uploaded != 0) {
-                UploadMemory(buffer, total_uploaded, largest,
-                             std::span<BufferCopy>(upload_copies.data(), upload_copies.size()));
+                // Watched before the bytes are read, as ForEachUploadRange does for every other
+                // upload: the guest may write a part of the bank this draw does not use, and a
+                // write between the copy and the watch would never be uploaded.
                 if (!may_be_gpu_modified) {
                     for (const auto& [chunk_begin, chunk_size] : uploaded_chunks) {
                         const DAddr clear_begin =
@@ -4223,6 +4224,8 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                         }
                     }
                 }
+                UploadMemory(buffer, total_uploaded, largest,
+                             std::span<BufferCopy>(upload_copies.data(), upload_copies.size()));
             }
             if (!may_be_gpu_modified && total_uploaded != 0 && uncovered.size() == 1 &&
                 uncovered[0].first == device_addr && covered_bytes >= size &&

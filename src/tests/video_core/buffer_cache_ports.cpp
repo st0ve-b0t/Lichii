@@ -360,6 +360,24 @@ struct KeepPolicy : Policy {
 
 using KeepCache = VideoCommon::BufferCache<KeepPolicy>;
 
+/// Runs `on_copy` once the bytes of an upload have been read from guest memory.
+struct UploadHookRuntime : KeepRuntime {
+    template <class... Args>
+    void CopyBuffer(Args&&... args) {
+        if (on_copy) {
+            std::exchange(on_copy, {})();
+        }
+        KeepRuntime::CopyBuffer(std::forward<Args>(args)...);
+    }
+    std::function<void()> on_copy;
+};
+
+struct UploadHookPolicy : Policy {
+    using Runtime = ::UploadHookRuntime;
+};
+
+using UploadHookCache = VideoCommon::BufferCache<UploadHookPolicy>;
+
 struct OwedBuffer : Buffer {
     using Buffer::Buffer;
     Buffer* Handle() {
@@ -659,7 +677,8 @@ struct BufferCacheTestAccess {
     static void KeepDrawWithout(KeepCache& cache, const Nx2FastDraw::Delta* delta) {
         cache.BeginGraphicsUniforms(delta);
     }
-    static void KeepDraw(KeepCache& cache, BufferCacheChannelInfo& channel,
+    template <class C>
+    static void KeepDraw(C& cache, BufferCacheChannelInfo& channel,
                          const Nx2FastDraw::Delta* delta, BufferId id, DAddr address,
                          u32 size) {
         cache.channel_state = &channel;
@@ -1956,6 +1975,79 @@ TEST_CASE("Uniform keep ends where the CPU may have synchronised and at memory m
     REQUIRE(f.Counts().kept == 6);
     f.Draw(&unchanged);
     REQUIRE(f.Counts().kept == 7);
+}
+
+TEST_CASE("Uniform keep ends when the CPU untracked its page and an upload tracked it again",
+          "[buffer_ports]") {
+    KeepFixture f{nullptr};
+    const VideoCommon::Nx2FastDraw::Delta unchanged{};
+    f.Draw(nullptr);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 1);
+
+    // The CPU writes other bytes of the page: noticed, and the page is no longer watched.
+    f.cache->WriteMemory(0x10000, 8);
+    // In the same sync the keep holds.
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 2);
+
+    // It then rewrites the uniforms, which nothing notices.
+    f.UboBytes()[0x10] = 5;
+    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+    // A dispatch uploads other data of the page, which is watched again before the next draw.
+    Access::Upload(*f.cache, f.id, 0x10000, 0x100);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 2);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 3);
+}
+
+TEST_CASE("A guest write while a Switch 2 constant buffer bank uploads reaches the bank",
+          "[buffer_ports]") {
+    BasicFixture<UploadHookRuntime, UploadHookCache> f;
+    struct Nx2Title {
+        Nx2Title() {
+            Tegra::g_nx2_ampere = true;
+        }
+        ~Nx2Title() {
+            Tegra::g_nx2_ampere = false;
+            Tegra::Nx2ClearGpuWrittenPages();
+        }
+    } nx2_title;
+    constexpr DAddr Bank = 0x20000;
+    constexpr u32 BankSize = 0x10000;
+    f.memory->EnableNativeTiling();
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    VideoCommon::UniformBufferSizes sizes{};
+    sizes[0][0] = BankSize;
+    channel.uniform_buffer_sizes = &sizes;
+    const VideoCommon::BufferId id = Access::Add(*f.cache, Bank, BankSize);
+    u8* const guest = f.bytes + (Bank - 0x10000);
+    f.cache->WriteMemory(Bank, BankSize);
+    const auto draw = [&] {
+        Access::KeepDraw(*f.cache, channel, nullptr, id, Bank, BankSize);
+    };
+
+    // The guest fills in a later draw's part of the bank just after the upload read it. Writes to
+    // watched pages reach the cache once the next submission gathers them.
+    bool noticed = false;
+    f.runtime.on_copy = [&] {
+        noticed = f.device.IsRangeCached(Bank + 0x8000, 4);
+        guest[0x8000] = 7;
+    };
+    draw();
+    REQUIRE(!f.runtime.on_copy);
+    if (noticed) {
+        REQUIRE_FALSE(f.cache->OnCPUWrite(Bank + 0x8000, 4));
+    }
+    const auto& host = Access::Get(*f.cache, id).bytes;
+    // The later draw, in the same frame.
+    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+    draw();
+    REQUIRE(host[0x8000] == 7);
 }
 
 TEST_CASE("RemapSerial advances when a big page overrides a non-zero small page",
