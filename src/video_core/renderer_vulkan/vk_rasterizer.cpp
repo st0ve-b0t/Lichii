@@ -5703,6 +5703,15 @@ bool RasterizerVulkan::TryCacheInvalidation(DAddr addr, u64 size) {
     return true;
 }
 
+void RasterizerVulkan::UnwatchRegion(DAddr addr, u64 size) {
+    RENDER_LEND(UnwatchRegion(addr, size))
+    if (addr == 0 || size == 0) {
+        return;
+    }
+    std::scoped_lock lock{buffer_cache.mutex};
+    buffer_cache.WriteMemory(addr, size, false);
+}
+
 void RasterizerVulkan::InvalidateGPUCache() {
     if (posted_fence_playing) {
         return;

@@ -30,6 +30,7 @@
 #include "tests/common/committed_guest_memory.h"
 #include "tests/common/test_log.h"
 #include "tests/core/system_test_context.h"
+#include "tests/video_core/null_rasterizer.h"
 #include "shader_recompiler/storage_write_extent.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/compute_write_grid.h"
@@ -1965,6 +1966,44 @@ TEST_CASE("RemapSerial advances when a big page overrides a non-zero small page"
     const u64 before = f.memory->RemapSerial();
     f.memory->Map(0x200000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
     REQUIRE(f.memory->RemapSerial() > before);
+}
+
+TEST_CASE("Guest memory mapped over watched device pages is watched at the next upload",
+          "[buffer_ports]") {
+    Fixture f;
+    // Invalidates as RasterizerVulkan does.
+    struct CacheRasterizer final : NullRasterizer {
+        explicit CacheRasterizer(Cache& cache_) : cache{cache_} {}
+        void InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType) override {
+            cache.WriteMemory(addr, size, true, true);
+        }
+        void UnwatchRegion(DAddr addr, u64 size) override {
+            cache.WriteMemory(addr, size, false);
+        }
+        Cache& cache;
+    } rasterizer{*f.cache};
+    f.device.BindInterface(&rasterizer);
+    SCOPE_EXIT {
+        f.device.BindInterface(&f.rasterizer);
+    };
+    constexpr DAddr Tile = 0x20000;
+    constexpr VAddr Other = 0x30000;
+    constexpr u32 Size = 0x1000;
+    const auto watched = [&](VAddr page) {
+        const auto& entries = f.process->GetPageTable().GetImpl().entries;
+        return entries[page >> 12].Type() == Common::PageType::RasterizerCachedMemory;
+    };
+    const auto id = Access::Add(*f.cache, Tile, Size);
+    REQUIRE(watched(Tile));
+
+    // A sparse tile gets other memory.
+    f.device.Unmap(Tile, Size);
+    REQUIRE_FALSE(watched(Tile));
+    f.device.Map(Tile, Other, Size, f.asid);
+    f.bytes[Other - 0x10000] = 5;
+    Access::Upload(*f.cache, id, Tile, Size);
+    REQUIRE(Access::Get(*f.cache, id).bytes[0] == 5);
+    REQUIRE(watched(Other));
 }
 
 TEST_CASE("Uniform keep ends at DMA copies, DMA clears and inline uploads over the range",

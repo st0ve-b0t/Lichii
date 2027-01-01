@@ -285,6 +285,9 @@ public:
         return true;
     }
 
+    /// Other memory goes behind [addr, addr + size): no cache may still count on watching it.
+    virtual void UnwatchRegion([[maybe_unused]] DAddr addr, [[maybe_unused]] u64 size) {}
+
     virtual bool OnCPUWrite(PAddr addr, u64 size) = 0;
 
     /// Sync memory between guest and host.
