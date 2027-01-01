@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <utility>
@@ -15,6 +16,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "video_core/texture_cache/util.h"
 
 // Last: on Linux the Vulkan headers bring Xlib's macros, which break enumerators in the others.
@@ -183,8 +186,10 @@ struct Harness {
             SKIP("No D24S8 or D32S8 depth buffers");
         }
         for (u32 i = 0; i < Texels(); ++i) {
-            const u32 depth = Wide() ? std::bit_cast<u32>(static_cast<float>(i + 1) / 1024.0f)
-                                     : (i + 1) * 0x3001;
+            // Every power of two is among the 24-bit codes: their floats are the hardest to round.
+            const u32 code = i < 24 ? 1u << i : (i + 1) * 0x3001;
+            const u32 depth =
+                Wide() ? std::bit_cast<u32>(static_cast<float>(i + 1) / 1024.0f) : code;
             expected.push_back({depth, static_cast<u8>(i * 7 + 3)});
         }
     }
@@ -440,10 +445,12 @@ TEST_CASE("A depth and stencil download writes the guest's texels",
 
 TEST_CASE("A depth and stencil upload reads the guest's texels",
           "[video_core][vulkan][depth_stencil_transfer]") {
-    // TODO: D24S8 uploads still copy the guest's packed words as they are.
-    const auto format = PixelFormat::D32_FLOAT_S8_UINT;
+    const auto format = GENERATE(PixelFormat::D32_FLOAT_S8_UINT, PixelFormat::S8_UINT_D24_UNORM,
+                                 PixelFormat::D24_UNORM_S8_UINT);
     const u32 layers = GENERATE(1u, 3u);
-    const bool without_memory = GENERATE(false, true);
+    // D24S8 uploads need their scratch: the next test.
+    const bool without_memory =
+        format == PixelFormat::D32_FLOAT_S8_UINT ? GENERATE(false, true) : false;
     CAPTURE(static_cast<u32>(format), layers, without_memory);
     const auto h = std::make_unique<Harness>(format, layers);
     const auto copies = VideoCommon::FullDownloadCopies(h->info);
@@ -466,8 +473,47 @@ TEST_CASE("A depth and stencil scratch the staging pool can't hold is refused",
     CHECK_FALSE(Vulkan::FitsStagingPool(VkDeviceSize{1} << 32));
     CHECK_FALSE(Vulkan::FitsStagingPool(TooBig));
     const auto h = std::make_unique<Harness>(PixelFormat::D32_FLOAT_S8_UINT, 1);
-    CHECK_FALSE(h->runtime.TryInterleaveScratch(TooBig));
-    CHECK(h->runtime.TryInterleaveScratch(0x1000));
+    const bool interleaved = GENERATE(false, true);
+    CHECK_FALSE(h->runtime.TryDepthStencilScratch(TooBig, interleaved));
+    CHECK(h->runtime.TryDepthStencilScratch(0x1000, interleaved));
+}
+
+TEST_CASE("A D24S8 upload without memory leaves the image as it was for a later one",
+          "[video_core][vulkan][depth_stencil_transfer]") {
+    const auto format = GENERATE(PixelFormat::S8_UINT_D24_UNORM, PixelFormat::D24_UNORM_S8_UINT);
+    const bool rescaled = GENERATE(false, true);
+    CAPTURE(static_cast<u32>(format), rescaled);
+    const auto resolution = Settings::values.resolution_info;
+    SCOPE_EXIT {
+        Settings::values.resolution_info = resolution;
+    };
+    if (rescaled) {
+        Settings::values.resolution_info = {
+            .up_scale = 2, .up_factor = 2.0f, .down_factor = 0.5f, .active = true};
+    }
+    const auto h = std::make_unique<Harness>(format, 1);
+    if (rescaled) {
+        h->FillImage();
+        static_cast<void>(h->image->ExchangeInitialization());
+        REQUIRE(h->image->ScaleUp());
+    }
+    const VkImage handle = h->image->Handle();
+    const auto flags = h->image->flags;
+    const auto copies = VideoCommon::FullDownloadCopies(h->info);
+    const auto map = h->staging.Request(h->GuestSize(copies), Vulkan::MemoryUsage::Upload);
+    h->ForEachGuestTexel(copies, [&](u32 index, size_t offset) {
+        h->StoreGuest(map.mapped_span.data() + offset, h->expected[index]);
+    });
+    Transfer(true, [&] { CHECK_THROWS_AS(h->image->UploadMemory(map, copies), std::bad_alloc); });
+    CHECK(h->image->Handle() == handle);
+    CHECK(h->image->flags == flags);
+    CHECK(h->image->IsInitialized() == rescaled);
+
+    Transfer(false, [&] { h->image->UploadMemory(map, copies); });
+    if (rescaled) {
+        CHECK(h->image->ScaleDown(true));
+    }
+    CHECK(Wrong(h->ReadImage(), h->HostTexels()) == std::pair<size_t, size_t>{});
 }
 
 TEST_CASE("A depth and stencil conversion in several dispatches joins and splits every texel",
@@ -529,12 +575,17 @@ TEST_CASE("Partial depth and stencil copies leave everything else alone",
     constexpr u32 Row = 13;
     constexpr u32 Rows = 7;
     constexpr u8 Padding = 0xEE;
-    const bool without_memory = GENERATE(false, true);
-    CAPTURE(without_memory);
-    const auto h = std::make_unique<Harness>(PixelFormat::D32_FLOAT_S8_UINT, 3);
+    const auto format = GENERATE(PixelFormat::D32_FLOAT_S8_UINT, PixelFormat::S8_UINT_D24_UNORM,
+                                 PixelFormat::D24_UNORM_S8_UINT);
+    // D24S8 copies need their scratch.
+    const bool without_memory =
+        format == PixelFormat::D32_FLOAT_S8_UINT ? GENERATE(false, true) : false;
+    CAPTURE(static_cast<u32>(format), without_memory);
+    const auto h = std::make_unique<Harness>(format, 3);
+    const u32 bytes = h->Wide() ? 8 : 4;
     const VideoCommon::BufferImageCopy copy{
         .buffer_offset = 24,
-        .buffer_size = Row * Rows * 2 * 8,
+        .buffer_size = Row * Rows * 2 * bytes,
         .buffer_row_length = Row,
         .buffer_image_height = Rows,
         .image_subresource = {.base_level = 0, .base_layer = 1, .num_layers = 2},
@@ -547,7 +598,7 @@ TEST_CASE("Partial depth and stencil copies leave everything else alone",
             for (u32 y = 0; y < PartHeight; ++y) {
                 for (u32 x = 0; x < PartWidth; ++x) {
                     func(((layer + 1) * Height + Y + y) * Width + X + x,
-                         copy.buffer_offset + ((layer * Rows + y) * Row + x) * 8);
+                         copy.buffer_offset + ((layer * Rows + y) * Row + x) * bytes);
                 }
             }
         }
@@ -579,14 +630,59 @@ TEST_CASE("Partial depth and stencil copies leave everything else alone",
         const auto map = h->staging.Request(size, Vulkan::MemoryUsage::Upload);
         std::ranges::fill(map.mapped_span.first(size), Padding);
         for_each_texel([&](u32 index, size_t offset) {
-            expected[index] = {std::bit_cast<u32>(0.5f), static_cast<u8>(index)};
+            expected[index] = {h->Wide() ? std::bit_cast<u32>(0.5f) : 0xC0'0000 + index,
+                               static_cast<u8>(index)};
             h->StoreGuest(map.mapped_span.data() + offset, expected[index]);
-            // The guest's word can hold anything above the stencil.
-            map.mapped_span[offset + 5] = 0x77;
+            if (h->Wide()) {
+                // The guest's word can hold anything above the stencil.
+                map.mapped_span[offset + 5] = 0x77;
+            }
         });
         // The image has its first contents, and the copy must keep the rest of them.
         static_cast<void>(h->image->ExchangeInitialization());
         Transfer(without_memory, [&] { h->image->UploadMemory(map, std::span{&copy, 1}); });
+        for (Texel& texel : expected) {
+            texel.depth = h->HostDepth(texel);
+        }
         CHECK(Wrong(h->ReadImage(), expected) == std::pair<size_t, size_t>{});
+    }
+}
+
+TEST_CASE("Every level of a depth and stencil image gets its own texels",
+          "[video_core][vulkan][depth_stencil_transfer]") {
+    const auto format = GENERATE(PixelFormat::D32_FLOAT_S8_UINT, PixelFormat::S8_UINT_D24_UNORM,
+                                 PixelFormat::D24_UNORM_S8_UINT);
+    CAPTURE(static_cast<u32>(format));
+    const auto h = std::make_unique<Harness>(format, 2);
+    auto info = h->info;
+    info.resources.levels = 3;
+    const auto image = std::make_unique<Vulkan::Image>(h->runtime, info, 0x200000, 0);
+    REQUIRE_FALSE(image->OutOfMemory());
+    const auto copies = VideoCommon::FullDownloadCopies(info);
+    REQUIRE(copies.size() == 3);
+    const size_t size = h->GuestSize(copies);
+    const u32 bytes = h->Wide() ? 8 : 4;
+    const auto upload = h->staging.Request(size, Vulkan::MemoryUsage::Upload);
+    std::ranges::fill(upload.mapped_span.first(size), u8{});
+    for (u32 i = 0; i < size / bytes; ++i) {
+        // Values that differ in every level
+        h->StoreGuest(upload.mapped_span.data() + i * bytes,
+                      {h->Wide() ? std::bit_cast<u32>(static_cast<float>(i + 1) / 4096.0f)
+                                 : (i + 1) * 0x1001,
+                       static_cast<u8>(i * 5 + 1)});
+    }
+    image->UploadMemory(upload, copies);
+    // One at a time, each into its place: a level that got another's texels shows
+    const auto download = h->staging.Request(size, Vulkan::MemoryUsage::Download);
+    std::ranges::fill(download.mapped_span.first(size), u8{0xEE});
+    for (const auto& copy : copies) {
+        image->DownloadMemory(download, std::span{&copy, 1});
+    }
+    h->scheduler.Finish();
+    for (const auto& copy : copies) {
+        CAPTURE(copy.image_subresource.base_level);
+        CHECK(std::ranges::equal(
+            download.mapped_span.subspan(copy.buffer_offset, copy.buffer_size),
+            upload.mapped_span.subspan(copy.buffer_offset, copy.buffer_size)));
     }
 }

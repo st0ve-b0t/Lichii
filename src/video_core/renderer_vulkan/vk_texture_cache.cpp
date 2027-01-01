@@ -4598,6 +4598,8 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
         if (copies.empty())
             return;
     }
+    // Before anything changes: it can find no memory.
+    const auto depth_stencil = PrepareDepthStencilUpload(copies);
 
     const bool msaa_upload_is_depth = (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     const bool wants_msaa_upload = info.num_samples > 1
@@ -4713,8 +4715,8 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
     // keep that mark with its layout still undefined, so that the recovery's transition and any
     // later copy would take it for GENERAL.
     const bool was_initialized = initialized;
-    if (HasInterleavedDepthStencil()) {
-        UploadDepthStencil(buffer, offset, copies, was_initialized);
+    if (depth_stencil) {
+        UploadDepthStencil(buffer, offset, *depth_stencil, was_initialized);
     } else {
         auto vk_copies = TransformBufferImageCopies(copies, offset, aspect_mask);
         scheduler->Record([src_buffer, vk_image, vk_aspect_mask, was_initialized,
@@ -4756,11 +4758,16 @@ bool Image::HasInterleavedDepthStencil() const {
                    .format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
-std::optional<StagingBufferRef> TextureCacheRuntime::TryInterleaveScratch(VkDeviceSize size) {
+std::optional<StagingBufferRef> TextureCacheRuntime::TryDepthStencilScratch(VkDeviceSize size,
+                                                                            bool interleaved) {
     try {
         if (FitsStagingPool(size)) {
             // The pass first: once it exists, a transfer that got its scratch can record all of it.
-            static_cast<void>(DepthStencilInterleave());
+            if (interleaved) {
+                static_cast<void>(DepthStencilInterleave());
+            } else {
+                static_cast<void>(DepthStencilPack());
+            }
             return staging_buffer_pool.Request(size, MemoryUsage::DeviceLocal);
         }
     } catch (const vk::Exception& exception) {
@@ -4771,26 +4778,42 @@ std::optional<StagingBufferRef> TextureCacheRuntime::TryInterleaveScratch(VkDevi
     }
     static u32 logged{};
     if (logged++ < 32) {
-        LOG_WARNING(Render_Vulkan,
-                    "No {} byte buffer for a depth and stencil scratch: copying the image a column "
-                    "at a time",
-                    size);
+        LOG_WARNING(Render_Vulkan, "No {} byte buffer for a depth and stencil scratch: {}", size,
+                    interleaved ? "copying the image a column at a time"
+                                : "leaving the image to be uploaded again");
     }
     return std::nullopt;
 }
 
+std::optional<Image::DepthStencilUpload> Image::PrepareDepthStencilUpload(
+    std::span<const VideoCommon::BufferImageCopy> copies) {
+    const bool interleaved = HasInterleavedDepthStencil();
+    if (!interleaved && !CanPackDepthStencil()) {
+        return std::nullopt;
+    }
+    DepthStencilUpload upload;
+    upload.guest_copies = TransformBufferImageCopies(copies, 0, VK_IMAGE_ASPECT_DEPTH_BIT);
+    const auto alignment = (std::max)(runtime->device.GetStorageBufferAlignment(), VkDeviceSize{4});
+    upload.layout =
+        LayOutDepthStencilScratch(upload.guest_copies, alignment, interleaved ? 8 : 4);
+    upload.scratch = runtime->TryDepthStencilScratch(upload.layout.size, interleaved);
+    if (!upload.scratch && !interleaved) {
+        // The caller leaves an image without its contents when an upload runs out of memory.
+        throw std::bad_alloc{};
+    }
+    return upload;
+}
+
 void Image::UploadDepthStencil(VkBuffer buffer, VkDeviceSize offset,
-                               std::span<const VideoCommon::BufferImageCopy> copies,
-                               bool was_initialized) {
+                               const DepthStencilUpload& upload, bool was_initialized) {
     // Vulkan takes depth and stencil as separate planes: gather the guest's texels without their
     // padding, split them on the GPU, then copy both planes into the image.
-    constexpr VkDeviceSize guest_texel_size = 8;
-    const auto guest_copies = TransformBufferImageCopies(copies, 0, VK_IMAGE_ASPECT_DEPTH_BIT);
-    const auto alignment = (std::max)(runtime->device.GetStorageBufferAlignment(), VkDeviceSize{4});
-    const auto [planes, guest_offsets, size] =
-        LayOutDepthStencilScratch(guest_copies, alignment, guest_texel_size);
-    const auto available = runtime->TryInterleaveScratch(size);
-    if (!available) {
+    const bool interleaved = HasInterleavedDepthStencil();
+    const VkDeviceSize guest_texel_size = interleaved ? 8 : 4;
+    const auto& guest_copies = upload.guest_copies;
+    const auto& planes = upload.layout.planes;
+    const auto& guest_offsets = upload.layout.guest_offsets;
+    if (!upload.scratch) {
         boost::container::small_vector<VkBufferImageCopy, 16> columns;
         for (const auto& copy : guest_copies) {
             AppendD32S8Columns(copy, offset, columns);
@@ -4801,7 +4824,7 @@ void Image::UploadDepthStencil(VkBuffer buffer, VkDeviceSize offset,
         });
         return;
     }
-    const StagingBufferRef& scratch = *available;
+    const StagingBufferRef& scratch = *upload.scratch;
     boost::container::small_vector<VkBufferCopy, 16> gathers;
     boost::container::small_vector<VkBufferImageCopy, 16> plane_copies;
     for (size_t i = 0; i < planes.size(); ++i) {
@@ -4834,11 +4857,19 @@ void Image::UploadDepthStencil(VkBuffer buffer, VkDeviceSize offset,
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, gathered);
     });
-    auto& pass = runtime->DepthStencilInterleave();
     for (size_t i = 0; i < planes.size(); ++i) {
-        pass.Convert(scratch.buffer, scratch.offset + guest_offsets[i],
-                     scratch.offset + planes[i].copies[0].bufferOffset,
-                     scratch.offset + planes[i].copies[1].bufferOffset, planes[i].texels, true);
+        const VkDeviceSize depth = scratch.offset + planes[i].copies[0].bufferOffset;
+        const VkDeviceSize stencil = scratch.offset + planes[i].copies[1].bufferOffset;
+        if (interleaved) {
+            runtime->DepthStencilInterleave().Convert(scratch.buffer,
+                                                      scratch.offset + guest_offsets[i], depth,
+                                                      stencil, planes[i].texels, true);
+        } else {
+            runtime->DepthStencilPack().Convert(
+                scratch.buffer, depth, stencil, planes[i].texels,
+                PackedDepthStencilHostFormat() == VK_FORMAT_D32_SFLOAT_S8_UINT,
+                info.format == PixelFormat::S8_UINT_D24_UNORM, true);
+        }
     }
     scheduler->Record([src = scratch.buffer, image = *original_image, aspect = aspect_mask,
                        was_initialized,
@@ -5092,7 +5123,7 @@ bool Image::TryDownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t
             vk_copies;
         if (interleaved) {
             // Without memory for it, the image is copied a column at a time.
-            const auto available = runtime->TryInterleaveScratch(layout.size);
+            const auto available = runtime->TryDepthStencilScratch(layout.size, true);
             converts = available.has_value();
             scratch = available.value_or(StagingBufferRef{});
         }
@@ -5214,17 +5245,13 @@ bool Image::TryDownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t
                              false);
             }
         } else if (converts) {
-            auto& pack = runtime->depth_stencil_pack_pass;
-            if (!pack) {
-                pack.emplace(runtime->device, *scheduler, runtime->descriptor_pool,
-                             runtime->compute_pass_descriptor_queue);
-            }
+            auto& pack = runtime->DepthStencilPack();
             for (const auto& plane : planes) {
                 const bool stencil_low = stencil_low_override.value_or(
                     info.format == PixelFormat::S8_UINT_D24_UNORM);
-                pack->Pack(scratch.buffer, scratch.offset + plane.copies[0].bufferOffset,
-                           scratch.offset + plane.copies[1].bufferOffset, plane.texels,
-                           packed_format == VK_FORMAT_D32_SFLOAT_S8_UINT, stencil_low);
+                pack.Convert(scratch.buffer, scratch.offset + plane.copies[0].bufferOffset,
+                             scratch.offset + plane.copies[1].bufferOffset, plane.texels,
+                             packed_format == VK_FORMAT_D32_SFLOAT_S8_UINT, stencil_low, false);
             }
         }
         if (converts) {

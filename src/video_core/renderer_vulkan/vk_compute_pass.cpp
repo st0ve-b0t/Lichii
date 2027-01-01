@@ -427,12 +427,12 @@ DepthStencilPackPass::DepthStencilPackPass(const Device& device_, Scheduler& sch
                                            ComputePassDescriptorQueue& queue)
     : ComputePass(device_, scheduler_, descriptor_pool, INPUT_OUTPUT_DESCRIPTOR_SET_BINDINGS,
                   INPUT_OUTPUT_DESCRIPTOR_UPDATE_TEMPLATE, INPUT_OUTPUT_BANK_INFO,
-                  COMPUTE_PUSH_CONSTANT_RANGE<12>, VULKAN_DEPTH_STENCIL_PACK_COMP_SPV),
+                  COMPUTE_PUSH_CONSTANT_RANGE<16>, VULKAN_DEPTH_STENCIL_PACK_COMP_SPV),
       scheduler{scheduler_}, descriptor_queue{queue} {}
 
-void DepthStencilPackPass::Pack(VkBuffer buffer, VkDeviceSize depth_offset,
-                               VkDeviceSize stencil_offset, VkDeviceSize texels,
-                               bool float_depth, bool stencil_low) {
+void DepthStencilPackPass::Convert(VkBuffer buffer, VkDeviceSize depth_offset,
+                                   VkDeviceSize stencil_offset, VkDeviceSize texels,
+                                   bool float_depth, bool stencil_low, bool unpack) {
     constexpr VkDeviceSize texels_per_group = 64 * 4;
     const auto alignment = (std::max)(device.GetStorageBufferAlignment(), VkDeviceSize{4});
     const auto limit = Common::AlignDown(
@@ -448,7 +448,7 @@ void DepthStencilPackPass::Pack(VkBuffer buffer, VkDeviceSize depth_offset,
                                    Common::AlignUp(count, VkDeviceSize{4}));
         const void* data = descriptor_queue.UpdateData();
         const std::array constants{static_cast<u32>(count), static_cast<u32>(float_depth),
-                                   static_cast<u32>(stencil_low)};
+                                   static_cast<u32>(stencil_low), static_cast<u32>(unpack)};
         const auto groups = static_cast<u32>(Common::DivCeil(count, texels_per_group));
         scheduler.Record([this, data, constants, groups](vk::CommandBuffer cmdbuf) {
             const VkDescriptorSet set = descriptor_allocator.Commit();

@@ -19,6 +19,7 @@
 
 #include "shader_recompiler/shader_info.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
+#include "video_core/renderer_vulkan/vk_depth_stencil_download.h"
 #include "video_core/renderer_vulkan/vk_dlss_network_probe.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
 #ifdef EGLANTINE_STREAMLINE
@@ -453,6 +454,14 @@ public:
     std::optional<DepthStencilReinterpretPass> depth_stencil_reinterpret_pass;
     std::optional<DepthStencilInterleavePass> depth_stencil_interleave_pass;
 
+    [[nodiscard]] DepthStencilPackPass& DepthStencilPack() {
+        if (!depth_stencil_pack_pass) {
+            depth_stencil_pack_pass.emplace(device, scheduler, descriptor_pool,
+                                            compute_pass_descriptor_queue);
+        }
+        return *depth_stencil_pack_pass;
+    }
+
     [[nodiscard]] DepthStencilInterleavePass& DepthStencilInterleave() {
         if (!depth_stencil_interleave_pass) {
             depth_stencil_interleave_pass.emplace(device, scheduler, descriptor_pool,
@@ -461,10 +470,11 @@ public:
         return *depth_stencil_interleave_pass;
     }
 
-    /// A scratch buffer for DepthStencilInterleave, whose pass is then built. Nothing when the
-    /// device has no memory for either, or the pool can't hold it (FitsStagingPool): the image is
-    /// copied by columns (AppendD32S8Columns).
-    [[nodiscard]] std::optional<StagingBufferRef> TryInterleaveScratch(VkDeviceSize size);
+    /// A scratch buffer for DepthStencilInterleave, or for DepthStencilPack, whose pass is then
+    /// built. Nothing when the device has no memory for either, or the pool can't hold it
+    /// (FitsStagingPool): a D32S8 image is copied by columns then (AppendD32S8Columns).
+    [[nodiscard]] std::optional<StagingBufferRef> TryDepthStencilScratch(VkDeviceSize size,
+                                                                         bool interleaved);
 
     std::optional<ASTCDecoderPass> astc_decoder_pass;
     std::optional<BcEncoderPass> bc_encoder_pass;
@@ -936,8 +946,18 @@ private:
     /// Whether the guest's texels are D32S8 ones of 8 bytes and the host's image is D32S8 too.
     [[nodiscard]] bool HasInterleavedDepthStencil() const;
 
-    void UploadDepthStencil(VkBuffer buffer, VkDeviceSize offset,
-                            std::span<const VideoCommon::BufferImageCopy> copies,
+    struct DepthStencilUpload {
+        boost::container::small_vector<VkBufferImageCopy, 16> guest_copies;
+        DepthStencilScratch layout;
+        std::optional<StagingBufferRef> scratch;
+    };
+
+    /// Nothing if the upload needs no conversion. Throws std::bad_alloc, with the image as it was,
+    /// when a D24S8 upload has no memory for its scratch: it can't do without one.
+    [[nodiscard]] std::optional<DepthStencilUpload> PrepareDepthStencilUpload(
+        std::span<const VideoCommon::BufferImageCopy> copies);
+
+    void UploadDepthStencil(VkBuffer buffer, VkDeviceSize offset, const DepthStencilUpload& upload,
                             bool was_initialized);
 
     bool BlitScaleHelper(bool scale_up);

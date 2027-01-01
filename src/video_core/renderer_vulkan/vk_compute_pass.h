@@ -80,8 +80,9 @@ class DepthStencilPackPass final : public ComputePass {
 public:
     DepthStencilPackPass(const Device& device, Scheduler& scheduler,
                          DescriptorPool& descriptor_pool, ComputePassDescriptorQueue& queue);
-    void Pack(VkBuffer buffer, VkDeviceSize depth_offset, VkDeviceSize stencil_offset,
-              VkDeviceSize texels, bool float_depth, bool stencil_low);
+    /// Packs depth and stencil planes into the guest's D24S8 words, or unpacks them (unpack).
+    void Convert(VkBuffer buffer, VkDeviceSize depth_offset, VkDeviceSize stencil_offset,
+                 VkDeviceSize texels, bool float_depth, bool stencil_low, bool unpack);
 
 private:
     Scheduler& scheduler;
