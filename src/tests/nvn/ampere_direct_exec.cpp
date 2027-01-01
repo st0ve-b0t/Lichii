@@ -692,6 +692,28 @@ TEST_CASE("Direct Ampere GPU execution: REDUX counts active lanes in one subgrou
     }
 }
 
+TEST_CASE("Direct Ampere GPU execution: REDUX counts 32 lanes with 64 threads",
+          "[nvn][ampere_direct_exec][amd_lanes]") {
+    auto rig = CustomComputeRig::Create();
+    WARN("the driver's own subgroup has " << rig->SubgroupSize() << " lanes");
+    const std::array<Inst, 10> shader{{
+        S2R(4, 33),
+        MovC0(2, 0x20),
+        MovC0(3, 0x24),
+        MovImm(5, 1),
+        Redux(4, 5, 0xc000U),
+        MovFromUr(5, 4),
+        MulImm(4, 4, 4),
+        Add(2, 2, 4),
+        Stg(2, 0, 5),
+        Exit,
+    }};
+    std::vector<u32> out(64);
+    REQUIRE(rig->Run(shader, {}, 64, 1, {}, out));
+    WARN("counted " << out[0] << " lanes in the first thread, " << out[63] << " in the last");
+    CHECK(std::ranges::count(out, 32U) == 64);
+}
+
 TEST_CASE("Direct Ampere GPU execution: multi-lane warp ops and BRXU jump table",
           "[nvn][ampere_direct_exec]") {
     auto rig = CustomComputeRig::Create();
