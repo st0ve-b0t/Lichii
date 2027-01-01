@@ -841,6 +841,7 @@ private:
     std::array<u128, NUM_STAGES> spirv_hashes{};
     std::array<std::shared_ptr<const GplLibrary>, 4> gpl_libraries;
     vk::Pipeline pipeline;
+    vk::Pipeline whole_pipeline; ///< `pipeline` compiled whole (WholePipelineTest)
     bool wait_timed_out{false};
 
     DescriptorBufferLayout descriptor_buffer_layout;

@@ -39,6 +39,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
+#include "video_core/renderer_vulkan/whole_pipeline_test.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -385,6 +386,18 @@ Scheduler::FrameMark Scheduler::NextFrameMark() {
     JoinRecorders();
     if (Common::DkbFrameTrace::Enabled()) {
         return FrameMark::Both;
+    }
+    if (WholePipelineTest::Enabled()) {
+        std::optional<WholePipelineTest::GpuSample> sample;
+        {
+            std::scoped_lock lock{gpu_busy_mutex};
+            if (gpu_busy) {
+                sample.emplace(gpu_busy->ms, gpu_busy->taken);
+            }
+        }
+        if (WholePipelineTest::NotePresent(sample)) {
+            RequestGpuBusySample();
+        }
     }
     u32 marks = gpu_busy_marks.load(std::memory_order_relaxed);
     if (marks == 0 ||
