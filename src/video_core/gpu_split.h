@@ -492,10 +492,6 @@ public:
     void NoteUnlentDispatchFailed() {
         dispatches.failed.fetch_add(1, std::memory_order_relaxed);
     }
-    /// GPURender: an unlent dispatch's list slot no longer held (must be 0).
-    void NoteUnlentSlotUnheld() {
-        dispatches.slots_unheld.fetch_add(1, std::memory_order_relaxed);
-    }
     /// A verify clear whose view differed from the engine (must be 0).
     void NoteUnlentClearView() {
         clears.view_differences.fetch_add(1, std::memory_order_relaxed);
@@ -2032,7 +2028,6 @@ private:
         u64 tails{};
         std::array<u64, static_cast<size_t>(DispatchLent::Count)> lent{};
         std::atomic<u64> failed{};
-        std::atomic<u64> slots_unheld{};
     };
     DispatchCounts dispatches;
     bool unlend_fast_delta{};

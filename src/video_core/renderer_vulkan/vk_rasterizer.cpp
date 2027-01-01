@@ -4004,10 +4004,9 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         texture_cache.ForgetBufferContents(device_addr, size);
     }
     auto& slots = buffer_cache_runtime.Nx2Slots();
-    if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
-        split.NoteUnlentSlotUnheld();
-        return;
-    }
+    // The list slot may have no hold left: the back drops them as it runs, ahead of this packet
+    // (Nx2NoteInlineQmdGrid). Its words are still the dispatch's, as the next snapshot into it is
+    // played after this.
     texture_cache_runtime.EndDepthFeedback();
     ComputePipeline* const pipeline = dispatch.pipeline;
     const bool direct = !dispatch.indirect && !dispatch.list_slot;
