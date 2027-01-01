@@ -2099,6 +2099,17 @@ bool Device::GetSuitability(bool requires_swapchain) {
     return suitable;
 }
 
+bool Device::OmitsColorFormatList() const {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_RADV_DCC");
+        return value != nullptr && value[0] == '1';
+    }();
+    // RADV reports accelerated 16-bit dot products only before GFX11, and 32 lanes from GFX10 on.
+    return enabled && properties.driver.driverID == VK_DRIVER_ID_MESA_RADV &&
+           properties.subgroup_size_control.minSubgroupSize == 32 &&
+           !properties.integer_dot_product.integerDotProduct16BitUnsignedAccelerated;
+}
+
 void Device::RemoveUnsuitableExtensions() {
     // VK_EXT_image_compression_control: only to create colour images without DCC on RADV before
     // GFX10 (wave64 only). There DCC is never compressed in the GENERAL layout Lichii keeps its

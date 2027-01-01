@@ -710,7 +710,9 @@ using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
             image_ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
 
-        if (device.IsKhrImageFormatListSupported()) {
+        const bool omit_list = (image_ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+                               device.OmitsColorFormatList();
+        if (device.IsKhrImageFormatListSupported() && !omit_list) {
             image_ci.pNext = &image_format_list;
         }
     }

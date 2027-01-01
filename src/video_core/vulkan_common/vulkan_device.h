@@ -1176,6 +1176,13 @@ FN_MAX_LIMIT_LIST
         return extensions.image_compression_control;
     }
 
+    /// Returns true if colour images are created without their list of view formats, to keep delta
+    /// colour compression (EDEN_NX2_RADV_DCC=1, RADV from GFX11 on). RADV leaves DCC off a storage
+    /// image when a format in the list allows 32-bit atomics, and the 32-bit view class has R32_UINT:
+    /// every RGBA8, RGB10A2, R11G11B10 or RG16 render target. Without a list it looks at the image's
+    /// own format alone. Before GFX11 it needs the list to compress a mutable image at all.
+    bool OmitsColorFormatList() const;
+
     /// Returns true if the device supports VK_EXT_border_color_swizzle.
     bool IsExtBorderColorSwizzleSupported() const {
         return extensions.border_color_swizzle;
