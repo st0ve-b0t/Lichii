@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) uniform sampler2DMS depth_tex;
+layout(binding = 1) uniform usampler2DMS stencil_tex;
+layout(std430, binding = 2) writeonly buffer GuestWords {
+    uint words[];
+};
+
+layout(push_constant) uniform Parameters {
+    uint image_x;
+    uint image_y;
+    uint columns;
+    uint rows;
+    uint word_offset;
+    uint row_stride;
+    uint scale_x_shift;
+    uint scale_y_shift;
+    uint stencil_low;
+} params;
+
+uint EncodeD24(float depth) {
+    if (!(depth > 0.0)) {
+        return 0u;
+    }
+    if (depth >= 1.0) {
+        return 0xffffffu;
+    }
+    float scaled = depth * 16777216.0;
+    uint whole = uint(scaled);
+    if (depth > 0.5) {
+        return whole - 1u;
+    }
+    float fraction = scaled - float(whole);
+    return whole + uint(fraction >= 0.5 && fraction - 0.5 >= depth);
+}
+
+void main() {
+    const uint x = gl_GlobalInvocationID.x;
+    const uint y = gl_GlobalInvocationID.y;
+    if (x >= params.columns || y >= params.rows) {
+        return;
+    }
+    const uvec2 guest = uvec2(params.image_x + x, params.image_y + y);
+    const ivec2 coord =
+        ivec2(guest.x >> params.scale_x_shift, guest.y >> params.scale_y_shift);
+    const uint sample_x = guest.x & ((1u << params.scale_x_shift) - 1u);
+    const uint sample_y = guest.y & ((1u << params.scale_y_shift) - 1u);
+    const int sample_id = int(sample_x + (1u << params.scale_x_shift) * sample_y);
+    const float depth = texelFetch(depth_tex, coord, sample_id).r;
+    const uint stencil = texelFetch(stencil_tex, coord, sample_id).r & 0xffu;
+    const uint encoded = EncodeD24(depth);
+    const uint word = params.stencil_low != 0u ? ((encoded << 8) | stencil)
+                                               : (encoded | (stencil << 24));
+    words[params.word_offset + y * params.row_stride + x] = word;
+}

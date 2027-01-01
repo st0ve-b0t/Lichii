@@ -3998,7 +3998,15 @@ bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
         return true;
     }
     if constexpr (P::HAS_MSAA_DOWNLOADS) {
-        return runtime.CanDownloadMsaa(image.info);
+        if (!runtime.CanDownloadMsaa(image.info)) {
+            return false;
+        }
+        if constexpr (requires { runtime.CanDownloadMsaaStencil(image); }) {
+            if (!runtime.CanDownloadMsaaStencil(image)) {
+                return false;
+            }
+        }
+        return true;
     } else {
         return false;
     }
@@ -9121,6 +9129,9 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
             ClearRtHistory(image_id, image);
         }
         image.flags &= ~(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
+        if constexpr (requires { image.MarkStencilDefined(); }) {
+            image.MarkStencilDefined();
+        }
         if (False(image.flags & ImageFlagBits::Tracked)) {
             TrackImage(image, image_id);
         }
@@ -9351,21 +9362,85 @@ bool TextureCache<P>::IsFullClear(ImageViewId id, u32 slot) {
     }
     const ImageViewBase& image_view = slot_image_views[id];
     const ImageBase& image = slot_images[image_view.image_id];
-    const Extent3D size = image_view.size;
     if (image.info.resources.levels > 1 || image.info.resources.layers > 1 ||
         (image.info.type == ImageType::e3D && image.info.size.depth > 1)) {
         // Images with multiple resources can't be cleared in a single call, and a multi-slice 3D
         // target's clear writes only the slices bound.
         return false;
     }
+    // The surface clip is in pixels; an image's size counts samples.
+    const auto [samples_x, samples_y] = SamplesLog2(image.info.num_samples);
+    const u32 width = (std::max)(image_view.size.width >> samples_x, 1u);
+    const u32 height = (std::max)(image_view.size.height >> samples_y, 1u);
     // Make sure the clear writes the target's one layer, covers all texels in it, and writes
     // every channel or aspect of it: a clear of one colour target, of some channels, or of depth
-    // alone does not replace what the other bound targets hold. The area is the surface clip's
-    // and the scissor's (ClearCovers), not the smallest bound attachment's, which the host clamps
-    // the clear to (ClearWritesWhole checks that one).
+    // alone does not replace what the other bound targets hold.
     const auto& regs = maxwell3d->regs;
-    return ClearWritesFirstLayer(regs, clear_layer_count) && ClearCovers(size.width, size.height) &&
-           ClearWritesTarget(regs, image.info.format, image_view.gpu_addr, slot);
+    if (!ClearWritesFirstLayer(regs, clear_layer_count) || !ClearCovers(width, height) ||
+        !ClearWritesTarget(regs, image.info.format, image_view.gpu_addr, slot)) {
+        return false;
+    }
+    // The host clear stops at the framebuffer's render area, which a smaller attachment bound with
+    // the target narrows. A clear that leaves part of the target unwritten does not replace it.
+    const auto host_extent = [this](const ImageViewBase& view, u32 num_samples) {
+        const auto [sx, sy] = SamplesLog2(num_samples);
+        const auto& resolution = Settings::values.resolution_info;
+        const u32 view_width =
+            is_rescaling ? resolution.ScaleUp(view.size.width) : view.size.width;
+        const u32 view_height =
+            is_rescaling ? resolution.ScaleUp(view.size.height) : view.size.height;
+        return Extent2D{(std::max)(view_width >> sx, 1u), (std::max)(view_height >> sy, 1u)};
+    };
+    const Extent2D target_extent = host_extent(image_view, image.info.num_samples);
+    const auto& resolution = Settings::values.resolution_info;
+    const u32 up_scale = is_rescaling ? resolution.up_scale : 1;
+    const u32 down_shift = is_rescaling ? resolution.down_shift : 0;
+    const Extent2D render_area{
+        (regs.surface_clip.width.Value() * up_scale) >> down_shift,
+        (regs.surface_clip.height.Value() * up_scale) >> down_shift,
+    };
+    if (render_area.width < target_extent.width || render_area.height < target_extent.height) {
+        return false;
+    }
+    const bool depth_target = slot == ClearDepthSlot;
+    const u32 target_samples = image.info.num_samples;
+    bool depth_leaves_colour = false;
+    if (!depth_target) {
+        const ImageViewId depth_id = render_targets.depth_buffer_id;
+        if (depth_id && PreparesImage(slot_image_views, depth_id)) {
+            const ImageBase& depth = slot_images[slot_image_views[depth_id].image_id];
+            depth_leaves_colour = depth.info.num_samples != target_samples;
+        }
+    }
+    for (size_t index = 0; index < NUM_RT; ++index) {
+        const ImageViewId other_id = render_targets.color_buffer_ids[index];
+        if (!other_id || other_id == id || !PreparesImage(slot_image_views, other_id)) {
+            continue;
+        }
+        const ImageViewBase& other_view = slot_image_views[other_id];
+        const ImageBase& other = slot_images[other_view.image_id];
+        if (depth_target && other.info.num_samples != target_samples) {
+            continue;
+        }
+        const Extent2D other_extent = host_extent(other_view, other.info.num_samples);
+        if (other_extent.width < target_extent.width ||
+            other_extent.height < target_extent.height) {
+            return false;
+        }
+    }
+    if (!depth_target) {
+        const ImageViewId depth_id = render_targets.depth_buffer_id;
+        if (depth_id && !depth_leaves_colour && PreparesImage(slot_image_views, depth_id)) {
+            const ImageViewBase& depth_view = slot_image_views[depth_id];
+            const ImageBase& depth = slot_images[depth_view.image_id];
+            const Extent2D depth_extent = host_extent(depth_view, depth.info.num_samples);
+            if (depth_extent.width < target_extent.width ||
+                depth_extent.height < target_extent.height) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 template <class P>

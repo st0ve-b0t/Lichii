@@ -19,6 +19,7 @@
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/div_ceil.h"
+#include "common/scope_exit.h"
 #include "common/vector_math.h"
 #include "video_core/host_shaders/astc_bc_comp_spv.h"
 #include "video_core/host_shaders/astc_decoder_comp_spv.h"
@@ -27,6 +28,7 @@
 #include "video_core/host_shaders/queries_prefix_scan_sum_nosubgroups_comp_spv.h"
 #include "video_core/host_shaders/resolve_conditional_render_comp_spv.h"
 #include "video_core/host_shaders/vulkan_depth_stencil_interleave_comp_spv.h"
+#include "video_core/host_shaders/vulkan_depth_stencil_msaa_download_comp_spv.h"
 #include "video_core/host_shaders/vulkan_depth_stencil_pack_comp_spv.h"
 #include "video_core/host_shaders/vulkan_depth_stencil_reinterpret_comp_spv.h"
 #include "video_core/host_shaders/vulkan_quad_indexed_comp_spv.h"
@@ -170,6 +172,83 @@ constexpr VkDescriptorUpdateTemplateEntry QUERIES_SCAN_DESCRIPTOR_UPDATE_TEMPLAT
     .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     .offset = 0,
     .stride = sizeof(DescriptorUpdateEntry),
+};
+
+constexpr u32 MSAA_DOWNLOAD_BINDING_DEPTH = 0;
+constexpr u32 MSAA_DOWNLOAD_BINDING_STENCIL = 1;
+constexpr u32 MSAA_DOWNLOAD_BINDING_BUFFER = 2;
+
+constexpr std::array<VkDescriptorSetLayoutBinding, 3> MSAA_DOWNLOAD_DESCRIPTOR_SET_BINDINGS{{
+    {
+        .binding = MSAA_DOWNLOAD_BINDING_DEPTH,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .pImmutableSamplers = nullptr,
+    },
+    {
+        .binding = MSAA_DOWNLOAD_BINDING_STENCIL,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .pImmutableSamplers = nullptr,
+    },
+    {
+        .binding = MSAA_DOWNLOAD_BINDING_BUFFER,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .pImmutableSamplers = nullptr,
+    },
+}};
+
+constexpr std::array<VkDescriptorUpdateTemplateEntry, 3> MSAA_DOWNLOAD_DESCRIPTOR_UPDATE_TEMPLATE{{
+    {
+        .dstBinding = MSAA_DOWNLOAD_BINDING_DEPTH,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .offset = MSAA_DOWNLOAD_BINDING_DEPTH * sizeof(DescriptorUpdateEntry),
+        .stride = sizeof(DescriptorUpdateEntry),
+    },
+    {
+        .dstBinding = MSAA_DOWNLOAD_BINDING_STENCIL,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .offset = MSAA_DOWNLOAD_BINDING_STENCIL * sizeof(DescriptorUpdateEntry),
+        .stride = sizeof(DescriptorUpdateEntry),
+    },
+    {
+        .dstBinding = MSAA_DOWNLOAD_BINDING_BUFFER,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .offset = MSAA_DOWNLOAD_BINDING_BUFFER * sizeof(DescriptorUpdateEntry),
+        .stride = sizeof(DescriptorUpdateEntry),
+    },
+}};
+
+constexpr DescriptorBankInfo MSAA_DOWNLOAD_BANK_INFO{
+    .uniform_buffers = 0,
+    .storage_buffers = 1,
+    .texture_buffers = 0,
+    .image_buffers = 0,
+    .textures = 2,
+    .images = 0,
+    .score = 3,
+};
+
+struct DepthStencilMsaaDownloadPushConstants {
+    u32 image_x;
+    u32 image_y;
+    u32 columns;
+    u32 rows;
+    u32 word_offset;
+    u32 row_stride;
+    u32 scale_x_shift;
+    u32 scale_y_shift;
+    u32 stencil_low;
 };
 
 constexpr std::array<VkDescriptorUpdateTemplateEntry, ASTC_NUM_BINDINGS>
@@ -459,6 +538,180 @@ void DepthStencilPackPass::Convert(VkBuffer buffer, VkDeviceSize depth_offset,
             cmdbuf.Dispatch(groups, 1, 1);
         });
     }
+}
+
+DepthStencilMsaaDownloadPass::DepthStencilMsaaDownloadPass(
+    const Device& device_, Scheduler& scheduler_, DescriptorPool& descriptor_pool,
+    ComputePassDescriptorQueue& queue)
+    : ComputePass(device_, scheduler_, descriptor_pool, MSAA_DOWNLOAD_DESCRIPTOR_SET_BINDINGS,
+                  MSAA_DOWNLOAD_DESCRIPTOR_UPDATE_TEMPLATE, MSAA_DOWNLOAD_BANK_INFO,
+                  COMPUTE_PUSH_CONSTANT_RANGE<sizeof(DepthStencilMsaaDownloadPushConstants)>,
+                  VULKAN_DEPTH_STENCIL_MSAA_DOWNLOAD_COMP_SPV),
+      scheduler{scheduler_}, descriptor_queue{queue},
+      sampler{device_.GetLogical().CreateSampler(VkSamplerCreateInfo{
+          .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+          .pNext = nullptr,
+          .flags = 0,
+          .magFilter = VK_FILTER_NEAREST,
+          .minFilter = VK_FILTER_NEAREST,
+          .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+          .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+          .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+          .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+          .mipLodBias = 0.0f,
+          .anisotropyEnable = VK_FALSE,
+          .maxAnisotropy = 1.0f,
+          .compareEnable = VK_FALSE,
+          .compareOp = VK_COMPARE_OP_ALWAYS,
+          .minLod = 0.0f,
+          .maxLod = 0.0f,
+          .borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
+          .unnormalizedCoordinates = VK_FALSE,
+      })} {}
+
+DepthStencilMsaaDownloadPass::~DepthStencilMsaaDownloadPass() = default;
+
+void DepthStencilMsaaDownloadPass::Download(VkImage image, VkFormat format, VkBuffer buffer,
+                                            VkDeviceSize offset,
+                                            const VideoCommon::BufferImageCopy& copy,
+                                            u32 samples_x, u32 samples_y, bool stencil_low) {
+    const auto [width, height, depth] = copy.image_extent;
+    const u32 layers = static_cast<u32>(copy.image_subresource.num_layers);
+    if (width == 0 || height == 0 || depth == 0 || layers == 0) {
+        return;
+    }
+    while (!views.empty() && scheduler.IsFree(views.front().tick)) {
+        views.pop_front();
+    }
+    const u64 row_length = copy.buffer_row_length ? copy.buffer_row_length : width;
+    const u64 image_height = copy.buffer_image_height ? copy.buffer_image_height : height;
+    const auto alignment = (std::max)(device.GetStorageBufferAlignment(), VkDeviceSize{4});
+    const u64 max_words = device.GetMaxStorageBufferRange() / 4;
+    const u64 alignment_words = static_cast<u64>(alignment) / 4;
+    if (max_words <= alignment_words) {
+        return;
+    }
+    const u64 usable_words = max_words - alignment_words;
+    const auto max_groups = device.GetMaxComputeWorkGroupCount();
+    const u64 max_columns = (std::max)(u64{max_groups[0]} * 64, u64{1});
+    const u64 max_rows = (std::max)(u64{max_groups[1]}, u64{1});
+    const u64 columns = (std::min)({u64{width}, usable_words, max_columns});
+    if (columns == 0) {
+        return;
+    }
+    const u64 rows = (std::min)(
+        {(usable_words - columns) / row_length + 1, u64{height}, max_rows});
+    const VkDeviceSize base = offset + copy.buffer_offset;
+    const u32 level = static_cast<u32>(copy.image_subresource.base_level);
+    const u32 base_layer = static_cast<u32>(copy.image_subresource.base_layer);
+    const auto make_view = [&](VkImageAspectFlags aspect, u32 layer) {
+        return device.GetLogical().CreateImageView(VkImageViewCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .image = image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .components{
+                .r = VK_COMPONENT_SWIZZLE_IDENTITY,
+                .g = VK_COMPONENT_SWIZZLE_IDENTITY,
+                .b = VK_COMPONENT_SWIZZLE_IDENTITY,
+                .a = VK_COMPONENT_SWIZZLE_IDENTITY,
+            },
+            .subresourceRange{
+                .aspectMask = aspect,
+                .baseMipLevel = level,
+                .levelCount = 1,
+                .baseArrayLayer = layer,
+                .layerCount = 1,
+            },
+        });
+    };
+
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([](vk::CommandBuffer cmdbuf) {
+        const VkMemoryBarrier read_barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, read_barrier);
+    });
+
+    for (u32 layer = 0; layer < layers; ++layer) {
+        views.push_back(Views{
+            .tick = ~u64{0},
+            .depth = make_view(VK_IMAGE_ASPECT_DEPTH_BIT, base_layer + layer),
+            .stencil = make_view(VK_IMAGE_ASPECT_STENCIL_BIT, base_layer + layer),
+        });
+        const size_t view_index = views.size() - 1;
+        SCOPE_EXIT {
+            views[view_index].tick = scheduler.CurrentTick();
+        };
+        for (u32 z = 0; z < depth; ++z) {
+            const u64 slice = u64{z} * layers + layer;
+            const VkDeviceSize slice_base =
+                base + slice * image_height * row_length * 4;
+            for (u64 y0 = 0; y0 < height; y0 += rows) {
+                const u64 chunk_rows = (std::min)(rows, u64{height} - y0);
+                for (u64 x0 = 0; x0 < width; x0 += columns) {
+                    const u64 chunk_columns = (std::min)(columns, u64{width} - x0);
+                    const VkDeviceSize chunk_start =
+                        slice_base + (y0 * row_length + x0) * 4;
+                    const VkDeviceSize aligned_start =
+                        Common::AlignDown(chunk_start, static_cast<VkDeviceSize>(alignment));
+                    const u64 word_offset =
+                        static_cast<u64>(chunk_start - aligned_start) / 4;
+                    const u64 span_words =
+                        word_offset + (chunk_rows - 1) * row_length + chunk_columns;
+                    descriptor_queue.Acquire(scheduler, 3);
+                    descriptor_queue.AddSampledImage(*views[view_index].depth, *sampler);
+                    descriptor_queue.AddSampledImage(*views[view_index].stencil, *sampler);
+                    descriptor_queue.AddBuffer(buffer, aligned_start, span_words * 4);
+                    const void* const data = descriptor_queue.UpdateData();
+                    const DepthStencilMsaaDownloadPushConstants constants{
+                        .image_x = static_cast<u32>(copy.image_offset.x) +
+                                   static_cast<u32>(x0),
+                        .image_y = static_cast<u32>(copy.image_offset.y) +
+                                   static_cast<u32>(y0),
+                        .columns = static_cast<u32>(chunk_columns),
+                        .rows = static_cast<u32>(chunk_rows),
+                        .word_offset = static_cast<u32>(word_offset),
+                        .row_stride = static_cast<u32>(row_length),
+                        .scale_x_shift = samples_x,
+                        .scale_y_shift = samples_y,
+                        .stencil_low = stencil_low ? 1u : 0u,
+                    };
+                    const u32 groups_x = static_cast<u32>((chunk_columns + 63) / 64);
+                    const u32 groups_y = static_cast<u32>(chunk_rows);
+                    scheduler.Record([this, data, constants, groups_x, groups_y](
+                                         vk::CommandBuffer cmdbuf) {
+                        const VkDescriptorSet set = descriptor_allocator.Commit();
+                        device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, data);
+                        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+                        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set,
+                                                  {});
+                        cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, constants);
+                        cmdbuf.Dispatch(groups_x, groups_y, 1);
+                    });
+                }
+            }
+        }
+    }
+    scheduler.Record([](vk::CommandBuffer cmdbuf) {
+        const VkMemoryBarrier write_barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+                             VK_ACCESS_HOST_READ_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               write_barrier);
+    });
 }
 
 DepthStencilReinterpretPass::DepthStencilReinterpretPass(

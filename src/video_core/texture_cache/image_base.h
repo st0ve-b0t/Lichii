@@ -169,6 +169,18 @@ struct ImageBase {
     size_t address_space = 0;
 
     ImageFlagBits flags = ImageFlagBits::CpuModified;
+    /// Only meaningful without stencil export: the host stencil aspect holds defined values that
+    /// match what the guest expects at the size read.
+    bool stencil_valid = false;
+    [[nodiscard]] bool HasValidStencil() const noexcept {
+        return stencil_valid && False(flags & ImageFlagBits::Rescaled);
+    }
+    void MarkStencilDefined() noexcept {
+        stencil_valid = true;
+    }
+    void InvalidateStencil() noexcept {
+        stencil_valid = false;
+    }
     /// The host image came from the image pool (EDEN_NX2_IMAGE_POOL) and still holds its previous
     /// user's contents: cleared at the image's first definition (its first refresh, or the join's
     /// clear or copies that write it whole). A refresh whose definition throws keeps it set.

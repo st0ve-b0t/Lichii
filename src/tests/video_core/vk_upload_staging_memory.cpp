@@ -129,6 +129,14 @@ struct UploadMemoryTestAccess {
         cache.UpdateRenderTargets(false);
         return *cache.GetFramebuffer();
     }
+    /// Prepares a full clear of the bound targets, as RasterizerVulkan::Clear does before it
+    /// records the clear.
+    static void Clear(Vulkan::TextureCache& cache, u32 layers = 1) {
+        auto& flags = cache.maxwell3d->dirty.flags;
+        flags[Dirty::RenderTargets] = true;
+        flags[Dirty::RenderTargetControl] = true;
+        cache.UpdateRenderTargets(true, layers);
+    }
     static std::vector<Vulkan::Image*> BoundImages(Vulkan::TextureCache& cache) {
         std::vector<Vulkan::Image*> images;
         const auto add = [&](ImageViewId view) {
@@ -171,6 +179,7 @@ PFN_vkDestroyImageView destroy_image_view{};
 PFN_vkCmdPipelineBarrier pipeline_barrier{};
 PFN_vkCmdCopyBufferToImage copy_buffer_to_image{};
 PFN_vkGetPhysicalDeviceFeatures2 get_features{};
+PFN_vkEnumerateDeviceExtensionProperties enumerate_device_extensions{};
 
 // The layout each level and layer of one image is in, from the barriers recorded for it, and how
 // many layers each copy of a buffer into it wrote.
@@ -282,6 +291,27 @@ VKAPI_ATTR void VKAPI_CALL GetFeaturesWithoutAstc(VkPhysicalDevice physical,
     features->features.textureCompressionETC2 = VK_FALSE;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL EnumerateWithoutStencilExport(VkPhysicalDevice gpu,
+                                                             const char* layer,
+                                                             uint32_t* count,
+                                                             VkExtensionProperties* props) {
+    const VkResult result = enumerate_device_extensions(gpu, layer, count, props);
+    if (result != VK_SUCCESS || props == nullptr || count == nullptr) {
+        return result;
+    }
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < *count; ++i) {
+        if (std::strcmp(props[i].extensionName, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) != 0) {
+            if (kept != i) {
+                props[kept] = props[i];
+            }
+            ++kept;
+        }
+    }
+    *count = kept;
+    return result;
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
     // Without these every barrier goes through vkCmdPipelineBarrier.
     if (std::strcmp(name, "vkCmdPipelineBarrier2") == 0 ||
@@ -319,15 +349,22 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
 // Made on the heap: Windows' main stack is 1 MiB. Its device is a second one, because the memory
 // allocator takes the device's functions when the device is made.
 struct Harness {
-    explicit Harness(bool samples_astc = true) {
+    explicit Harness(bool samples_astc = true, bool hide_stencil_export = false) {
         if (!samples_astc) {
             get_features = dld.vkGetPhysicalDeviceFeatures2;
             dld.vkGetPhysicalDeviceFeatures2 = &GetFeaturesWithoutAstc;
+        }
+        if (hide_stencil_export) {
+            enumerate_device_extensions = dld.vkEnumerateDeviceExtensionProperties;
+            dld.vkEnumerateDeviceExtensionProperties = &EnumerateWithoutStencilExport;
         }
         get_device_proc_addr = dld.vkGetDeviceProcAddr;
         dld.vkGetDeviceProcAddr = &GetDeviceProcAddr;
         device.emplace(**test.instance, Vulkan::vk::PhysicalDevice(test.device->GetPhysical(), dld),
                        VK_NULL_HANDLE, dld);
+        if (hide_stencil_export) {
+            REQUIRE_FALSE(device->IsExtShaderStencilExportSupported());
+        }
         allocator.emplace(*device);
         scheduler.emplace(*device, tracker);
         staging.emplace(*device, *allocator, *scheduler, nullptr, 8);
@@ -1705,4 +1742,164 @@ TEST_CASE("Render targets keep the guest's size with stencil that can't be scale
         h->scheduler->Finish();
         cache.TickFrame();
     }
+}
+
+TEST_CASE("A multisampled depth and stencil target only trusts a full clear without stencil export",
+          "[video_core][vulkan][texture_cache][stencil_validity]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    using PixelFormat = VideoCore::Surface::PixelFormat;
+    enum class ClearKind {
+        Full,
+        DepthOnly,
+        MaskedStencil,
+        Partial,
+        Scissored,
+    };
+    const ClearKind kind = GENERATE(ClearKind::Full, ClearKind::DepthOnly, ClearKind::MaskedStencil,
+                                    ClearKind::Partial, ClearKind::Scissored);
+    CAPTURE(static_cast<int>(kind));
+    constexpr u32 Size = 32;
+    constexpr u32 Pixels = Size / 2;
+    constexpr size_t GuestBytes = size_t{Size} * Size * 4;
+    constexpr u32 InitialWord = (0x123456u << 8) | 0x5A;
+    constexpr u32 ClearedWord = (0xFFFFFFu << 8) | 0x33;
+    const auto h = std::make_unique<Harness>(true, true);
+    REQUIRE_FALSE(h->device->IsExtShaderStencilExportSupported());
+    const std::vector<u32> initial(GuestBytes / sizeof(u32), InitialWord);
+    std::vector<u8> bytes(GuestBytes);
+    std::memcpy(bytes.data(), initial.data(), GuestBytes);
+    const auto textures = std::make_unique<GuestTextures>(*h, bytes);
+    auto& cache = *textures->cache;
+    auto& regs = Access::Regs(cache);
+    regs.anti_alias_samples_mode = Tegra::Texture::MsaaMode::Msaa2x2;
+    regs.zeta_enable = 1;
+    regs.zeta.address_low = static_cast<u32>(GuestTextures::GpuAddr);
+    regs.zeta.format = Tegra::DepthFormat::Z24_UNORM_S8_UINT;
+    regs.zeta.tile_mode.block_height.Assign(4);
+    regs.zeta_size.width = regs.zeta_size.height = Size;
+    regs.zeta_size.depth.Assign(1);
+    regs.surface_clip.x.Assign(0);
+    regs.surface_clip.y.Assign(0);
+    regs.surface_clip.width.Assign(Pixels);
+    regs.surface_clip.height.Assign(Pixels);
+    regs.window_origin.mode.Assign(Tegra::Engines::Maxwell3D::Regs::WindowOrigin::Mode::UpperLeft);
+    regs.clear_control.use_scissor.Assign(0);
+    regs.clear_control.use_clear_rect.Assign(0);
+    regs.clear_control.use_viewport_clip0.Assign(0);
+    regs.stencil_front_mask = 0xFF;
+    regs.stencil_back_mask = 0xFF;
+    regs.clear_depth = 1.0f;
+    regs.clear_stencil = 0x33;
+    regs.clear_surface.raw = 0;
+    regs.clear_surface.Z.Assign(1);
+    regs.clear_surface.S.Assign(1);
+    if (kind == ClearKind::DepthOnly) {
+        regs.clear_surface.S.Assign(0);
+    } else if (kind == ClearKind::MaskedStencil) {
+        regs.stencil_front_mask = 0x0F;
+    } else if (kind == ClearKind::Partial) {
+        regs.surface_clip.width.Assign(Pixels - 1);
+    } else if (kind == ClearKind::Scissored) {
+        regs.clear_control.use_scissor.Assign(1);
+        auto& scissor = regs.scissor_test[0];
+        scissor.enable = 1;
+        scissor.min_x.Assign(0);
+        scissor.max_x.Assign(Pixels - 1);
+        scissor.min_y.Assign(0);
+        scissor.max_y.Assign(Pixels);
+    }
+
+    Access::Clear(cache);
+    const auto images = Access::BoundImages(cache);
+    REQUIRE(images.size() == 1);
+    Vulkan::Image& image = *images[0];
+    REQUIRE(image.info.format == PixelFormat::S8_UINT_D24_UNORM);
+    REQUIRE(image.info.num_samples == 4);
+    // Record a full host clear for every case. Only a full clear of both aspects may make the
+    // image's stencil trusted; the other cases must refuse readback and leave guest bytes alone.
+    h->runtime->TransitionImageLayout(image);
+    h->scheduler->RequestOutsideRenderPassOperationContext();
+    h->scheduler->Record([handle = image.Handle()](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.ClearDepthStencilImage(
+            handle, VK_IMAGE_LAYOUT_GENERAL, {.depth = 1.0f, .stencil = 0x33},
+            VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1,
+                                    0, 1});
+    });
+    h->scheduler->Finish();
+
+    CHECK(image.HasValidStencil() == (kind == ClearKind::Full));
+    cache.DownloadMemory(GuestTextures::CpuAddr, GuestBytes);
+    std::vector<u32> words(initial.size());
+    textures->device.ReadBlockUnsafe(GuestTextures::CpuAddr, words.data(), GuestBytes);
+    const std::vector<u32> expected = kind == ClearKind::Full
+                                          ? std::vector<u32>(initial.size(), ClearedWord)
+                                          : initial;
+    CHECK(words == expected);
+    CHECK(True(image.flags & VideoCommon::ImageFlagBits::GpuModified) ==
+          (kind != ClearKind::Full));
+}
+
+TEST_CASE("A smaller colour attachment keeps a multisampled depth clear from trusting its stencil",
+          "[video_core][vulkan][texture_cache][stencil_validity]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    using PixelFormat = VideoCore::Surface::PixelFormat;
+    constexpr u32 Size = 32;
+    constexpr u32 Pixels = Size / 2;
+    constexpr size_t DepthBytes = size_t{Size} * Size * 4;
+    constexpr size_t ColourBytes = size_t{Size / 2} * (Size / 2) * 4;
+    constexpr u32 InitialWord = (0x123456u << 8) | 0x5A;
+    const auto h = std::make_unique<Harness>(true, true);
+    REQUIRE_FALSE(h->device->IsExtShaderStencilExportSupported());
+    const std::vector<u32> initial(DepthBytes / sizeof(u32), InitialWord);
+    std::vector<u8> bytes(DepthBytes + ColourBytes);
+    std::memcpy(bytes.data(), initial.data(), DepthBytes);
+    const auto textures = std::make_unique<GuestTextures>(*h, bytes);
+    auto& cache = *textures->cache;
+    auto& regs = Access::Regs(cache);
+    regs.anti_alias_samples_mode = Tegra::Texture::MsaaMode::Msaa2x2;
+    regs.rt_control.count.Assign(1);
+    regs.rt_control.target0.Assign(0);
+    regs.rt[0].address_low = static_cast<u32>(GuestTextures::GpuAddr + DepthBytes);
+    regs.rt[0].width = regs.rt[0].height = Size / 2;
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].tile_mode.block_height.Assign(4);
+    regs.rt[0].depth.Assign(1);
+    regs.zeta_enable = 1;
+    regs.zeta.address_low = static_cast<u32>(GuestTextures::GpuAddr);
+    regs.zeta.format = Tegra::DepthFormat::Z24_UNORM_S8_UINT;
+    regs.zeta.tile_mode.block_height.Assign(4);
+    regs.zeta_size.width = regs.zeta_size.height = Size;
+    regs.zeta_size.depth.Assign(1);
+    regs.surface_clip.width.Assign(Pixels);
+    regs.surface_clip.height.Assign(Pixels);
+    regs.window_origin.mode.Assign(Tegra::Engines::Maxwell3D::Regs::WindowOrigin::Mode::UpperLeft);
+    regs.clear_control.use_scissor.Assign(0);
+    regs.clear_control.use_clear_rect.Assign(0);
+    regs.clear_control.use_viewport_clip0.Assign(0);
+    regs.stencil_front_mask = 0xFF;
+    regs.clear_surface.raw = 0;
+    regs.clear_surface.Z.Assign(1);
+    regs.clear_surface.S.Assign(1);
+
+    Access::Clear(cache);
+    const auto images = Access::BoundImages(cache);
+    REQUIRE(images.size() == 2);
+    Vulkan::Image& depth = *images[1];
+    REQUIRE(depth.info.format == PixelFormat::S8_UINT_D24_UNORM);
+    REQUIRE(depth.info.num_samples == 4);
+    h->runtime->TransitionImageLayout(depth);
+    h->scheduler->RequestOutsideRenderPassOperationContext();
+    h->scheduler->Record([handle = depth.Handle()](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.ClearDepthStencilImage(
+            handle, VK_IMAGE_LAYOUT_GENERAL, {.depth = 1.0f, .stencil = 0x33},
+            VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1,
+                                    0, 1});
+    });
+    h->scheduler->Finish();
+
+    CHECK_FALSE(depth.HasValidStencil());
+    cache.DownloadMemory(GuestTextures::CpuAddr, DepthBytes);
+    std::vector<u32> words(initial.size());
+    textures->device.ReadBlockUnsafe(GuestTextures::CpuAddr, words.data(), DepthBytes);
+    CHECK(words == initial);
 }

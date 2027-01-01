@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <span>
@@ -87,6 +88,30 @@ public:
 private:
     Scheduler& scheduler;
     ComputePassDescriptorQueue& descriptor_queue;
+};
+
+/// Downloads a multisampled depth-stencil image into the guest's packed D24S8 words, sampling
+/// depth and stencil directly so neither stencil export nor a scratch resolve is needed.
+class DepthStencilMsaaDownloadPass final : public ComputePass {
+public:
+    DepthStencilMsaaDownloadPass(const Device& device, Scheduler& scheduler,
+                                 DescriptorPool& descriptor_pool, ComputePassDescriptorQueue& queue);
+    ~DepthStencilMsaaDownloadPass();
+    void Download(VkImage image, VkFormat format, VkBuffer buffer, VkDeviceSize offset,
+                  const VideoCommon::BufferImageCopy& copy, u32 samples_x, u32 samples_y,
+                  bool stencil_low);
+
+private:
+    struct Views {
+        u64 tick;
+        vk::ImageView depth;
+        vk::ImageView stencil;
+    };
+
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& descriptor_queue;
+    vk::Sampler sampler;
+    std::deque<Views> views;
 };
 
 /// Expands a tightly packed 32-bit depth plane into 8-byte texels [depth, 0], or extracts the

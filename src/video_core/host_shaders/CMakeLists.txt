@@ -80,6 +80,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_draw_texture_alpha.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_block_linear_swizzle_2d.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_interleave.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_msaa_download.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_pack.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_reinterpret.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_color_clear.frag

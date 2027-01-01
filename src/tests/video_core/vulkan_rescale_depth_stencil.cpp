@@ -14,7 +14,6 @@
 
 #include "common/settings.h"
 #include "video_core/renderer_vulkan/blit_image.h"
-#include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -109,7 +108,18 @@ VideoCommon::ImageInfo Info(PixelFormat format, u32 samples) {
 }
 
 std::vector<u32> Read(Harness& h, Vulkan::Image& image) {
-    auto download = Vulkan::CreateWrappedBuffer(h.allocator, Bytes, Vulkan::MemoryUsage::Download);
+    const VkBufferCreateInfo ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .size = Bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = 0,
+        .pQueueFamilyIndices = nullptr,
+    };
+    Vulkan::vk::Buffer download = h.allocator.CreateBuffer(ci, Vulkan::MemoryUsage::Download);
     std::ranges::fill(download.Mapped().first(Bytes), u8{0});
     download.Flush();
     image.DownloadMemory(*download, 0, std::span{&WholeImage, 1});
