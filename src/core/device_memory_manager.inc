@@ -401,7 +401,6 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     device_inter->InvalidateRegion(address, size);
     // Invalidating keeps the pages watched. What is mapped here next isn't protected, and a cache
     // that still counted on its watch would never ask for that.
-    device_inter->UnwatchRegion(address, size);
     while (deferred_cached_updates.load(std::memory_order_acquire) != 0) {
         std::this_thread::yield();
     }
