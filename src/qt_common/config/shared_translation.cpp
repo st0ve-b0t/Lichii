@@ -597,7 +597,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "shaders: it can be slower in scenes with a lot of foliage, and it can't draw every "
               "kind of mesh program.\n"
               "Automatic uses the compute fallback on AMD RDNA2 GPUs (RX 6000 series), where "
-              "native mesh shaders hang the GPU, and native mesh shaders everywhere else."));
+              "native mesh shaders hang the GPU, and on newer AMD GPUs with Linux's RADV driver, "
+              "whatever the kernel, because native mesh shaders leak memory on kernels without the "
+              "fix. On those newer GPUs NVN (VTX-HLE) keeps native mesh shaders, which it needs. "
+              "Everywhere else it uses native mesh shaders."));
 
     INSERT(
         Settings, sample_shading, tr("Sample Shading"),
