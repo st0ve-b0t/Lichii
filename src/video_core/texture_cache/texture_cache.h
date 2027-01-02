@@ -5532,8 +5532,10 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                 }
                 ++tc_stale_skips;
                 tc_stale_skip_bytes += image.guest_size_bytes;
-                // Nothing is uploaded, and it is sampled as it is.
-                LeaveWithoutContents(image, recycled, RecycledCase::StaleSkip, true);
+                // Nothing is uploaded, so a new image is given zeros, from a pool or not: its
+                // memory may be another image's, and an exposure that starts from an infinity found
+                // there never recovers.
+                LeaveWithoutContents(image, true, RecycledCase::StaleSkip, true);
                 return;
             }
         } else {

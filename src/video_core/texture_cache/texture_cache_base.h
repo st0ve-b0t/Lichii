@@ -1292,16 +1292,17 @@ private:
     u64 tc_stale_skip_bytes{};
     u64 tc_stale_gpu_written{};  ///< Stale but buffer-written pages: uploaded after all
 
-    /// Images from the image pool given zeros where their first use defined nothing (last 600
-    /// frames), by case: the stale-page skip, the host-memory backoff, the layered upload and the
-    /// single upload that could not allocate; and those left as they were (no clear for their
-    /// format, and no memory for zeros or no layout to put them in).
+    /// Images (from a pool, or any for the stale-page skip) given zeros where their first use
+    /// defined nothing (last 600 frames), by case: the stale-page skip, the host-memory backoff,
+    /// the layered upload and the single upload that could not allocate; and those left as they
+    /// were (no clear for their format, and no memory for zeros or no layout to put them in).
     std::array<u64, 4> tc_recycled_defined{};
     u64 tc_recycled_left{};
     /// The four cases of tc_recycled_defined.
     enum class RecycledCase : u8 { StaleSkip, MemoryBackoff, LayersNoMemory, UploadNoMemory };
     /// A pooled image whose first use defines none of it is given zeros (see
-    /// TextureCacheRuntime::DefineRecycledContents), otherwise only its layout.
+    /// TextureCacheRuntime::DefineRecycledContents), otherwise only its layout. The stale-page skip
+    /// passes every image as recycled: one made new can hold another's leftovers as well.
     void LeaveWithoutContents(Image& image, bool recycled, RecycledCase what, bool may_allocate);
 
     /// The CPU address an image at gpu_addr is keyed by: its backing, or a fixed stand-in.
