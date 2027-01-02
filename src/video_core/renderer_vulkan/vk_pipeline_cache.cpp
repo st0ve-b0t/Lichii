@@ -3674,7 +3674,10 @@ NativeDrawAction PipelineCache::EvaluatePendingDrawAction(
             // depth and continue waiting.
             const bool counts_samples = regs.zpass_pixel_count_enable != 0 && !writes_any_color &&
                                         regs.depth_write_enabled == 0;
-            if (!NativeMeshAllowsSkip(writes_storage, counts_samples)) {
+            // EDEN_NX2_MESH_WAIT=1: emulated mesh draws wait as before, to compare.
+            static const bool emulated_waits = std::getenv("EDEN_NX2_MESH_WAIT") != nullptr;
+            if ((emulated_waits && pipeline->IsEmulatedMesh()) ||
+                !NativeMeshAllowsSkip(writes_storage, counts_samples)) {
                 static std::atomic<u32> logged{};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
                     LOG_INFO(Render_Vulkan,
