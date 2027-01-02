@@ -139,12 +139,12 @@ TEST_CASE("A native draw with the Z-pass counter always on keeps bounded pending
             Vulkan::NativeDrawAction::Skip);
 }
 
-TEST_CASE("Pending mesh draws keep storage writes, occlusion counts and emulated draws",
+TEST_CASE("Pending mesh draws keep storage writes and occlusion counts",
           "[video_core][async_draw][native_pending]") {
-    REQUIRE(Vulkan::NativeMeshAllowsSkip(false, false, false));
-    REQUIRE_FALSE(Vulkan::NativeMeshAllowsSkip(false, true, false));
-    REQUIRE_FALSE(Vulkan::NativeMeshAllowsSkip(false, false, true));
-    REQUIRE_FALSE(Vulkan::NativeMeshAllowsSkip(true, false, false));
+    REQUIRE(Vulkan::NativeMeshAllowsSkip(false, false));
+    REQUIRE_FALSE(Vulkan::NativeMeshAllowsSkip(true, false));
+    REQUIRE_FALSE(Vulkan::NativeMeshAllowsSkip(false, true));
+    REQUIRE_FALSE(Vulkan::NativeMeshAllowsSkip(true, true));
 }
 
 TEST_CASE("A native draw needs history on every render target it writes, through the RT map",
