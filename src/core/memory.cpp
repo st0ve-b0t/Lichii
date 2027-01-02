@@ -549,9 +549,9 @@ struct Memory::Impl {
 #endif
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
-            bool mem_change = false;
+            RasterizerWrite write{};
             if (mode == WriteMode::Safe) {
-                mem_change = HandleRasterizerWrite(ptr, GetInteger(current_vaddr), copy_amount);
+                write = HandleRasterizerWrite(ptr, GetInteger(current_vaddr), copy_amount);
             } else {
 #ifdef LICHII_ENABLE_VTX_HLE
                 if (mode == WriteMode::Untracked) {
@@ -561,13 +561,13 @@ struct Memory::Impl {
                 PrepareHostWrite(GetInteger(current_vaddr), copy_amount);
 #endif
                 // The caches aren't told, but constant buffer data equal to memory must be.
-                mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
+                write.mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
             }
             std::memcpy(ptr, reinterpret_cast<u8 const*>(buffer) + offset, copy_amount);
 #ifdef LICHII_ENABLE_VTX_HLE
             NotifyHostWrite(GetInteger(current_vaddr), copy_amount);
 #endif
-            EndRasterizerWrite(mem_change);
+            EndRasterizerWrite(write);
             VideoCommon::GpuTrace::NoteCpuWrite(ptr, copy_amount);
         });
     }
@@ -584,12 +584,12 @@ struct Memory::Impl {
 #endif
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
-            const bool mem_change = HandleRasterizerWrite(ptr, GetInteger(current_vaddr), copy_amount);
+            const RasterizerWrite write = HandleRasterizerWrite(ptr, GetInteger(current_vaddr), copy_amount);
             std::memset(ptr, 0, copy_amount);
 #ifdef LICHII_ENABLE_VTX_HLE
             NotifyHostWrite(GetInteger(current_vaddr), copy_amount);
 #endif
-            EndRasterizerWrite(mem_change);
+            EndRasterizerWrite(write);
             VideoCommon::GpuTrace::NoteCpuWrite(ptr, copy_amount);
         });
     }
@@ -641,8 +641,8 @@ struct Memory::Impl {
                 return;
             }
 #endif
-            const bool mem_change = HandleRasterizerWrite(host_ptr, GetInteger(current_vaddr), block_size);
-            EndRasterizerWrite(mem_change);
+            const RasterizerWrite write = HandleRasterizerWrite(host_ptr, GetInteger(current_vaddr), block_size);
+            EndRasterizerWrite(write);
         };
         return PerformCacheOperation(dest_addr, size, on_rasterizer);
     }
@@ -656,8 +656,8 @@ struct Memory::Impl {
                 return;
             }
 #endif
-            const bool mem_change = HandleRasterizerWrite(host_ptr, GetInteger(current_vaddr), block_size);
-            EndRasterizerWrite(mem_change);
+            const RasterizerWrite write = HandleRasterizerWrite(host_ptr, GetInteger(current_vaddr), block_size);
+            EndRasterizerWrite(write);
         };
         return PerformCacheOperation(dest_addr, size, on_rasterizer);
     }
@@ -1593,7 +1593,7 @@ struct Memory::Impl {
                           size_t known_core = 0) noexcept requires(std::is_trivially_copyable_v<T>) {
         const u64 addr = GetInteger(vaddr);
         bool rasterizer_write = false;
-        bool mem_change = false;
+        RasterizerWrite write{};
         if (auto const ptr = GetPointerImpl(addr, [addr, &data]() {
             if constexpr (std::is_same_v<T, std::array<u64_le, 2>>) {
                 LogUnmappedWrite(addr, 128, static_cast<u64>(data[0]), static_cast<u64>(data[1]),
@@ -1603,9 +1603,9 @@ struct Memory::Impl {
             }
         }, [&](u8* host_ptr) {
             if constexpr (HasKnownCore) {
-                mem_change = HandleRasterizerWriteForCore(host_ptr, addr, sizeof(T), known_core);
+                write = HandleRasterizerWriteForCore(host_ptr, addr, sizeof(T), known_core);
             } else {
-                mem_change = HandleRasterizerWrite(host_ptr, addr, sizeof(T));
+                write = HandleRasterizerWrite(host_ptr, addr, sizeof(T));
             }
             rasterizer_write = true;
         }); ptr) [[likely]] {
@@ -1617,9 +1617,7 @@ struct Memory::Impl {
                 VideoCommon::GpuTrace::NoteCpuWrite(ptr, sizeof(T));
             }
         }
-        if (mem_change) [[unlikely]] {
-            EndRasterizerWrite(true);
-        }
+        EndRasterizerWrite(write);
     }
 
     template <typename T>
@@ -1636,7 +1634,7 @@ struct Memory::Impl {
 
     template <typename T>
     bool WriteExclusive(Common::ProcessAddress vaddr, const T data, const T expected) {
-        bool mem_change = false;
+        RasterizerWrite write{};
         u8* const ptr = GetPointerImpl(
             GetInteger(vaddr),
             [vaddr, data]() {
@@ -1644,12 +1642,10 @@ struct Memory::Impl {
                           sizeof(T) * 8, GetInteger(vaddr), static_cast<u64>(data));
             },
             [&](u8* host_ptr) {
-                mem_change = HandleRasterizerWrite(host_ptr, GetInteger(vaddr), sizeof(T));
+                write = HandleRasterizerWrite(host_ptr, GetInteger(vaddr), sizeof(T));
             });
         SCOPE_EXIT {
-            if (mem_change) {
-                EndRasterizerWrite(true);
-            }
+            EndRasterizerWrite(write);
         };
         if (ptr) {
             const bool stored = Common::AtomicCompareAndSwap(reinterpret_cast<T*>(ptr), data, expected);
@@ -1665,7 +1661,7 @@ struct Memory::Impl {
     }
 
     bool WriteExclusive128(Common::ProcessAddress vaddr, const u128 data, const u128 expected) {
-        bool mem_change = false;
+        RasterizerWrite write{};
         u8* const ptr = GetPointerImpl(
             GetInteger(vaddr),
             [vaddr, data]() {
@@ -1673,12 +1669,10 @@ struct Memory::Impl {
                           GetInteger(vaddr), static_cast<u64>(data[1]), static_cast<u64>(data[0]));
             },
             [&](u8* host_ptr) {
-                mem_change = HandleRasterizerWrite(host_ptr, GetInteger(vaddr), sizeof(u128));
+                write = HandleRasterizerWrite(host_ptr, GetInteger(vaddr), sizeof(u128));
             });
         SCOPE_EXIT {
-            if (mem_change) {
-                EndRasterizerWrite(true);
-            }
+            EndRasterizerWrite(write);
         };
         if (ptr) {
             const bool stored = Common::AtomicCompareAndSwap(reinterpret_cast<u64*>(ptr), data, expected);
@@ -1852,38 +1846,75 @@ struct Memory::Impl {
         });
     }
 
+    /// A write to memory the caches watch, from its announcement to EndRasterizerWrite.
+    struct RasterizerWrite {
+        const u8* pointer{};
+        VAddr address{};
+        size_t size{};
+        size_t core{};
+        bool mem_change{};
+        bool unwatched{}; ///< The announcement ended the watch of a page the bytes go to
+    };
+
     /// Callers store the bytes after this and call EndRasterizerWrite once they landed.
-    [[nodiscard]] bool HandleRasterizerWriteForCore(const u8* p, VAddr v_address, size_t size,
+    [[nodiscard]] RasterizerWrite HandleRasterizerWriteForCore(const u8* p, VAddr v_address, size_t size,
                                                     size_t core) {
 #ifdef LICHII_ENABLE_VTX_HLE
         if (!page_tracker_state.Empty() && !TrackerAccess(v_address, size)) {
-            return false;
+            return {};
         }
 #endif
-        const bool mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
+        RasterizerWrite write{
+            .pointer = p,
+            .address = v_address,
+            .size = size,
+            .core = core,
+            .mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange(),
+        };
         if (!Kernel::Nx2ThreadStats::g_enabled) [[likely]] {
-            WriteToRasterizerForCore(p, v_address, size, core);
-            return mem_change;
+            write.unwatched = WriteToRasterizerForCore(p, v_address, size, core);
+            return write;
         }
-        WriteToRasterizerTimed(p, v_address, size, core);
-        return mem_change;
+        write.unwatched = WriteToRasterizerTimed(p, v_address, size, core);
+        return write;
     }
 
-    [[nodiscard]] bool HandleRasterizerWrite(const u8* p, VAddr v_address, size_t size) {
+    [[nodiscard]] RasterizerWrite HandleRasterizerWrite(const u8* p, VAddr v_address, size_t size) {
         return HandleRasterizerWriteForCore(p, v_address, size, system.GetCurrentHostThreadID());
     }
 
-    void WriteToRasterizerTimed(const u8* p, VAddr v_address, size_t size, size_t core) {
+    bool WriteToRasterizerTimed(const u8* p, VAddr v_address, size_t size, size_t core) {
         auto& timing = system.CoreTiming();
         const u64 start = timing.GetClockTicks();
-        WriteToRasterizerForCore(p, v_address, size, core);
+        const bool unwatched = WriteToRasterizerForCore(p, v_address, size, core);
         Kernel::Nx2ThreadStats::CountMemory(Kernel::Nx2ThreadStats::t_run,
                                             timing.GetClockTicks() - start, false);
+        return unwatched;
     }
 
-    void EndRasterizerWrite(bool mem_change) {
-        if (mem_change) [[unlikely]] {
+    void EndRasterizerWrite(const RasterizerWrite& write) {
+        if (write.mem_change) [[unlikely]] {
             VideoCommon::Nx2FastDraw::EndMemoryChange();
+        }
+        if (write.unwatched) [[unlikely]] {
+            AnnounceAgainIfWatched(write);
+        }
+    }
+
+    /// A draw can upload a page between the announcement, which marked it modified, and the
+    /// store: it takes the old bytes, marks the page clean and watches it again, and the store
+    /// goes past that watch. The GPU would then keep the old bytes until the page's next write.
+    /// The caches watch a page before they read it, so either they read the bytes stored before
+    /// this fence, or the page is found watched here and announced again.
+    void AnnounceAgainIfWatched(const RasterizerWrite& write) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        bool watched = false;
+        Common::ScratchBuffer<u32> scratch;
+        gpu_device_memory->ApplyOpOnPointer(write.pointer, scratch, [&](DAddr address) {
+            watched |= gpu_device_memory->IsRangeCached(address, write.size);
+        });
+        if (watched) {
+            (void)WriteToRasterizerForCore(write.pointer, write.address, write.size, write.core);
         }
     }
 
@@ -1896,7 +1927,8 @@ struct Memory::Impl {
         return do_collection;
     }
 
-    void WriteToRasterizerSlow(const u8* p, VAddr v_address, size_t size, size_t core) {
+    /// Whether a page's watch ended, as RasterizerWrite::unwatched.
+    bool WriteToRasterizerSlow(const u8* p, VAddr v_address, size_t size, size_t core) {
         const size_t sys_core = gpu_dirty_managers.size() - 1;
         const size_t clamped_core = (std::min)(core, sys_core);
         if (!gpu_device_memory) {
@@ -1904,7 +1936,7 @@ struct Memory::Impl {
         }
         if (!gpu_device_memory->IsPhysicalPointer(p)) {
             ReportForeignPointer(v_address, p);
-            return;
+            return false;
         }
         std::unique_lock lock{sys_core_guard, std::defer_lock};
         if (clamped_core == sys_core) {
@@ -1917,23 +1949,25 @@ struct Memory::Impl {
             state.write_pages.Clear();
             state.write_area_generation = generation;
         }
+        bool unwatched = false;
         gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
             auto& current_area = state.write_area;
             const PAddr subaddress = address >> LICHII_PAGEBITS;
             auto& slot = current_area.pages[subaddress & (GPUDirtyState::CacheSize - 1)];
             if (slot != subaddress && !HandleWriteAreaMiss(address, size, subaddress, slot)) {
+                unwatched = true;
                 return;
             }
             gpu_dirty_managers[clamped_core].Collect(address, size);
             VideoCore::DownloadLanding::Await(address, size);
         });
+        return unwatched;
     }
 
-    void WriteToRasterizerForCore(const u8* p, VAddr v_address, size_t size, size_t core) {
+    bool WriteToRasterizerForCore(const u8* p, VAddr v_address, size_t size, size_t core) {
         const size_t sys_core = gpu_dirty_managers.size() - 1;
         if (core >= sys_core || !gpu_device_memory) [[unlikely]] {
-            WriteToRasterizerSlow(p, v_address, size, core);
-            return;
+            return WriteToRasterizerSlow(p, v_address, size, core);
         }
         auto& state = core_memory_states[core];
         const u64 wgen = write_area_generation.load(std::memory_order_acquire);
@@ -1959,12 +1993,11 @@ struct Memory::Impl {
                 const DAddr address = cached.device_page | page_off;
                 gpu_dirty_managers[core].Collect(address, size);
                 VideoCore::DownloadLanding::Await(address, size);
-                return;
+                return false;
             }
         }
         if (!gpu_device_memory->IsPhysicalPointer(p)) [[unlikely]] {
-            WriteToRasterizerSlow(p, v_address, size, core);
-            return;
+            return WriteToRasterizerSlow(p, v_address, size, core);
         }
         size_t hits = 0;
         bool all_collected = true;
@@ -1992,6 +2025,7 @@ struct Memory::Impl {
             write_area_generation.load(std::memory_order_acquire) == wgen) {
             state.write_pages.slots[page_idx] = {host_page, single_device_page};
         }
+        return !all_collected;
     }
 
     void WriteToRasterizer(const u8* p, VAddr v_address, size_t size) {
