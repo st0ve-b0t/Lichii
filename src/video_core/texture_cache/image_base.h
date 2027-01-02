@@ -173,6 +173,8 @@ struct ImageBase {
     /// user's contents: cleared at the image's first definition (its first refresh, or the join's
     /// clear or copies that write it whole). A refresh whose definition throws keeps it set.
     bool recycled = false;
+    /// Made over a dropped image's stale pages and not used since (EDEN_NX2_LOG_LOST_CONTENTS).
+    bool lost_contents = false;
 
     GPUVAddr gpu_addr = 0;
     VAddr cpu_addr = 0;

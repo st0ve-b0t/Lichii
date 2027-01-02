@@ -216,6 +216,17 @@ inline constexpr u64 SuperMarioOdysseyNs2ProgramId = 0x0400000000010000ULL;
     return enabled;
 }
 
+/// EDEN_NX2_LOG_LOST_CONTENTS=1: names the images a shader gets before anything was written to
+/// them, made where the collector dropped GPU-written data. A game's exposure or temporal history
+/// among them starts from zeros, not from what the game left there.
+[[nodiscard]] inline bool LogLostContents() {
+    static const bool enabled = [] {
+        const char* const v = std::getenv("EDEN_NX2_LOG_LOST_CONTENTS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
+
 using Tegra::Texture::TICEntry;
 using Tegra::Texture::TSCEntry;
 using VideoCore::Surface::GetFormatType;
@@ -5536,6 +5547,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                 // memory may be another image's, and an exposure that starts from an infinity found
                 // there never recovers.
                 LeaveWithoutContents(image, true, RecycledCase::StaleSkip, true);
+                image.lost_contents = LogLostContents();
                 return;
             }
         } else {
@@ -9181,6 +9193,18 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         RefreshContents(image, image_id);
         if (!image.aliased_images.empty()) {
             SynchronizeAliases(image_id);
+        }
+    }
+    if (std::exchange(image.lost_contents, false) && !is_modification) {
+        static u32 logged{};
+        if (logged < 400) {
+            ++logged;
+            LOG_INFO(HW_GPU,
+                     "Lost contents #{}: a shader gets {} image {:#x}, {}x{}x{}, {} levels, {} "
+                     "layers, {} KiB, before anything was written to it (frame {})",
+                     logged, image.info.format, image.gpu_addr, image.info.size.width,
+                     image.info.size.height, image.info.size.depth, image.info.resources.levels,
+                     image.info.resources.layers, image.guest_size_bytes >> 10, frame_tick);
         }
     }
     if (is_modification) {
