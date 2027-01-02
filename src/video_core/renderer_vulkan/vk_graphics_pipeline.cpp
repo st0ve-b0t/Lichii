@@ -3954,8 +3954,23 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         // (Scheduler::OpenHoistSlot). A program that writes buffers or images stays in its
         // place: an earlier draw of the pass could read them.
         const bool hoists{HoistsMeshDispatches() && !writes_storage};
-        if (hoists && IsBuilt() && !mesh_reads_target &&
-            scheduler.CanHoist(framebuffer)) {
+        const bool hoisted{hoists && IsBuilt() && !mesh_reads_target &&
+                           scheduler.CanHoist(framebuffer)};
+        {
+            // How many emulated mesh draws keep their render pass, and why the others don't.
+            static std::array<std::atomic<u64>, 4> counts{};
+            const size_t kind{hoisted ? 0U : !hoists ? 1U : mesh_reads_target ? 2U : 3U};
+            counts[kind].fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<u64> total{};
+            if ((total.fetch_add(1, std::memory_order_relaxed) + 1) % 20000 == 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Mesh hoist test | {} draws: {} hoisted, {} not allowed or writing "
+                         "storage, {} reading a target, {} at the start of a pass",
+                         total.load(std::memory_order_relaxed), counts[0].load(), counts[1].load(),
+                         counts[2].load(), counts[3].load());
+            }
+        }
+        if (hoisted) {
             scheduler.Hoist(std::move(dispatch));
         } else {
             scheduler.RequestOutsideRenderPassOperationContext();

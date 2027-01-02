@@ -636,7 +636,9 @@ private:
     /// reopened pass (Apple M6: 35.2 to 36.0 fps in Ocarina of Time); a desktop GPU reopens a pass
     /// for free and gains nothing (RADV), so the dispatches stay in place there.
     [[nodiscard]] bool HoistsMeshDispatches() const noexcept {
-        return mesh_emulation.has_value() && device.IsMoltenVK();
+        // EDEN_NX2_HOIST_MESH=1: do it on every driver, to measure it.
+        static const bool forced = std::getenv("EDEN_NX2_HOIST_MESH") != nullptr;
+        return mesh_emulation.has_value() && (forced || device.IsMoltenVK());
     }
 
     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
