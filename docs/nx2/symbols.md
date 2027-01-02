@@ -12,6 +12,7 @@ It needs `gh`, signed in, and `llvm-symbolizer` (LLVM 14 or newer). It runs on a
 - **Build:** `build-N`, `nightly`, `nightly-YYYY-MM-DD`, a commit, or the version from the first line of a log.
 - **Platform:** `windows-x86_64`, `windows-x86_64-pgo`, `linux-x86_64`, `linux-x86_64-pgo`, `linux-aarch64` or `macos-arm64`. PGO and standard builds of one commit have different addresses, and logs don't name the platform. A wrong one gives wrong functions, not an error.
 - **Address:** a hex offset from where the module is loaded, as in Lichii's `Host crash` line. `eden-cli+0x10` names another program. `--stack` reads all `module+0x...` frames of a text file, or of standard input with `-`.
+- **`--samples`:** names the functions in a report of the [sampling profiler](sampler.md).
 - **`--id`:** some commits are built more than once. The script then lists the builds; pick one by the ELF build ID (`readelf -n lichii`), the PDB GUID in a minidump's module list, or the Mach-O UUID.
 
 ## What is kept

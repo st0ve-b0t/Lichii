@@ -890,6 +890,10 @@ if (TARGET SDL3::SDL3)
     add_test(NAME sdl_window_state_tests COMMAND sdl_window_state_tests)
 endif()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ARCHITECTURE_x86_64)
+    target_sources(tests PRIVATE common/nx2_sampler_linux.cpp)
+endif()
+
 if (WIN32)
     target_sources(tests PRIVATE video_core/vulkan_win32_surface.cpp)
 endif()
