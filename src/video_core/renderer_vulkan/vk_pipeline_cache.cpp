@@ -3662,26 +3662,25 @@ NativeDrawAction PipelineCache::EvaluatePendingDrawAction(
     const bool mesh = regs.IsMeshEnabled();
     if (native && mesh && mode != NativePendingMode::Wait) {
         if (!pipeline) {
+            // The compute fallback translates first and only then may skip the driver's builds,
+            // when it is known whether the programs write storage.
             if (!device.IsExtMeshShaderSupported()) {
                 return NativeDrawAction::Wait;
             }
         } else {
-            const bool emulated_mesh = pipeline->IsEmulatedMesh();
             const bool writes_storage = pipeline->WritesStorage();
             // Visible scene meshes and depth-writing shadow/prepass meshes follow the same skip
             // policy as vertex draws; pure occlusion-query bounding boxes write neither color nor
             // depth and continue waiting.
             const bool counts_samples = regs.zpass_pixel_count_enable != 0 && !writes_any_color &&
                                         regs.depth_write_enabled == 0;
-            if (!NativeMeshAllowsSkip(emulated_mesh, writes_storage, counts_samples)) {
-                if (!emulated_mesh) {
-                    static std::atomic<u32> logged{};
-                    if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                        LOG_INFO(Render_Vulkan,
-                                 "Mesh pipeline {:016x} is still building and {}: its draw waits",
-                                 pipeline->Key().Hash(),
-                                 writes_storage ? "writes storage" : "the Z-pass counter is on");
-                    }
+            if (!NativeMeshAllowsSkip(writes_storage, counts_samples)) {
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    LOG_INFO(Render_Vulkan,
+                             "Mesh pipeline {:016x} is still building and {}: its draw waits",
+                             pipeline->Key().Hash(),
+                             writes_storage ? "writes storage" : "the Z-pass counter is on");
                 }
                 return NativeDrawAction::Wait;
             }

@@ -71,8 +71,13 @@ constexpr bool ColorWritesHaveHistory(u32 count, Map&& map, Writes&& writes,
     return writes_any;
 }
 
-constexpr bool NativeMeshAllowsSkip(bool emulated_mesh, bool writes_storage, bool counts_samples) {
-    return !emulated_mesh && !writes_storage && !counts_samples;
+/// Whether a native mesh draw may follow the rule for vertex draws while its pipeline builds. This
+/// holds for the compute fallback too: its buffers, dispatches and draw are made for one draw after
+/// the pipeline lookup, so a skipped draw leaves nothing behind.
+/// @param writes_storage The guest's programs write buffers or images (not the fallback's own).
+/// @param counts_samples The draw only counts samples.
+constexpr bool NativeMeshAllowsSkip(bool writes_storage, bool counts_samples) {
+    return !writes_storage && !counts_samples;
 }
 
 /// How a native draw with an unbuilt pipeline is handled (the native_async_draws setting).
