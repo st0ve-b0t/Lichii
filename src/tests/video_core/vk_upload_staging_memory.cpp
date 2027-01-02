@@ -1192,6 +1192,74 @@ TEST_CASE("An ASTC upload without memory leaves an earlier one's decode image al
     CHECK(array->Download(second) == expected);
 }
 
+// An image the GPU filled with one half float is dropped by the collector without a write-back (it
+// overlaps others without fitting them), and made again at the same place, where nothing is
+// uploaded. It must not find the texels the first one left in device memory.
+template <typename Access>
+void CheckStalePagesGiveZeros(Harness& h, Vulkan::TextureCache& cache, u32 size, u16 texel) {
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    SCOPE_EXIT {
+        Tegra::g_nx2_ampere = ampere;
+    };
+    VideoCommon::ImageInfo info;
+    info.format = VideoCore::Surface::PixelFormat::R16G16B16A16_FLOAT;
+    info.type = VideoCommon::ImageType::e2D;
+    info.size = {size, size, 1};
+    info.layer_stride = VideoCommon::CalculateLayerStride(info);
+    info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(info);
+    const auto make = [&] {
+        const auto id = Access::Insert(cache, info, GuestTextures::GpuAddr, GuestTextures::CpuAddr);
+        Access::RegisterAllocation(cache, id);
+        return id;
+    };
+    const auto first = make();
+    h.runtime->TransitionImageLayout(Access::Get(cache, first));
+    h.scheduler->RequestOutsideRenderPassOperationContext();
+    h.scheduler->Record(
+        [handle = Access::Get(cache, first).Handle(),
+         value = std::bit_cast<float>(0x7F800000U)](Vulkan::vk::CommandBuffer cmdbuf) {
+            cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_GENERAL,
+                                   VkClearColorValue{.float32 = {value, value, value, value}},
+                                   VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+        });
+    Access::MarkDrawn(cache, first);
+    const auto read = [&](VideoCommon::ImageId id) {
+        auto& image = Access::Get(cache, id);
+        auto map = h.runtime->DownloadStagingBuffer(image.unswizzled_size_bytes);
+        image.DownloadMemory(map, VideoCommon::FullDownloadCopies(image.info));
+        h.scheduler->Finish();
+        std::vector<u16> halves(image.unswizzled_size_bytes / sizeof(u16));
+        std::memcpy(halves.data(), map.mapped_span.data(), halves.size() * sizeof(u16));
+        return halves;
+    };
+    REQUIRE(std::ranges::count(read(first), texel) == size * size * 4);
+    Access::Get(cache, first).flags |= VideoCommon::ImageFlagBits::BadOverlap;
+    Access::Collect(cache);
+    REQUIRE_FALSE(Access::Contains(cache, first));
+    // Until its memory is given back.
+    for (u32 frame = 0; frame < 16; ++frame) {
+        cache.TickFrame();
+        h.scheduler->Finish();
+    }
+    const auto second = make();
+    REQUIRE(Access::Uploads(cache) == 0);
+    Access::Refresh(cache, second);
+    REQUIRE(Access::Uploads(cache) == 0);
+    const auto halves = read(second);
+    CHECK(std::ranges::count(halves, texel) == 0);
+    CHECK(std::ranges::count(halves, 0) == size * size * 4);
+}
+
+TEST_CASE("An image made over a dropped one's stale pages doesn't show old device memory",
+          "[video_core][vulkan][stale_pages]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    constexpr u32 Size = 64;
+    constexpr u16 Infinity = 0x7C00;
+    const auto h = std::make_unique<Harness>();
+    GuestTextures guest{*h, std::vector<u8>(Size * Size * 8)};
+    CheckStalePagesGiveZeros<Access>(*h, *guest.cache, Size, Infinity);
+}
+
 TEST_CASE("An image moved to device memory keeps its contents",
           "[video_core][vulkan][host_placement]") {
     const bool scaled = GENERATE(false, true);
