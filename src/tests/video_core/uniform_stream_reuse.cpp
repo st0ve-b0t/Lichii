@@ -216,3 +216,36 @@ TEST_CASE("Uniform stream reuse: prefix same_bytes reuse reports only compared p
                                                  &kept_size));
     REQUIRE(kept_size == 128);
 }
+
+TEST_CASE("Deferred uniform list: entries stay whole and in order past the inline ones",
+          "[video_core]") {
+    VideoCommon::DeferredUniformList list;
+    const auto entry = [](u32 i) {
+        return VideoCommon::DeferredStreamUniform{
+            .device_addr = VideoCommon::DEFERRED_INLINE_BIT | (u64{i} * 0x100),
+            .size = 0x10000 + i,
+            .entry_index = static_cast<u16>(0xff00 + i),
+            .stage = static_cast<u8>(i % 5),
+            .slot = static_cast<u8>(0xf0 | (i & 15)),
+        };
+    };
+    constexpr u32 inline_entries = VideoCommon::DeferredUniformList::InlineCapacity;
+    // The second round starts from a cleared list that already has its overflow storage.
+    for (u32 round = 0; round < 2; ++round) {
+        REQUIRE(list.empty());
+        for (u32 count = 1; count <= inline_entries * 3; ++count) {
+            list.push_back(entry(round * 64 + count - 1));
+            const auto span = list.Span();
+            REQUIRE(span.size() == count);
+            for (u32 i = 0; i < count; ++i) {
+                const auto expected = entry(round * 64 + i);
+                REQUIRE(span[i].device_addr == expected.device_addr);
+                REQUIRE(span[i].size == expected.size);
+                REQUIRE(span[i].entry_index == expected.entry_index);
+                REQUIRE(span[i].stage == expected.stage);
+                REQUIRE(span[i].slot == expected.slot);
+            }
+        }
+        list.clear();
+    }
+}

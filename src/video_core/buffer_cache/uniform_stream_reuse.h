@@ -38,6 +38,13 @@ struct DeferredStreamUniform {
     u8 slot;
 };
 
+/// EDEN_NX2_UNIFORM_LIST_DIRECT=0 builds each DeferredUniformList entry on the stack and copies it
+/// to the list whole, as before.
+inline const bool g_uniform_list_direct = [] {
+    const char* const value = std::getenv("EDEN_NX2_UNIFORM_LIST_DIRECT");
+    return value == nullptr || value[0] != '0';
+}();
+
 /// Inline-first list for deferred uniform binds: avoids out-of-line small_vector::emplace_back
 /// calls and keeps inline storage uninitialized on default construction.
 class DeferredUniformList {
@@ -52,6 +59,15 @@ public:
     [[gnu::always_inline]]
 #endif
     void push_back(const DeferredStreamUniform& item) {
+        if (!g_uniform_list_direct) [[unlikely]] {
+            const DeferredStreamUniform whole = item;
+            PushWhole(whole);
+            return;
+        }
+        // `item` must not reach an out-of-line call by address: the compiler then has to keep it on
+        // the stack, written field by field and read back whole. The CPU cannot forward such
+        // stores, so the read waits until every store before it left the store buffer, and those
+        // are the uniform's bytes, just copied to lines GPURender's core still holds.
         if (!overflow && inline_count < InlineCapacity) [[likely]] {
             inline_data[inline_count++] = item;
             return;
@@ -83,7 +99,20 @@ private:
 #elif defined(__GNUC__) || defined(__clang__)
     [[gnu::noinline]]
 #endif
-    void PushSlow(const DeferredStreamUniform& item) {
+    void PushWhole(const DeferredStreamUniform& item) {
+        if (!overflow && inline_count < InlineCapacity) [[likely]] {
+            inline_data[inline_count++] = item;
+            return;
+        }
+        PushSlow(item);
+    }
+
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    [[gnu::noinline]]
+#endif
+    void PushSlow(DeferredStreamUniform item) {
         if (!overflow) {
             overflow = std::make_unique<std::vector<DeferredStreamUniform>>();
             overflow->reserve(InlineCapacity * 2);
