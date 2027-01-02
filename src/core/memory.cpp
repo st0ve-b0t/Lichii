@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2015 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <atomic>
 #include <algorithm>
 #include <cstdint>
@@ -1913,6 +1914,14 @@ struct Memory::Impl {
         gpu_device_memory->ApplyOpOnPointer(write.pointer, scratch, [&](DAddr address) {
             watched |= gpu_device_memory->IsRangeCached(address, write.size);
         });
+        static std::atomic<u64> looks{};
+        static std::atomic<u64> lost{};
+        const u64 look = looks.fetch_add(1, std::memory_order_relaxed) + 1;
+        const u64 found = lost.fetch_add(watched ? 1 : 0, std::memory_order_relaxed) + (watched ? 1 : 0);
+        if ((watched && std::has_single_bit(found)) || look % 200000 == 0) {
+            LOG_INFO(HW_Memory, "Lost write test | {} of {} writes that ended a watch found it back, "
+                     "last at {:#x} size {}", found, look, write.address, write.size);
+        }
         if (watched) {
             (void)WriteToRasterizerForCore(write.pointer, write.address, write.size, write.core);
         }
